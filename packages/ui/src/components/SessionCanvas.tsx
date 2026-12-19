@@ -930,11 +930,17 @@ export const SessionCanvas: React.FC = memo(() => {
 
   const handlePaste = useCallback(
     (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      const items = Array.from(e.clipboardData?.items ?? []);
-      const imageFiles = items
-        .filter((it) => it.type.startsWith("image/"))
+      const isImageFile = (f: File) =>
+        f.type.startsWith("image/") ||
+        /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name);
+      const fromItems = Array.from(e.clipboardData?.items ?? [])
+        .filter((it) => it.kind === "file")
         .map((it) => it.getAsFile())
-        .filter((f): f is File => f !== null);
+        .filter((f): f is File => f !== null && isImageFile(f));
+      const fromFiles = Array.from(e.clipboardData?.files ?? []).filter(
+        isImageFile,
+      );
+      const imageFiles = fromItems.length > 0 ? fromItems : fromFiles;
       if (imageFiles.length === 0) return;
       const hasPlainText = Boolean(e.clipboardData?.getData("text/plain"));
       if (!hasPlainText) {

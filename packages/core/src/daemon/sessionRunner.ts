@@ -226,7 +226,9 @@ export class SessionRunner {
       savedImages.length > 0
         ? [
             prompt.trim(),
-            ...savedImages.map((img) => `[Attached image: ${img.savedPath}]`),
+            `The user attached ${savedImages.length} image(s) saved locally at:\n` +
+              savedImages.map((img) => `- ${img.savedPath}`).join("\n") +
+              `\nPlease inspect the attached image file(s) with your Read tool before responding.`,
           ]
             .filter(Boolean)
             .join("\n\n")
