@@ -18,12 +18,37 @@ interface PersistedSidebarPrefs {
 
 const STORAGE_KEY = "smp-sidebar-prefs-v1";
 
+function getDesktopPrefsBridge(): {
+  readUiPrefSync?: (key: string) => unknown;
+  writeUiPref?: (key: string, value: unknown) => void;
+} | null {
+  if (typeof window === "undefined") return null;
+  return (
+    (window as unknown as {
+      pumpDesktop?: {
+        readUiPrefSync?: (key: string) => unknown;
+        writeUiPref?: (key: string, value: unknown) => void;
+      };
+    }).pumpDesktop ?? null
+  );
+}
+
 function loadPrefs(): PersistedSidebarPrefs | null {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedSidebarPrefs>;
+    if (typeof window === "undefined") return null;
+    let parsed: Partial<PersistedSidebarPrefs> | null = null;
+    const bridge = getDesktopPrefsBridge();
+    if (bridge?.readUiPrefSync) {
+      const fromFile = bridge.readUiPrefSync(STORAGE_KEY);
+      if (fromFile && typeof fromFile === "object") {
+        parsed = fromFile as Partial<PersistedSidebarPrefs>;
+      }
+    }
+    if (!parsed && window.localStorage) {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) parsed = JSON.parse(raw) as Partial<PersistedSidebarPrefs>;
+    }
+    if (!parsed) return null;
     return {
       sidebarTab: parsed.sidebarTab === "activity" ? "activity" : "projects",
       projectGroups: Array.isArray(parsed.projectGroups)
@@ -52,12 +77,17 @@ function loadPrefs(): PersistedSidebarPrefs | null {
 let pendingPrefsTimer: ReturnType<typeof setTimeout> | null = null;
 
 function savePrefs(prefs: PersistedSidebarPrefs): void {
-  if (typeof window === "undefined" || !window.localStorage) return;
+  if (typeof window === "undefined") return;
   if (pendingPrefsTimer !== null) clearTimeout(pendingPrefsTimer);
   pendingPrefsTimer = setTimeout(() => {
     pendingPrefsTimer = null;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+      getDesktopPrefsBridge()?.writeUiPref?.(STORAGE_KEY, prefs);
+    } catch {
+      // ignore desktop bridge errors
+    }
+    try {
+      window.localStorage?.setItem(STORAGE_KEY, JSON.stringify(prefs));
     } catch {
       // ignore storage errors
     }

@@ -25,7 +25,31 @@ const PUMP_HOME =
   process.env.PUMP_HOME_DIR ?? path.join(os.homedir(), ".super-mega-pump");
 const DAEMON_STATE_PATH = path.join(PUMP_HOME, "daemon.json");
 const DAEMON_LOG_PATH = path.join(PUMP_HOME, "daemon.log");
+const UI_PREFS_PATH = path.join(PUMP_HOME, "ui-prefs.json");
 const DESKTOP_BOOTED_AT = Date.now();
+
+function readAllUiPrefs(): Record<string, unknown> {
+  try {
+    const raw = fs.readFileSync(UI_PREFS_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeUiPrefKey(key: string, value: unknown): void {
+  try {
+    fs.mkdirSync(PUMP_HOME, { recursive: true });
+    const all = readAllUiPrefs();
+    all[key] = value;
+    fs.writeFileSync(UI_PREFS_PATH, JSON.stringify(all, null, 2), "utf8");
+  } catch {
+    // ignore storage errors
+  }
+}
 
 let mainWindow: BrowserWindow | null = null;
 let daemonWs: WebSocket | null = null;
@@ -736,6 +760,16 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   }, 150);
   return { ok: true };
 }
+
+  ipcMain.on("pump:readUiPrefSync", (event, key: string) => {
+    const all = readAllUiPrefs();
+    event.returnValue = Object.prototype.hasOwnProperty.call(all, key)
+      ? all[key]
+      : null;
+  });
+  ipcMain.on("pump:writeUiPref", (_event, key: string, value: unknown) => {
+    writeUiPrefKey(key, value);
+  });
 
   ipcMain.handle("pump:getRelaunchStatus", () => getRelaunchStatus());
   ipcMain.handle("pump:relaunch", () => relaunchDesktopApp());

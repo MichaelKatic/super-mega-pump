@@ -30,14 +30,28 @@ const TAB_PREFS_KEY = "smp-workspace-tab-prefs-v1";
 
 function loadTabPrefs(): WorkspaceTabPrefs {
   try {
-    if (typeof window === "undefined" || !window.localStorage) {
+    if (typeof window === "undefined") {
       return { layout: "stacked", size: "small", activeProjectOnly: false };
     }
-    const raw = window.localStorage.getItem(TAB_PREFS_KEY);
-    if (!raw) {
+    let parsed: Partial<WorkspaceTabPrefs> | null = null;
+    const bridge = (
+      window as unknown as {
+        pumpDesktop?: { readUiPrefSync?: (key: string) => unknown };
+      }
+    ).pumpDesktop;
+    if (bridge?.readUiPrefSync) {
+      const fromFile = bridge.readUiPrefSync(TAB_PREFS_KEY);
+      if (fromFile && typeof fromFile === "object") {
+        parsed = fromFile as Partial<WorkspaceTabPrefs>;
+      }
+    }
+    if (!parsed && window.localStorage) {
+      const raw = window.localStorage.getItem(TAB_PREFS_KEY);
+      if (raw) parsed = JSON.parse(raw) as Partial<WorkspaceTabPrefs>;
+    }
+    if (!parsed) {
       return { layout: "stacked", size: "small", activeProjectOnly: false };
     }
-    const parsed = JSON.parse(raw) as Partial<WorkspaceTabPrefs>;
     return {
       layout: parsed.layout === "scrolled" ? "scrolled" : "stacked",
       size: parsed.size === "big" ? "big" : "small",
@@ -50,8 +64,14 @@ function loadTabPrefs(): WorkspaceTabPrefs {
 
 function saveTabPrefs(prefs: WorkspaceTabPrefs): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(TAB_PREFS_KEY, JSON.stringify(prefs));
+    if (typeof window === "undefined") return;
+    const bridge = (
+      window as unknown as {
+        pumpDesktop?: { writeUiPref?: (key: string, value: unknown) => void };
+      }
+    ).pumpDesktop;
+    bridge?.writeUiPref?.(TAB_PREFS_KEY, prefs);
+    window.localStorage?.setItem(TAB_PREFS_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage errors
   }
