@@ -64,7 +64,7 @@ export type DaemonMethodMap = {
     result: { ok: true };
   };
   "projects.getOverview": {
-    params: { projectId: string };
+    params: { projectId: string; forceRefresh?: boolean };
     result: ProjectOverviewStats;
   };
   "projects.recordFileActivity": {

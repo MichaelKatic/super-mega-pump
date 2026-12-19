@@ -242,6 +242,12 @@ export function openPumpDatabase(dbPath: string): PumpDatabase {
 
     CREATE INDEX IF NOT EXISTS idx_project_run_history_proj
       ON project_run_history(project_id, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS project_overview_cache (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      overview_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `);
 
   const db = drizzle(sqlite, { schema });

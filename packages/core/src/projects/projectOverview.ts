@@ -12,6 +12,9 @@ import type { PumpStore } from "../db/repositories.js";
 import type { ProcessManager } from "../processes/processManager.js";
 
 const execFileAsync = promisify(execFile);
+const overviewMemCache = new Map<string, ProjectOverviewStats>();
+const overviewInFlight = new Map<string, Promise<ProjectOverviewStats>>();
+const OVERVIEW_STALE_MS = 60_000;
 
 async function runCmd(
   bin: string,
@@ -233,7 +236,7 @@ export async function collectProjectOverview(
     originallyCreatedSource = "filesystem";
   }
 
-  return {
+  const overview: ProjectOverviewStats = {
     projectId: project.id,
     projectName: project.name,
     rootPath: project.rootPath,
@@ -286,4 +289,86 @@ export async function collectProjectOverview(
     },
     generatedAt: Date.now(),
   };
+
+  overviewMemCache.set(project.id, overview);
+  try {
+    store.saveCachedProjectOverview(
+      project.id,
+      JSON.stringify(overview),
+      overview.generatedAt,
+    );
+  } catch {
+    // Non-fatal
+  }
+  return overview;
+}
+
+function collectDeduplicated(
+  store: PumpStore,
+  processManager: ProcessManager,
+  project: Project,
+): Promise<ProjectOverviewStats> {
+  const existing = overviewInFlight.get(project.id);
+  if (existing) return existing;
+  const p = collectProjectOverview(store, processManager, project).finally(() => {
+    overviewInFlight.delete(project.id);
+  });
+  overviewInFlight.set(project.id, p);
+  return p;
+}
+
+/**
+ * Stale-while-revalidate overview loader: returns cached stats in <1ms from memory
+ * or SQLite and refreshes stale entries asynchronously in the background.
+ */
+export async function getCachedOrCollectProjectOverview(
+  store: PumpStore,
+  processManager: ProcessManager,
+  project: Project,
+  forceRefresh = false,
+): Promise<ProjectOverviewStats> {
+  if (!forceRefresh) {
+    let cached = overviewMemCache.get(project.id) ?? null;
+    if (!cached) {
+      const row = store.getCachedProjectOverview(project.id);
+      if (row) {
+        try {
+          cached = JSON.parse(row.overviewJson) as ProjectOverviewStats;
+          overviewMemCache.set(project.id, cached);
+        } catch {
+          cached = null;
+        }
+      }
+    }
+    if (cached) {
+      if (Date.now() - cached.generatedAt > OVERVIEW_STALE_MS) {
+        void collectDeduplicated(store, processManager, project).catch(() => {});
+      }
+      return cached;
+    }
+  }
+  return collectDeduplicated(store, processManager, project);
+}
+
+/**
+ * Background pre-processor that warms overview stats for all projects one-by-one
+ * with polite event-loop yields so opening any project overview is instant.
+ */
+export async function prewarmAllProjectOverviews(
+  store: PumpStore,
+  processManager: ProcessManager,
+): Promise<void> {
+  const projects = store.listProjects();
+  for (const project of projects) {
+    try {
+      const existing = overviewMemCache.get(project.id);
+      if (existing && Date.now() - existing.generatedAt < OVERVIEW_STALE_MS) {
+        continue;
+      }
+      await collectDeduplicated(store, processManager, project);
+    } catch {
+      // Non-fatal
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
 }

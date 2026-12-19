@@ -1307,4 +1307,32 @@ export class PumpStore {
       .get(projectId) as { cnt: number } | undefined;
     return row?.cnt ?? 0;
   }
+
+  getCachedProjectOverview(projectId: string): {
+    overviewJson: string;
+    updatedAt: number;
+  } | null {
+    const row = this.database.sqlite
+      .prepare(
+        "SELECT overview_json AS overviewJson, updated_at AS updatedAt FROM project_overview_cache WHERE project_id = ?",
+      )
+      .get(projectId) as { overviewJson: string; updatedAt: number } | undefined;
+    return row ?? null;
+  }
+
+  saveCachedProjectOverview(
+    projectId: string,
+    overviewJson: string,
+    updatedAt: number,
+  ): void {
+    this.database.sqlite
+      .prepare(
+        `INSERT INTO project_overview_cache (project_id, overview_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           overview_json = excluded.overview_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(projectId, overviewJson, updatedAt);
+  }
 }

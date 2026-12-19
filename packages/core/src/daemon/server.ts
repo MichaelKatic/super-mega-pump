@@ -33,7 +33,10 @@ import { ModelRoutingManager } from "../models/modelRouter.js";
 import { AiNotesManager } from "../notes/aiNotesManager.js";
 import { PtyManager } from "../pty/ptyManager.js";
 import { ProcessManager } from "../processes/processManager.js";
-import { collectProjectOverview } from "../projects/projectOverview.js";
+import {
+  getCachedOrCollectProjectOverview,
+  prewarmAllProjectOverviews,
+} from "../projects/projectOverview.js";
 import { detectProjectRunners } from "../processes/runnerDetector.js";
 import { detectSelfRepoPath, ensureSelfProject } from "../self/selfRepo.js";
 import { ToolPolicyManager } from "../tools/toolPolicyManager.js";
@@ -281,10 +284,11 @@ export async function startPumpDaemon(options?: {
         const p = params as DaemonMethodMap["projects.getOverview"]["params"];
         const project = store.getProject(p.projectId);
         if (!project) throw new Error(`Project not found: ${p.projectId}`);
-        return (await collectProjectOverview(
+        return (await getCachedOrCollectProjectOverview(
           store,
           processManager,
           project,
+          Boolean(p.forceRefresh),
         )) as DaemonMethodMap[M]["result"];
       }
 
@@ -1166,6 +1170,13 @@ export async function startPumpDaemon(options?: {
         });
       }, 2500);
     }
+    // Pre-process all project overview stats in the background so clicking any project is instant
+    setTimeout(() => {
+      void prewarmAllProjectOverviews(store, processManager).catch(() => {});
+    }, 3500);
+    setInterval(() => {
+      void prewarmAllProjectOverviews(store, processManager).catch(() => {});
+    }, 5 * 60_000);
   }, 1200);
 
   if (getAutoResume() && runner.getPausedCount() > 0) {

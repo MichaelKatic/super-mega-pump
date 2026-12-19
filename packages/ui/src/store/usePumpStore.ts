@@ -176,7 +176,7 @@ interface PumpState {
     projectId: string,
     options?: { pin?: boolean; forceRefresh?: boolean },
   ) => Promise<void>;
-  refreshProjectOverview: (projectId: string) => Promise<void>;
+  refreshProjectOverview: (projectId: string, forceRefresh?: boolean) => Promise<void>;
   selectSession: (sessionId: string, options?: { pin?: boolean }) => Promise<void>;
   loadOlderEvents: (sessionId: string, limit?: number) => Promise<void>;
   activateTab: (tabId: string) => Promise<void>;
@@ -333,7 +333,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           initialUiCache.activeSessionEvents.events,
       }
     : {},
-  projectOverviewByProjectId: {},
+  projectOverviewByProjectId: initialUiCache?.projectOverviewByProjectId ?? {},
   projectOverviewLoadingById: {},
   loadingEventsBySession: {},
   loadingOlderBySession: {},
@@ -1638,11 +1638,11 @@ export const usePumpStore = create<PumpState>((set, get) => ({
 
     const existing = get().projectOverviewByProjectId[projectId];
     if (!existing || options?.forceRefresh || Date.now() - existing.generatedAt > 30_000) {
-      await get().refreshProjectOverview(projectId);
+      await get().refreshProjectOverview(projectId, Boolean(options?.forceRefresh));
     }
   },
 
-  async refreshProjectOverview(projectId) {
+  async refreshProjectOverview(projectId, forceRefresh = false) {
     const t = get().transport;
     if (!t) return;
     set((state) => ({
@@ -1652,7 +1652,10 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       },
     }));
     try {
-      const overview = await t.call("projects.getOverview", { projectId });
+      const overview = await t.call("projects.getOverview", {
+        projectId,
+        forceRefresh,
+      });
       set((state) => ({
         projectOverviewByProjectId: {
           ...state.projectOverviewByProjectId,
@@ -1905,6 +1908,7 @@ usePumpStore.subscribe((state, prev) => {
     state.activeTabId !== prev.activeTabId ||
     state.fsEntriesByKey !== prev.fsEntriesByKey ||
     state.fileContentsByKey !== prev.fileContentsByKey ||
+    state.projectOverviewByProjectId !== prev.projectOverviewByProjectId ||
     (state.activeSessionId &&
       state.eventsBySession[state.activeSessionId] !==
         prev.eventsBySession[state.activeSessionId])
@@ -1924,6 +1928,7 @@ usePumpStore.subscribe((state, prev) => {
         activeTabId: s.activeTabId,
         fsEntriesByKey: s.fsEntriesByKey,
         fileContentsByKey: s.fileContentsByKey,
+        projectOverviewByProjectId: s.projectOverviewByProjectId,
         eventsBySession: s.eventsBySession,
       };
     });

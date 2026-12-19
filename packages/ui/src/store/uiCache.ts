@@ -5,6 +5,7 @@ import type {
   JournalEvent,
   Project,
   ProjectFolder,
+  ProjectOverviewStats,
   ProviderCliStatus,
   Session,
 } from "@pump/shared";
@@ -32,6 +33,7 @@ export interface CachedUiSnapshot {
   activeTabId: string | null;
   fsEntriesByKey: Record<string, FsDirEntry[]>;
   fileContentsByKey: Record<string, FsFileContent>;
+  projectOverviewByProjectId?: Record<string, ProjectOverviewStats>;
   activeSessionEvents?: { sessionId: string; events: JournalEvent[] } | null;
 }
 
@@ -73,6 +75,11 @@ export function loadUiCache(): CachedUiSnapshot | null {
         parsed.fileContentsByKey && typeof parsed.fileContentsByKey === "object"
           ? parsed.fileContentsByKey
           : {},
+      projectOverviewByProjectId:
+        parsed.projectOverviewByProjectId &&
+        typeof parsed.projectOverviewByProjectId === "object"
+          ? parsed.projectOverviewByProjectId
+          : {},
       activeSessionEvents: parsed.activeSessionEvents ?? null,
     };
   } catch {
@@ -93,6 +100,7 @@ export function saveUiCacheNow(input: {
   activeTabId: string | null;
   fsEntriesByKey: Record<string, FsDirEntry[]>;
   fileContentsByKey?: Record<string, FsFileContent>;
+  projectOverviewByProjectId?: Record<string, ProjectOverviewStats>;
   eventsBySession: Record<string, JournalEvent[]>;
 }): void {
   try {
@@ -146,6 +154,7 @@ export function saveUiCacheNow(input: {
           : null,
       fsEntriesByKey: trimmedFs,
       fileContentsByKey: trimmedFiles,
+      projectOverviewByProjectId: input.projectOverviewByProjectId ?? {},
       activeSessionEvents: activeEvents,
     };
 

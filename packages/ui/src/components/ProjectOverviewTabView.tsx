@@ -164,7 +164,7 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
           <button
             type="button"
             disabled={loading}
-            onClick={() => void refreshProjectOverview(projectId)}
+            onClick={() => void refreshProjectOverview(projectId, true)}
             title="Refresh project stats"
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#090b10] px-2.5 py-1 text-xs text-slate-300 transition hover:border-cyan-500/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
           >
