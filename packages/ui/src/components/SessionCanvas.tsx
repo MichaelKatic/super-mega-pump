@@ -784,6 +784,15 @@ export const SessionCanvas: React.FC = memo(() => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const cursorRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const interimRangeRef = useRef<{ start: number; length: number } | null>(null);
+  const programmaticSelectionRef = useRef(false);
+  const recordingActiveRef = useRef(false);
+  const recognitionRef = useRef<{
+    stop: () => void;
+    abort: () => void;
+  } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
@@ -967,6 +976,99 @@ export const SessionCanvas: React.FC = memo(() => {
     setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
   };
 
+  const syncCursorFromTextarea = useCallback(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    cursorRef.current = {
+      start: el.selectionStart ?? el.value.length,
+      end: el.selectionEnd ?? el.value.length,
+    };
+  }, []);
+
+  // Insert dictated text right at the user's current cursor position,
+  // preserving any edits the user makes while still recording.
+  const insertDictatedText = useCallback(
+    (rawText: string, mode: "final" | "interim") => {
+      const cleaned = rawText.trim();
+      if (!cleaned && mode === "final") {
+        // Clear any leftover interim slice
+        const range = interimRangeRef.current;
+        if (range) {
+          interimRangeRef.current = null;
+          setDraft((prev) => prev.slice(0, range.start) + prev.slice(range.start + range.length));
+        }
+        return;
+      }
+
+      setDraft((prev) => {
+        const range = interimRangeRef.current;
+        const replaceStart = range
+          ? Math.min(range.start, prev.length)
+          : Math.min(cursorRef.current.start, prev.length);
+        const replaceEnd = range
+          ? Math.min(range.start + range.length, prev.length)
+          : Math.min(cursorRef.current.end, prev.length);
+
+        const before = prev.slice(0, replaceStart);
+        const after = prev.slice(replaceEnd);
+
+        const needsLeadingSpace =
+          cleaned.length > 0 && before.length > 0 && !/\s$/.test(before);
+        const needsTrailingSpace =
+          cleaned.length > 0 && after.length > 0 && !/^\s/.test(after);
+
+        const inserted =
+          (needsLeadingSpace ? " " : "") +
+          cleaned +
+          (needsTrailingSpace ? " " : "");
+
+        const nextValue = before + inserted + after;
+        const nextCaret = before.length + inserted.length;
+
+        cursorRef.current = { start: nextCaret, end: nextCaret };
+        if (mode === "interim") {
+          interimRangeRef.current =
+            inserted.length > 0
+              ? { start: before.length, length: inserted.length }
+              : null;
+        } else {
+          interimRangeRef.current = null;
+        }
+
+        requestAnimationFrame(() => {
+          const el = composerRef.current;
+          if (el && document.activeElement === el) {
+            programmaticSelectionRef.current = true;
+            el.selectionStart = nextCaret;
+            el.selectionEnd = nextCaret;
+          }
+        });
+
+        return nextValue;
+      });
+    },
+    [],
+  );
+
+  // Stop any active speech recognition / recorder on unmount
+  useEffect(() => {
+    return () => {
+      recordingActiveRef.current = false;
+      try {
+        recognitionRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
   const transcribeBlob = async (blob: Blob) => {
     if (blob.size < 256) {
       setAudioHint("No audio recorded (recording was empty or too short).");
@@ -995,7 +1097,7 @@ export const SessionCanvas: React.FC = memo(() => {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
       });
       if (res.text) {
-        setDraft((prev) => (prev ? `${prev} ${res.text}` : res.text));
+        insertDictatedText(res.text, "final");
       } else if (res.warning) {
         setAudioHint(res.warning);
       } else {
@@ -1012,20 +1114,7 @@ export const SessionCanvas: React.FC = memo(() => {
     }
   };
 
-  const toggleRecording = async () => {
-    if (recording && mediaRecorderRef.current) {
-      const rec = mediaRecorderRef.current;
-      setRecording(false);
-      if (rec.state !== "inactive") {
-        try {
-          rec.stop();
-        } catch {
-          // ignore if already stopped
-        }
-      }
-      return;
-    }
-    setAudioHint(null);
+  const startMediaRecorderFallback = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
@@ -1049,14 +1138,150 @@ export const SessionCanvas: React.FC = memo(() => {
       };
       mediaRecorderRef.current = recorder;
       recorder.start();
+      recordingActiveRef.current = true;
       setRecording(true);
     } catch (err: unknown) {
+      recordingActiveRef.current = false;
+      setRecording(false);
       setAudioHint(
         err instanceof Error
           ? `Microphone error: ${err.message}`
           : "Could not access microphone",
       );
     }
+  };
+
+  const toggleRecording = async () => {
+    if (recording) {
+      recordingActiveRef.current = false;
+      interimRangeRef.current = null;
+      setRecording(false);
+      if (recognitionRef.current) {
+        const rec = recognitionRef.current;
+        recognitionRef.current = null;
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (mediaRecorderRef.current) {
+        const rec = mediaRecorderRef.current;
+        if (rec.state !== "inactive") {
+          try {
+            rec.stop();
+          } catch {
+            // ignore if already stopped
+          }
+        }
+      }
+      return;
+    }
+
+    setAudioHint(null);
+    interimRangeRef.current = null;
+
+    // Prefer live browser SpeechRecognition so words stream directly into the cursor
+    // while allowing full concurrent editing in the textarea.
+    type SpeechRecognitionCtor = new () => {
+      continuous: boolean;
+      interimResults: boolean;
+      lang: string;
+      onresult: ((ev: {
+        resultIndex: number;
+        results: ArrayLike<{
+          isFinal: boolean;
+          0: { transcript: string };
+        }>;
+      }) => void) | null;
+      onerror: ((ev: { error: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+      abort: () => void;
+    };
+
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor;
+      webkitSpeechRecognition?: SpeechRecognitionCtor;
+    };
+    const SpeechRec = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+
+    if (SpeechRec) {
+      try {
+        const rec = new SpeechRec();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = navigator.language || "en-US";
+
+        rec.onresult = (ev) => {
+          let finalChunk = "";
+          let interimChunk = "";
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const res = ev.results[i];
+            if (!res) continue;
+            const text = res[0]?.transcript ?? "";
+            if (res.isFinal) finalChunk += text;
+            else interimChunk += text;
+          }
+          if (finalChunk.trim()) {
+            insertDictatedText(finalChunk, "final");
+          }
+          if (interimChunk.trim()) {
+            insertDictatedText(interimChunk, "interim");
+          } else if (finalChunk.trim()) {
+            interimRangeRef.current = null;
+          }
+        };
+
+        rec.onerror = (ev) => {
+          if (ev.error === "no-speech" || ev.error === "aborted") return;
+          // If live Web Speech service is unavailable (e.g. offline/network), fall back to MediaRecorder
+          if (ev.error === "network" || ev.error === "service-not-allowed") {
+            recognitionRef.current = null;
+            interimRangeRef.current = null;
+            try {
+              rec.abort();
+            } catch {
+              // ignore
+            }
+            void startMediaRecorderFallback();
+            return;
+          }
+          recordingActiveRef.current = false;
+          recognitionRef.current = null;
+          interimRangeRef.current = null;
+          setRecording(false);
+          setAudioHint(`Speech recognition error: ${ev.error}`);
+        };
+
+        rec.onend = () => {
+          // Keep listening seamlessly across natural pauses until the user clicks Stop
+          if (recordingActiveRef.current && recognitionRef.current === rec) {
+            interimRangeRef.current = null;
+            try {
+              rec.start();
+            } catch {
+              recordingActiveRef.current = false;
+              recognitionRef.current = null;
+              setRecording(false);
+            }
+          }
+        };
+
+        recognitionRef.current = rec;
+        recordingActiveRef.current = true;
+        setRecording(true);
+        rec.start();
+        composerRef.current?.focus();
+        return;
+      } catch {
+        recognitionRef.current = null;
+        recordingActiveRef.current = false;
+      }
+    }
+
+    await startMediaRecorderFallback();
   };
 
   return (
@@ -1273,9 +1498,31 @@ export const SessionCanvas: React.FC = memo(() => {
               </div>
             )}
             <textarea
+              ref={composerRef}
               rows={3}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                // Any manual edit locks in existing text so live dictation never overwrites user edits
+                interimRangeRef.current = null;
+                setDraft(e.target.value);
+                cursorRef.current = {
+                  start: e.target.selectionStart ?? e.target.value.length,
+                  end: e.target.selectionEnd ?? e.target.value.length,
+                };
+              }}
+              onSelect={() => {
+                if (programmaticSelectionRef.current) {
+                  programmaticSelectionRef.current = false;
+                  return;
+                }
+                interimRangeRef.current = null;
+                syncCursorFromTextarea();
+              }}
+              onClick={() => {
+                interimRangeRef.current = null;
+                syncCursorFromTextarea();
+              }}
+              onKeyUp={syncCursorFromTextarea}
               onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
