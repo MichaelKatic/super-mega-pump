@@ -14,6 +14,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
+  FileCheck2,
   GitBranch,
   Loader2,
   Mic,
@@ -21,10 +23,12 @@ import {
   Paperclip,
   Pencil,
   Send,
+  ShieldAlert,
   Sparkles,
   User,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   ChatImageAttachment,
@@ -506,6 +510,112 @@ const ComposerModelOverridePicker: React.FC<{
   );
 });
 
+type PermissionModeValue = "acceptEdits" | "auto" | "manual" | "plan";
+
+const PERMISSION_MODES: Array<{
+  value: PermissionModeValue;
+  label: string;
+  description: string;
+  icon: React.ReactNode;
+}> = [
+  {
+    value: "acceptEdits",
+    label: "Accept Edits",
+    description: "Auto-approve file edits; ask before risky commands",
+    icon: <FileCheck2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />,
+  },
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Run tools and edits autonomously",
+    icon: <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-400" />,
+  },
+  {
+    value: "manual",
+    label: "Manual Approval",
+    description: "Ask permission before edits or commands",
+    icon: <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />,
+  },
+  {
+    value: "plan",
+    label: "Plan Only",
+    description: "Read-only research & planning without edits",
+    icon: <ClipboardList className="h-3.5 w-3.5 shrink-0 text-violet-400" />,
+  },
+];
+
+const PermissionModePicker: React.FC<{
+  value: PermissionModeValue;
+  onChange: (next: PermissionModeValue) => void;
+}> = memo(({ value, onChange }) => {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const current =
+    PERMISSION_MODES.find((m) => m.value === value) ?? PERMISSION_MODES[0]!;
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title={current.description}
+        className="inline-flex items-center gap-1.5 rounded border border-slate-700/80 bg-[#131922] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-white"
+      >
+        {current.icon}
+        <span>{current.label}</span>
+        <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+      </button>
+
+      {open && (
+        <div className="absolute bottom-full left-0 z-50 mb-1.5 w-56 rounded-lg border border-slate-700/90 bg-[#0d1117] p-1 shadow-2xl">
+          {PERMISSION_MODES.map((m) => (
+            <button
+              key={m.value}
+              type="button"
+              onClick={() => {
+                onChange(m.value);
+                setOpen(false);
+              }}
+              className={`flex w-full items-start gap-2 rounded px-2 py-1.5 text-left transition ${
+                m.value === value
+                  ? "bg-cyan-500/20 text-cyan-100"
+                  : "text-slate-200 hover:bg-slate-800"
+              }`}
+            >
+              <span className="mt-0.5">{m.icon}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-xs font-medium">{m.label}</span>
+                <span className="block text-[10px] leading-tight text-slate-400">
+                  {m.description}
+                </span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
 const MessageItemRow: React.FC<{
   item: DisplayItem;
   sessionOrigin?: OriginTool;
@@ -825,6 +935,14 @@ export const SessionCanvas: React.FC = memo(() => {
     [activeSessionId, createSideChat],
   );
   const items = useMemo(() => buildDisplayItems(events), [events]);
+
+  // Auto-resize the composer textarea from 1 line tall up to max 160px as lines are added
+  useLayoutEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [draft]);
 
   // Reset message window when switching conversations
   useEffect(() => {
@@ -1357,7 +1475,10 @@ export const SessionCanvas: React.FC = memo(() => {
           <div className="flex min-w-0 items-center gap-2">
             {activeSession && (
               <span className="shrink-0">
-                <OriginIcon origin={activeSession.originTool} />
+                <OriginIcon
+                  origin={activeSession.originTool}
+                  working={activeSession.status === "running"}
+                />
               </span>
             )}
             {activeSession && editingTitle ? (
@@ -1564,7 +1685,7 @@ export const SessionCanvas: React.FC = memo(() => {
             )}
             <textarea
               ref={composerRef}
-              rows={3}
+              rows={1}
               value={draft}
               onChange={(e) => {
                 // Any manual edit locks in existing text so live dictation never overwrites user edits
@@ -1600,7 +1721,7 @@ export const SessionCanvas: React.FC = memo(() => {
                   ? "Queue a follow-up message..."
                   : "Ask anything..."
               }
-              className="w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              className="max-h-40 w-full resize-none overflow-y-auto bg-transparent text-sm leading-6 text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1611,24 +1732,10 @@ export const SessionCanvas: React.FC = memo(() => {
                   onChange={setSelectedModelId}
                 />
 
-                <select
+                <PermissionModePicker
                   value={permissionMode}
-                  onChange={(e) =>
-                    setPermissionMode(
-                      e.target.value as
-                        | "acceptEdits"
-                        | "auto"
-                        | "manual"
-                        | "plan",
-                    )
-                  }
-                  className="rounded border bg-[#131922] px-2 py-1 text-[11px] text-slate-200"
-                >
-                  <option value="acceptEdits">Accept Edits</option>
-                  <option value="auto">Auto</option>
-                  <option value="manual">Manual Approval</option>
-                  <option value="plan">Plan Only</option>
-                </select>
+                  onChange={setPermissionMode}
+                />
               </div>
 
               <div className="flex items-center gap-2">

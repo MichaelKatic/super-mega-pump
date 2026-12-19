@@ -83,8 +83,17 @@ export const ProviderBrandIcon: React.FC<{
   model?: string | null;
   size?: "xs" | "sm" | "md";
   framed?: boolean;
+  working?: boolean;
   title?: string;
-}> = ({ origin, provider, model, size = "sm", framed = false, title }) => {
+}> = ({
+  origin,
+  provider,
+  model,
+  size = "sm",
+  framed = false,
+  working = false,
+  title,
+}) => {
   const brand = resolveAiBrand({ origin, provider, model });
   const meta = BRAND_META[brand];
   const imgSize =
@@ -92,30 +101,59 @@ export const ProviderBrandIcon: React.FC<{
   const frameSize =
     size === "md" ? "h-7 w-7 rounded-lg" : "h-5 w-5 rounded-md";
 
+  const iconVisual = working ? (
+    <span
+      className={`smp-working-icon-jump relative inline-flex shrink-0 items-center justify-center ${imgSize}`}
+    >
+      <img
+        src={meta.src}
+        alt={meta.label}
+        draggable={false}
+        className={`${imgSize} select-none object-contain opacity-30`}
+      />
+      <span
+        aria-hidden
+        className="smp-working-icon-wipe pointer-events-none absolute inset-0"
+        style={{
+          WebkitMaskImage: `url(${meta.src})`,
+          maskImage: `url(${meta.src})`,
+          WebkitMaskSize: "contain",
+          maskSize: "contain",
+          WebkitMaskRepeat: "no-repeat",
+          maskRepeat: "no-repeat",
+          WebkitMaskPosition: "center",
+          maskPosition: "center",
+        }}
+      />
+    </span>
+  ) : (
+    <img
+      src={meta.src}
+      alt={meta.label}
+      title={framed ? undefined : (title ?? meta.label)}
+      draggable={false}
+      className={`${imgSize} shrink-0 select-none object-contain`}
+    />
+  );
+
   if (framed) {
     return (
       <span
         title={title ?? meta.label}
         className={`inline-flex shrink-0 items-center justify-center ring-1 ${frameSize} ${meta.badgeBg}`}
       >
-        <img
-          src={meta.src}
-          alt={meta.label}
-          draggable={false}
-          className={`${imgSize} select-none object-contain`}
-        />
+        {iconVisual}
       </span>
     );
   }
 
   return (
-    <img
-      src={meta.src}
-      alt={meta.label}
+    <span
       title={title ?? meta.label}
-      draggable={false}
-      className={`${imgSize} shrink-0 select-none object-contain`}
-    />
+      className="inline-flex shrink-0 items-center justify-center"
+    >
+      {iconVisual}
+    </span>
   );
 };
 
@@ -130,14 +168,20 @@ const ORIGIN_LABELS: Record<OriginTool, string> = {
 export const OriginIcon: React.FC<{
   origin: OriginTool;
   showLabel?: boolean;
-}> = ({ origin, showLabel = false }) => {
+  working?: boolean;
+}> = ({ origin, showLabel = false, working = false }) => {
   const label = ORIGIN_LABELS[origin] ?? "Super Mega Pump";
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1.5"
-      title={`Originated in ${label}`}
+      title={working ? `${label} — working…` : `Originated in ${label}`}
     >
-      <ProviderBrandIcon origin={origin} size="xs" title={`Originated in ${label}`} />
+      <ProviderBrandIcon
+        origin={origin}
+        size="xs"
+        working={working}
+        title={working ? `${label} — working…` : `Originated in ${label}`}
+      />
       {showLabel && (
         <span className="text-[11px] font-medium text-slate-300">{label}</span>
       )}

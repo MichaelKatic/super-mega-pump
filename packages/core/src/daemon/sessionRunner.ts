@@ -183,7 +183,8 @@ export class SessionRunner {
       }
     }
 
-    // Save pasted images to disk so AI CLIs can inspect them and UI can render thumbnails
+    // Save pasted images inside the project's .smp-attachments/ folder so AI CLIs
+    // (Claude Code, Codex, Antigravity) can read them without outside-workspace sandbox blocks.
     const savedImages: Array<{
       name: string;
       mimeType: string;
@@ -191,9 +192,7 @@ export class SessionRunner {
       dataUrl: string;
     }> = [];
     if (images && images.length > 0) {
-      const pumpHome =
-        process.env.PUMP_HOME_DIR ?? path.join(os.homedir(), ".super-mega-pump");
-      const attachDir = path.join(pumpHome, "attachments", sessionId);
+      const attachDir = path.join(session.cwd, ".smp-attachments");
       fs.mkdirSync(attachDir, { recursive: true });
       const ts = Date.now();
       images.forEach((img, idx) => {

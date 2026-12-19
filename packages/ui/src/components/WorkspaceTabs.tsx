@@ -389,7 +389,10 @@ export const WorkspaceTabs: React.FC = memo(() => {
                 {/* Kind icon */}
                 {tab.kind === "chat" ? (
                   session ? (
-                    <OriginIcon origin={session.originTool} />
+                    <OriginIcon
+                      origin={session.originTool}
+                      working={session.status === "running"}
+                    />
                   ) : (
                     <MessageSquare className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
                   )

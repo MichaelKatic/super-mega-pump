@@ -8,6 +8,7 @@ out/
 *.db-wal
 *.db-shm
 .super-mega-pump/
+.smp-attachments/
 .env
 .env.*
 SuperMegaPump.exe

@@ -495,7 +495,10 @@ export const Sidebar: React.FC = memo(() => {
             {options?.isSideChat && (
               <GitBranch className="h-3 w-3 shrink-0 text-violet-400" />
             )}
-            <OriginIcon origin={session.originTool} />
+            <OriginIcon
+              origin={session.originTool}
+              working={session.status === "running"}
+            />
             {isRenaming ? (
               <input
                 autoFocus

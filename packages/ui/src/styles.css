@@ -69,6 +69,74 @@
   background: #475569;
 }
 
+/* ── Active / Working Chat Icon Animations ───────────────────────────── */
+@keyframes smp-icon-jump {
+  /* 0% - 16%: slow squish down 25% vertically, stretch 10% horizontally (bottom anchored) */
+  0% {
+    transform: translateY(0) scaleX(1) scaleY(1);
+    animation-timing-function: ease-in-out;
+  }
+  16% {
+    transform: translateY(0) scaleX(1.1) scaleY(0.75);
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  /* 16% - 24%: quick launch stretch up to 110% tall, 50% narrow horizontally */
+  24% {
+    transform: translateY(0) scaleX(0.5) scaleY(1.1);
+    animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+  }
+  /* 24% - 34%: lift off the bottom mount smoothly */
+  34% {
+    transform: translateY(-5px) scaleX(0.92) scaleY(1.05);
+    animation-timing-function: cubic-bezier(0.32, 0, 0.67, 0);
+  }
+  /* 34% - 42%: land back on bottom mount with slight compression */
+  42% {
+    transform: translateY(0) scaleX(1.07) scaleY(0.92);
+    animation-timing-function: ease-out;
+  }
+  /* 42% - 47%: subtle rubberband overshoot */
+  47% {
+    transform: translateY(0) scaleX(0.97) scaleY(1.03);
+    animation-timing-function: ease-in-out;
+  }
+  /* 47% - 50%: settle back to rest, then sit for ~1 second (50% - 100%) */
+  50%,
+  100% {
+    transform: translateY(0) scaleX(1) scaleY(1);
+  }
+}
+
+@keyframes smp-icon-color-wipe {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 300% 50%;
+  }
+}
+
+.smp-working-icon-jump {
+  transform-origin: 50% 100%;
+  will-change: transform;
+  animation: smp-icon-jump 2s infinite;
+}
+
+.smp-working-icon-wipe {
+  background: linear-gradient(
+    115deg,
+    #facc15 0%,
+    #fb923c 18%,
+    #fb7185 36%,
+    #22d3ee 54%,
+    #a855f7 72%,
+    #f472b6 88%,
+    #facc15 100%
+  );
+  background-size: 300% 100%;
+  animation: smp-icon-color-wipe 1.8s linear infinite;
+}
+
 /* ── Startup Intro Animation ─────────────────────────────────────────── */
 @keyframes smp-intro-in {
   0% {
