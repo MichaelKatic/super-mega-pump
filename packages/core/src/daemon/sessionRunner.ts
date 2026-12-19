@@ -1,0 +1,417 @@
+import type {
+  JournalEvent,
+  ProjectAiNotesState,
+  ProviderCliStatus,
+  ProviderId,
+  Session,
+} from "@pump/shared";
+import type { AccountProfileManager } from "../accounts/profileManager.js";
+import type { PumpStore } from "../db/repositories.js";
+import { ClaudeCodeAdapter } from "../providers/claudeAdapter.js";
+import { createAntigravityAdapter } from "../providers/antigravityAdapter.js";
+import { createCodexAdapter } from "../providers/codexAdapter.js";
+import { createOllamaAdapter } from "../providers/ollamaAdapter.js";
+import type { ProviderAdapter, ProviderTurnHandle } from "../providers/types.js";
+import type { ModelRoutingManager } from "../models/modelRouter.js";
+import {
+  AiNotesManager,
+  looksLikeProjectDirective,
+} from "../notes/aiNotesManager.js";
+import type { ProcessManager } from "../processes/processManager.js";
+import type { ToolPolicyManager } from "../tools/toolPolicyManager.js";
+
+interface ActiveRun {
+  handle: ProviderTurnHandle;
+  pausingForUpdate: boolean;
+  userAborted: boolean;
+}
+
+export class SessionRunner {
+  private readonly adapters = new Map<ProviderId, ProviderAdapter>();
+  private readonly activeRuns = new Map<string, ActiveRun>();
+  public draining = false;
+
+  constructor(
+    private readonly store: PumpStore,
+    private readonly accounts: AccountProfileManager,
+    private readonly toolPolicies: ToolPolicyManager,
+    private readonly processes: ProcessManager,
+    private readonly modelRouter: ModelRoutingManager,
+    private readonly aiNotes: AiNotesManager,
+    private readonly emitEvent: (event: JournalEvent) => void,
+    private readonly emitSession: (session: Session) => void,
+    private readonly emitNotesUpdated: (state: ProjectAiNotesState) => void,
+  ) {
+    const claude = new ClaudeCodeAdapter();
+    const codex = createCodexAdapter();
+    const agy = createAntigravityAdapter();
+    const ollama = createOllamaAdapter();
+    this.adapters.set(claude.provider, claude);
+    this.adapters.set(codex.provider, codex);
+    this.adapters.set(agy.provider, agy);
+    this.adapters.set(ollama.provider, ollama);
+  }
+
+  private cachedProviders: { at: number; data: ProviderCliStatus[] } | null = null;
+
+  async checkProviders(force = false): Promise<ProviderCliStatus[]> {
+    if (
+      !force &&
+      this.cachedProviders &&
+      Date.now() - this.cachedProviders.at < 60_000
+    ) {
+      return this.cachedProviders.data;
+    }
+    const results = await Promise.all(
+      Array.from(this.adapters.values()).map((a) => a.detectCli()),
+    );
+    this.cachedProviders = { at: Date.now(), data: results };
+    return results;
+  }
+
+  getActiveCount(): number {
+    return this.activeRuns.size;
+  }
+
+  getPausedCount(): number {
+    return this.store
+      .listSessions()
+      .filter((s) => s.status === "paused_for_update").length;
+  }
+
+  async sendPrompt(
+    sessionId: string,
+    prompt: string,
+    permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
+  ): Promise<Session> {
+    if (this.draining) {
+      throw new Error("Daemon is draining for update. Resume after restart.");
+    }
+
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    if (this.activeRuns.has(sessionId)) {
+      const updated = this.store.updateSession(sessionId, {
+        queuedPrompt: prompt,
+      });
+      this.emitSession(updated);
+      return updated;
+    }
+
+    // Cross-tool continuation: if session originated in Antigravity/Codex/Gemini,
+    // run via Claude adapter while keeping originTool & externalSessionId intact.
+    let effectiveProvider = session.provider;
+    let adapter = this.adapters.get(effectiveProvider);
+    if (!adapter || !(adapter.supported ?? adapter.supportedInMilestone1)) {
+      effectiveProvider = "claude";
+      adapter = this.adapters.get("claude");
+    }
+    if (!adapter) {
+      throw new Error(`Unsupported provider: ${session.provider}`);
+    }
+
+    const account = session.accountId
+      ? this.store.getAccount(session.accountId)
+      : null;
+    const env = this.accounts.resolveEnv(effectiveProvider, account);
+    const toolPolicy = await this.toolPolicies.buildClaudeToolArgs(sessionId);
+    const routingModel = this.modelRouter.getModelForTask("task:pump_routing");
+    const modelForTurn =
+      routingModel && routingModel.provider === effectiveProvider
+        ? routingModel.modelName
+        : undefined;
+
+    const isCrossToolImported =
+      session.originTool !== "pump" && session.originTool !== "claude_code";
+    const continuationKey = `pump_continuation_id:${sessionId}`;
+    const resumeId = isCrossToolImported
+      ? this.store.getSetting(continuationKey)
+      : session.externalSessionId;
+
+    if (isCrossToolImported && !resumeId) {
+      const priorEvents = this.store
+        .getEvents(sessionId)
+        .filter((e) => e.type === "user_message" || e.type === "assistant_message")
+        .slice(-10);
+      if (priorEvents.length > 0) {
+        const transcriptSnippet = priorEvents
+          .map((e) => {
+            const role = e.type === "user_message" ? "User" : "Assistant";
+            return `${role}: ${String(e.payload.text ?? "").slice(0, 600)}`;
+          })
+          .join("\n\n");
+        const prefix = `Continuing a conversation imported from ${session.originTool}. Prior context:\n${transcriptSnippet}`;
+        toolPolicy.systemPromptNotice = toolPolicy.systemPromptNotice
+          ? `${prefix}\n\n${toolPolicy.systemPromptNotice}`
+          : prefix;
+      }
+    }
+
+    // Auto-update AI tooling notes if user sent a non-conflicting project directive
+    if (looksLikeProjectDirective(prompt)) {
+      try {
+        const proposal = this.aiNotes.proposeChange(session.projectId, prompt);
+        if (!proposal.requiresConfirmation) {
+          const updatedNotes = this.aiNotes.applyChange({
+            projectId: session.projectId,
+            requestText: prompt,
+          });
+          this.emitNotesUpdated(updatedNotes);
+        }
+      } catch {
+        // Non-fatal if notes update fails
+      }
+    }
+
+    // Update title on first real prompt if still default
+    const isDefaultTitle =
+      session.title === "New Session" || session.title.startsWith("External ");
+    const nextTitle = isDefaultTitle
+      ? prompt.slice(0, 72).replace(/\s+/g, " ").trim() || session.title
+      : session.title;
+
+    const userEvent = this.store.appendEvent(sessionId, "user_message", {
+      text: prompt,
+    });
+    this.emitEvent(userEvent);
+
+    const runningSession = this.store.updateSession(sessionId, {
+      title: nextTitle,
+      status: "running",
+      queuedPrompt: null,
+    });
+    this.emitSession(runningSession);
+
+    const runState: ActiveRun = {
+      handle: null as unknown as ProviderTurnHandle,
+      pausingForUpdate: false,
+      userAborted: false,
+    };
+
+    const handle = adapter.startTurn({
+      cwd: runningSession.cwd,
+      prompt,
+      externalSessionId: resumeId,
+      account,
+      env,
+      model: modelForTurn,
+      permissionMode,
+      toolPolicy,
+      callbacks: {
+        onExternalSessionId: (externalSessionId) => {
+          if (isCrossToolImported) {
+            this.store.setSetting(continuationKey, externalSessionId);
+            return;
+          }
+          const current = this.store.getSession(sessionId);
+          if (current && current.externalSessionId !== externalSessionId) {
+            const patched = this.store.updateSession(sessionId, {
+              externalSessionId,
+            });
+            this.emitSession(patched);
+          }
+        },
+        onEvent: (type, payload) => {
+          const ev = this.store.appendEvent(sessionId, type, payload);
+          this.emitEvent(ev);
+
+          if (type === "question_prompt" || type === "approval_request") {
+            const waiting = this.store.updateSession(sessionId, {
+              status: "waiting_input",
+            });
+            this.emitSession(waiting);
+          } else if (type === "files_touched" && Array.isArray(payload.files)) {
+            const files = payload.files.filter(
+              (f): f is string => typeof f === "string",
+            );
+            if (files.length > 0) {
+              const patched = this.store.updateSession(sessionId, {
+                touchedFiles: files,
+              });
+              this.emitSession(patched);
+            }
+          } else if (type === "tool_call") {
+            const toolName = String(payload.toolName ?? "");
+            const input =
+              payload.input && typeof payload.input === "object"
+                ? (payload.input as Record<string, unknown>)
+                : {};
+            this.toolPolicies.flagToolCall(runningSession.projectId, toolName, input);
+            if (
+              (toolName === "Bash" || toolName === "PowerShell") &&
+              typeof input.command === "string"
+            ) {
+              this.processes.recordChatToolStart({
+                toolId: String(payload.toolId ?? ""),
+                projectId: runningSession.projectId,
+                sessionId,
+                sessionTitle: nextTitle,
+                cwd: runningSession.cwd,
+                commandLine: input.command,
+              });
+            }
+          } else if (type === "tool_result") {
+            this.processes.recordChatToolFinish({
+              toolId: String(payload.toolId ?? ""),
+              isError: Boolean(payload.isError),
+              output: String(payload.content ?? ""),
+            });
+          } else if (type === "session_completed") {
+            const costUsd =
+              typeof payload.totalCostUsd === "number" ? payload.totalCostUsd : 0;
+            this.store.recordUsage({
+              sessionId,
+              taskId: "task:pump_routing",
+              provider: runningSession.provider,
+              modelId: routingModel?.id ?? `${runningSession.provider}:default`,
+              tokensUsed: 0,
+              costUsd,
+            });
+          }
+        },
+        onExit: (code, interrupted) => {
+          this.activeRuns.delete(sessionId);
+          this.processes.finishAllForSession(sessionId);
+          const latest = this.store.getSession(sessionId);
+          if (!latest) return;
+
+          let nextStatus: Session["status"] = "completed";
+          if (runState.pausingForUpdate) {
+            nextStatus = "paused_for_update";
+          } else if (runState.userAborted || interrupted) {
+            nextStatus = "idle";
+          } else if (code !== 0) {
+            nextStatus = "error";
+          }
+
+          const updated = this.store.updateSession(sessionId, {
+            status: nextStatus,
+          });
+          this.emitSession(updated);
+
+          if (
+            nextStatus === "completed" &&
+            updated.queuedPrompt &&
+            !this.draining
+          ) {
+            const nextPrompt = updated.queuedPrompt;
+            void this.sendPrompt(sessionId, nextPrompt, permissionMode);
+          }
+        },
+      },
+    });
+
+    runState.handle = handle;
+    this.activeRuns.set(sessionId, runState);
+
+    return runningSession;
+  }
+
+  respondInput(
+    sessionId: string,
+    promptId: string,
+    response: string,
+    approved = true,
+  ): void {
+    const active = this.activeRuns.get(sessionId);
+    if (active) {
+      active.handle.respondControlRequest(promptId, {
+        approved,
+        responseText: response,
+      });
+      const updated = this.store.updateSession(sessionId, {
+        status: "running",
+      });
+      this.emitSession(updated);
+    }
+    const ev = this.store.appendEvent(sessionId, "user_message", {
+      text: response,
+      inResponseTo: promptId,
+      approved,
+    });
+    this.emitEvent(ev);
+  }
+
+  async pauseSession(
+    sessionId: string,
+    forUpdate = false,
+  ): Promise<Session> {
+    const active = this.activeRuns.get(sessionId);
+    if (!active) {
+      const existing = this.store.getSession(sessionId);
+      if (!existing) throw new Error(`Session not found: ${sessionId}`);
+      if (forUpdate && (existing.status === "running" || existing.status === "waiting_input")) {
+        const paused = this.store.updateSession(sessionId, {
+          status: "paused_for_update",
+        });
+        this.emitSession(paused);
+        return paused;
+      }
+      return existing;
+    }
+
+    active.pausingForUpdate = forUpdate;
+    await active.handle.pause();
+    return this.store.getSession(sessionId)!;
+  }
+
+  abortSession(sessionId: string): Session {
+    const active = this.activeRuns.get(sessionId);
+    if (active) {
+      active.userAborted = true;
+      active.handle.abort();
+    }
+    const updated = this.store.updateSession(sessionId, { status: "idle" });
+    this.emitSession(updated);
+    return updated;
+  }
+
+  async gracefulDrain(timeoutMs = 8000): Promise<string[]> {
+    this.draining = true;
+    const runningIds = Array.from(this.activeRuns.keys());
+    const pausedIds: string[] = [];
+
+    await Promise.race([
+      Promise.all(
+        runningIds.map(async (id) => {
+          await this.pauseSession(id, true);
+          pausedIds.push(id);
+        }),
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+
+    // Also mark any leftover waiting_input sessions as paused_for_update
+    for (const s of this.store.listSessions()) {
+      if (s.status === "running" || s.status === "waiting_input") {
+        this.store.updateSession(s.id, { status: "paused_for_update" });
+        if (!pausedIds.includes(s.id)) pausedIds.push(s.id);
+      }
+    }
+
+    return pausedIds;
+  }
+
+  async resumePaused(sessionIds?: string[]): Promise<string[]> {
+    this.draining = false;
+    const candidates = this.store
+      .listSessions()
+      .filter(
+        (s) =>
+          s.status === "paused_for_update" &&
+          (!sessionIds || sessionIds.includes(s.id)),
+      );
+
+    const resumed: string[] = [];
+    for (const session of candidates) {
+      const prompt =
+        session.queuedPrompt ??
+        "Continue from where you were paused for an application update.";
+      await this.sendPrompt(session.id, prompt);
+      resumed.push(session.id);
+    }
+    return resumed;
+  }
+}

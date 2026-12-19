@@ -1,0 +1,591 @@
+import crypto from "node:crypto";
+import type {
+  CostEstimateSummary,
+  InstalledToolPlan,
+  ModelCatalogEntry,
+  ProviderCliStatus,
+  ProviderId,
+  TaskCostBreakdown,
+  TaskModelRule,
+} from "@pump/shared";
+import type { PumpStore } from "../db/repositories.js";
+
+export const MODEL_CATALOG: ModelCatalogEntry[] = [
+  {
+    id: "claude:opus",
+    provider: "claude",
+    providerLabel: "Claude",
+    modelName: "opus",
+    displayName: "Claude Opus",
+    relativeCostMultiplier: 3.0,
+    inputCostPer1MUsd: 15,
+    outputCostPer1MUsd: 75,
+    tier: "frontier",
+  },
+  {
+    id: "claude:fable",
+    provider: "claude",
+    providerLabel: "Claude",
+    modelName: "fable",
+    displayName: "Claude Fable",
+    relativeCostMultiplier: 2.0,
+    inputCostPer1MUsd: 8,
+    outputCostPer1MUsd: 40,
+    tier: "frontier",
+  },
+  {
+    id: "claude:sonnet",
+    provider: "claude",
+    providerLabel: "Claude",
+    modelName: "sonnet",
+    displayName: "Claude Sonnet",
+    relativeCostMultiplier: 1.0,
+    inputCostPer1MUsd: 3,
+    outputCostPer1MUsd: 15,
+    tier: "balanced",
+  },
+  {
+    id: "claude:haiku",
+    provider: "claude",
+    providerLabel: "Claude",
+    modelName: "haiku",
+    displayName: "Claude Haiku",
+    relativeCostMultiplier: 0.25,
+    inputCostPer1MUsd: 0.8,
+    outputCostPer1MUsd: 4,
+    tier: "fast",
+  },
+  {
+    id: "codex:gpt-5.3-codex",
+    provider: "codex",
+    providerLabel: "OpenAI",
+    modelName: "gpt-5.3-codex",
+    displayName: "GPT-5.3 Codex",
+    relativeCostMultiplier: 2.5,
+    inputCostPer1MUsd: 10,
+    outputCostPer1MUsd: 40,
+    tier: "frontier",
+  },
+  {
+    id: "codex:gpt-5.2",
+    provider: "codex",
+    providerLabel: "OpenAI",
+    modelName: "gpt-5.2",
+    displayName: "GPT-5.2",
+    relativeCostMultiplier: 1.0,
+    inputCostPer1MUsd: 2.5,
+    outputCostPer1MUsd: 10,
+    tier: "balanced",
+  },
+  {
+    id: "codex:gpt-5-mini",
+    provider: "codex",
+    providerLabel: "OpenAI",
+    modelName: "gpt-5-mini",
+    displayName: "GPT-5 Mini",
+    relativeCostMultiplier: 0.2,
+    inputCostPer1MUsd: 0.4,
+    outputCostPer1MUsd: 1.6,
+    tier: "fast",
+  },
+  {
+    id: "agy:gemini-3.1-pro",
+    provider: "agy",
+    providerLabel: "Google Gemini",
+    modelName: "gemini-3.1-pro",
+    displayName: "Gemini 3.1 Pro",
+    relativeCostMultiplier: 1.2,
+    inputCostPer1MUsd: 3.5,
+    outputCostPer1MUsd: 14,
+    tier: "frontier",
+  },
+  {
+    id: "agy:gemini-3-flash",
+    provider: "agy",
+    providerLabel: "Google Gemini",
+    modelName: "gemini-3-flash",
+    displayName: "Gemini 3 Flash",
+    relativeCostMultiplier: 0.25,
+    inputCostPer1MUsd: 0.5,
+    outputCostPer1MUsd: 2,
+    tier: "balanced",
+  },
+  {
+    id: "agy:gemini-3-nano",
+    provider: "agy",
+    providerLabel: "Google Gemini",
+    modelName: "gemini-3-nano",
+    displayName: "Gemini 3 Nano",
+    relativeCostMultiplier: 0.08,
+    inputCostPer1MUsd: 0.1,
+    outputCostPer1MUsd: 0.4,
+    tier: "fast",
+  },
+  {
+    id: "ollama:qwen3-coder",
+    provider: "ollama",
+    providerLabel: "Local (Ollama)",
+    modelName: "qwen3-coder",
+    displayName: "Qwen3 Coder (Offline)",
+    relativeCostMultiplier: 0,
+    inputCostPer1MUsd: 0,
+    outputCostPer1MUsd: 0,
+    tier: "local",
+  },
+];
+
+const DEFAULT_TASK_RULES: TaskModelRule[] = [
+  {
+    id: "task:pump_routing",
+    taskKey: "pump_routing",
+    label: "Super Mega Pump Task Processing",
+    description:
+      "Routes incoming chat prompts, classifies task types, and coordinates background execution when starting a session.",
+    presetType: "orchestration",
+    modelId: "claude:sonnet",
+    locked: true,
+    enabled: true,
+    sortOrder: 1,
+  },
+  {
+    id: "task:code_planning",
+    taskKey: "code_planning",
+    label: "Code Planning",
+    description:
+      "Designs architecture, step-by-step plans, and file breakdowns before editing code.",
+    presetType: "planning",
+    modelId: "agy:gemini-3.1-pro",
+    locked: true,
+    enabled: true,
+    sortOrder: 2,
+  },
+  {
+    id: "task:simple_coding",
+    taskKey: "simple_coding",
+    label: "Simple Coding",
+    description:
+      "Handles quick edits, small refactors, bug fixes, and boilerplate generation.",
+    presetType: "coding",
+    modelId: "codex:gpt-5.2",
+    locked: true,
+    enabled: true,
+    sortOrder: 3,
+  },
+  {
+    id: "task:auto_code_review",
+    taskKey: "auto_code_review",
+    label: "Auto Code Review (Post-Task Set)",
+    description:
+      "Automatically runs after a full set of coding tasks completes to catch bugs, edge cases, and regressions.",
+    presetType: "review",
+    modelId: "claude:fable",
+    locked: true,
+    enabled: true,
+    sortOrder: 4,
+  },
+  {
+    id: "task:user_code_review",
+    taskKey: "user_code_review",
+    label: "User-Triggered Code Review",
+    description:
+      "Runs when you click Quick PR Review or manually request an on-demand diff audit.",
+    presetType: "review",
+    modelId: "agy:gemini-3-flash",
+    locked: true,
+    enabled: true,
+    sortOrder: 5,
+  },
+  {
+    id: "task:ai_notes",
+    taskKey: "ai_notes",
+    label: "AI Notes Detection / Consolidation / Generation",
+    description:
+      "Detects project instruction files, identifies rule contradictions, and regenerates the project's master AI_TOOLING.pump.md notes.",
+    presetType: "notes",
+    modelId: "agy:gemini-3-flash",
+    locked: true,
+    enabled: true,
+    sortOrder: 6,
+  },
+  {
+    id: "task:audio_transcription",
+    taskKey: "audio_transcription",
+    label: "Audio Transcription",
+    description:
+      "Converts recorded voice prompts or uploaded audio clips into text inside the prompt composer.",
+    presetType: "audio",
+    modelId: "codex:gpt-5-mini",
+    locked: true,
+    enabled: true,
+    sortOrder: 7,
+  },
+  // Starter user-defined tasks
+  {
+    id: "task:custom_deep_debug",
+    taskKey: "deep_debugging",
+    label: "Deep Architecture & Hard Debugging",
+    description:
+      "Multi-file root-cause investigation and complex state or concurrency debugging.",
+    presetType: "coding",
+    modelId: "claude:opus",
+    locked: false,
+    enabled: true,
+    sortOrder: 100,
+  },
+  {
+    id: "task:custom_test_writing",
+    taskKey: "test_writing",
+    label: "Test Generation & Verification",
+    description:
+      "Writes unit/integration tests and fixes failing assertions.",
+    presetType: "testing",
+    modelId: "codex:gpt-5.3-codex",
+    locked: false,
+    enabled: true,
+    sortOrder: 101,
+  },
+  {
+    id: "task:custom_pr_summary",
+    taskKey: "pr_summary",
+    label: "PR Summaries & Commit Messages",
+    description:
+      "Drafts concise PR descriptions, changelogs, and commit messages.",
+    presetType: "docs",
+    modelId: "agy:gemini-3-nano",
+    locked: false,
+    enabled: true,
+    sortOrder: 102,
+  },
+];
+
+const DEFAULT_PLANS: Array<{
+  provider: ProviderId;
+  planName: string;
+  monthlyCostUsd: number;
+  utilizationPct: number;
+}> = [
+  {
+    provider: "claude",
+    planName: "Claude Max",
+    monthlyCostUsd: 200,
+    utilizationPct: 0,
+  },
+  {
+    provider: "codex",
+    planName: "ChatGPT Plus",
+    monthlyCostUsd: 20,
+    utilizationPct: 0,
+  },
+  {
+    provider: "agy",
+    planName: "Google AI Pro",
+    monthlyCostUsd: 20,
+    utilizationPct: 0,
+  },
+  {
+    provider: "ollama",
+    planName: "Local Offline",
+    monthlyCostUsd: 0,
+    utilizationPct: 0,
+  },
+];
+
+// Default baseline traffic share weights when a task has no recorded ledger entries yet
+const DEFAULT_TASK_WEIGHTS: Record<string, number> = {
+  "task:pump_routing": 0.12,
+  "task:code_planning": 0.15,
+  "task:simple_coding": 0.25,
+  "task:auto_code_review": 0.15,
+  "task:user_code_review": 0.1,
+  "task:ai_notes": 0.05,
+  "task:audio_transcription": 0.03,
+};
+
+export class ModelRoutingManager {
+  constructor(private readonly store: PumpStore) {
+    this.ensureSeeded();
+  }
+
+  private ensureSeeded(): void {
+    const existingTasks = this.store.listTaskModelRules();
+    const existingKeys = new Set(existingTasks.map((t) => t.taskKey));
+    for (const def of DEFAULT_TASK_RULES) {
+      if (!existingKeys.has(def.taskKey)) {
+        // Seed starter custom tasks only on initial empty setup; always ensure locked tasks exist
+        if (def.locked || existingTasks.length === 0) {
+          this.store.upsertTaskModelRule(def);
+        }
+      }
+    }
+
+    const existingPlans = new Map(
+      this.store.listProviderPlans().map((p) => [p.provider, p]),
+    );
+    for (const plan of DEFAULT_PLANS) {
+      if (!existingPlans.has(plan.provider)) {
+        this.store.upsertProviderPlan(plan);
+      }
+    }
+  }
+
+  getCatalog(): ModelCatalogEntry[] {
+    return MODEL_CATALOG;
+  }
+
+  getModelById(modelId: string): ModelCatalogEntry | undefined {
+    return MODEL_CATALOG.find((m) => m.id === modelId);
+  }
+
+  listTasks(): TaskModelRule[] {
+    this.ensureSeeded();
+    return this.store.listTaskModelRules();
+  }
+
+  getModelForTask(taskId: string): ModelCatalogEntry | undefined {
+    const task = this.listTasks().find(
+      (t) => t.id === taskId || t.taskKey === taskId,
+    );
+    if (!task) return undefined;
+    return this.getModelById(task.modelId);
+  }
+
+  updateTask(input: {
+    taskId: string;
+    modelId?: string;
+    label?: string;
+    description?: string;
+    presetType?: string;
+    enabled?: boolean;
+  }): TaskModelRule[] {
+    const all = this.listTasks();
+    const target = all.find((t) => t.id === input.taskId);
+    if (!target) {
+      throw new Error(`Task rule not found: ${input.taskId}`);
+    }
+    this.store.upsertTaskModelRule({
+      ...target,
+      modelId: input.modelId ?? target.modelId,
+      label: target.locked ? target.label : (input.label ?? target.label),
+      description: target.locked
+        ? target.description
+        : (input.description ?? target.description),
+      presetType: input.presetType ?? target.presetType,
+      enabled: input.enabled ?? target.enabled,
+    });
+    return this.listTasks();
+  }
+
+  addTask(input: {
+    label: string;
+    modelId: string;
+    description?: string;
+    presetType?: string;
+  }): TaskModelRule[] {
+    const all = this.listTasks();
+    const maxSort = all.reduce((m, t) => Math.max(m, t.sortOrder), 100);
+    const id = `task:custom_${crypto.randomUUID().slice(0, 8)}`;
+    const taskKey = input.label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_|_$/g, "");
+    this.store.upsertTaskModelRule({
+      id,
+      taskKey: `${taskKey || "custom"}_${Date.now().toString(36)}`,
+      label: input.label,
+      description: input.description ?? "User-defined routing rule.",
+      presetType: input.presetType,
+      modelId: input.modelId,
+      locked: false,
+      enabled: true,
+      sortOrder: maxSort + 1,
+    });
+    return this.listTasks();
+  }
+
+  removeTask(taskId: string): TaskModelRule[] {
+    this.store.deleteTaskModelRule(taskId);
+    return this.listTasks();
+  }
+
+  listPlans(cliStatuses: ProviderCliStatus[]): InstalledToolPlan[] {
+    this.ensureSeeded();
+    const saved = new Map(
+      this.store.listProviderPlans().map((p) => [p.provider, p]),
+    );
+    const statusMap = new Map(cliStatuses.map((s) => [s.provider, s]));
+
+    const providers: Array<{ provider: ProviderId; displayName: string }> = [
+      { provider: "claude", displayName: "Claude Code CLI" },
+      { provider: "codex", displayName: "OpenAI Codex CLI" },
+      { provider: "agy", displayName: "Google Antigravity CLI (agy)" },
+      { provider: "ollama", displayName: "Local Offline Models (Ollama)" },
+    ];
+
+    return providers.map(({ provider, displayName }) => {
+      const cli = statusMap.get(provider);
+      const p = saved.get(provider);
+      return {
+        provider,
+        displayName: cli?.displayName ?? displayName,
+        installed: cli?.installed ?? provider === "ollama",
+        executablePath: cli?.executablePath,
+        version: cli?.version,
+        planName: p?.planName ?? "Free / Pay-as-you-go",
+        monthlyCostUsd: p?.monthlyCostUsd ?? 0,
+        utilizationPct: p?.utilizationPct ?? 0,
+      };
+    });
+  }
+
+  updatePlan(
+    input: {
+      provider: ProviderId;
+      planName: string;
+      monthlyCostUsd: number;
+      utilizationPct?: number;
+    },
+    cliStatuses: ProviderCliStatus[],
+  ): InstalledToolPlan[] {
+    this.store.upsertProviderPlan(input);
+    return this.listPlans(cliStatuses);
+  }
+
+  estimateCost(
+    cliStatuses: ProviderCliStatus[],
+    draftAssignments?: Record<string, string>,
+  ): CostEstimateSummary {
+    const tasks = this.listTasks();
+    const plans = this.listPlans(cliStatuses);
+    const totalMonthlyPlanBudgetUsd = plans.reduce(
+      (sum, p) => sum + p.monthlyCostUsd,
+      0,
+    );
+
+    // 30-day ledger entries
+    const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const ledger = this.store.listUsage(thirtyDaysAgo);
+
+    const ledgerByTask = new Map<
+      string,
+      { tokens: number; costUsd: number; turns: number }
+    >();
+    for (const row of ledger) {
+      const prev = ledgerByTask.get(row.taskId) ?? {
+        tokens: 0,
+        costUsd: 0,
+        turns: 0,
+      };
+      prev.tokens += row.tokensUsed;
+      prev.costUsd += row.costUsd;
+      prev.turns += 1;
+      ledgerByTask.set(row.taskId, prev);
+    }
+
+    // Plan utilization spend per provider (e.g. 10% of $200 Claude plan = $20)
+    const planSpendByProvider = new Map<ProviderId, number>();
+    for (const plan of plans) {
+      planSpendByProvider.set(
+        plan.provider,
+        (plan.monthlyCostUsd * Math.max(0, Math.min(100, plan.utilizationPct))) /
+          100,
+      );
+    }
+
+    // Group tasks by current provider to attribute plan utilization proportionally
+    const weightByProvider = new Map<ProviderId, number>();
+    for (const task of tasks) {
+      const model = this.getModelById(task.modelId);
+      const prov = model?.provider ?? "claude";
+      const w = DEFAULT_TASK_WEIGHTS[task.id] ?? 0.05;
+      weightByProvider.set(prov, (weightByProvider.get(prov) ?? 0) + w);
+    }
+
+    let currentEstimatedSpendUsd = 0;
+    let projectedSpendUsd = 0;
+    const rawBreakdown: Array<{
+      task: TaskModelRule;
+      effectiveModelId: string;
+      tokensUsed: number;
+      turnsCount: number;
+      currentCost: number;
+      projectedCost: number;
+    }> = [];
+
+    for (const task of tasks) {
+      const currentModel = this.getModelById(task.modelId);
+      const currentProv = currentModel?.provider ?? "claude";
+      const ledgerStats = ledgerByTask.get(task.id) ?? {
+        tokens: 0,
+        costUsd: 0,
+        turns: 0,
+      };
+
+      const provPlanSpend = planSpendByProvider.get(currentProv) ?? 0;
+      const provTotalWeight = weightByProvider.get(currentProv) || 1;
+      const taskWeight = DEFAULT_TASK_WEIGHTS[task.id] ?? 0.05;
+      const attributedPlanSpend = provPlanSpend * (taskWeight / provTotalWeight);
+
+      const currentCost = ledgerStats.costUsd + attributedPlanSpend;
+
+      const draftModelId = draftAssignments?.[task.id] ?? task.modelId;
+      const draftModel = this.getModelById(draftModelId);
+
+      let projectedCost = currentCost;
+      if (draftModelId !== task.modelId && currentModel && draftModel) {
+        const curMult = Math.max(0.05, currentModel.relativeCostMultiplier);
+        const newMult = draftModel.relativeCostMultiplier;
+        // If current cost was 0 (fresh install with 0% utilization), show baseline monthly projection delta
+        const baseForDelta =
+          currentCost > 0 ? currentCost : taskWeight * 25 * curMult;
+        projectedCost =
+          currentCost > 0
+            ? currentCost * (newMult / curMult)
+            : baseForDelta * (newMult / curMult) - baseForDelta;
+        if (currentCost === 0) {
+          // Keep current at 0 while showing clean positive/negative delta
+          projectedCost = Math.max(0, currentCost + (newMult - curMult) * taskWeight * 25);
+        }
+      }
+
+      currentEstimatedSpendUsd += currentCost;
+      projectedSpendUsd += projectedCost;
+      rawBreakdown.push({
+        task,
+        effectiveModelId: draftModelId,
+        tokensUsed: ledgerStats.tokens,
+        turnsCount: ledgerStats.turns,
+        currentCost,
+        projectedCost,
+      });
+    }
+
+    const totalForShare = projectedSpendUsd > 0 ? projectedSpendUsd : 1;
+    const breakdown: TaskCostBreakdown[] = rawBreakdown.map((r) => ({
+      taskId: r.task.id,
+      taskLabel: r.task.label,
+      modelId: r.effectiveModelId,
+      tokensUsed: r.tokensUsed,
+      turnsCount: r.turnsCount,
+      sharePct:
+        projectedSpendUsd > 0
+          ? Math.round((r.projectedCost / totalForShare) * 1000) / 10
+          : 0,
+      estimatedCostUsd: Math.round(r.projectedCost * 100) / 100,
+    }));
+
+    const deltaUsd = Math.round((projectedSpendUsd - currentEstimatedSpendUsd) * 100) / 100;
+    const deltaPct =
+      currentEstimatedSpendUsd > 0
+        ? Math.round((deltaUsd / currentEstimatedSpendUsd) * 1000) / 10
+        : 0;
+
+    return {
+      totalMonthlyPlanBudgetUsd,
+      currentEstimatedSpendUsd: Math.round(currentEstimatedSpendUsd * 100) / 100,
+      projectedSpendUsd: Math.round(projectedSpendUsd * 100) / 100,
+      deltaUsd,
+      deltaPct,
+      breakdown,
+    };
+  }
+}

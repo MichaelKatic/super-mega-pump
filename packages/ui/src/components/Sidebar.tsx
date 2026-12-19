@@ -1,0 +1,1449 @@
+import React, { memo, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import {
+  Activity,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  CircleDot,
+  Compass,
+  Folder,
+  FolderGit2,
+  FolderPlus,
+  FolderTree,
+  GitBranch,
+  Layers,
+  Loader2,
+  PauseCircle,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Star,
+  Trash2,
+  Users,
+  Wrench,
+} from "lucide-react";
+import type { Project, ProjectFolder, Session, SessionStatus } from "@pump/shared";
+import { usePumpStore } from "../store/usePumpStore.js";
+import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
+import { OriginIcon } from "./OriginIcon.js";
+
+const HISTORY_LIMIT_OPTIONS = [1, 3, 5, 10, 25, 50, 100, 250] as const;
+
+function StatusBadge({ status }: { status: SessionStatus }) {
+  switch (status) {
+    case "running":
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+          running
+        </span>
+      );
+    case "waiting_input":
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+          <CircleDot className="h-2.5 w-2.5" />
+          input
+        </span>
+      );
+    case "paused_for_update":
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+          <PauseCircle className="h-2.5 w-2.5" />
+          paused
+        </span>
+      );
+    case "error":
+      return (
+        <span className="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-400">
+          error
+        </span>
+      );
+    default:
+      return null;
+  }
+}
+
+function sortSessionsForFolder(list: Session[]): Session[] {
+  return [...list].sort((a, b) => {
+    if (a.starred !== b.starred) return a.starred ? -1 : 1;
+    if (a.sortOrder !== b.sortOrder) {
+      // Unordered (0) falls back to recency; explicit positive sortOrders come first
+      if (a.sortOrder > 0 && b.sortOrder > 0) return a.sortOrder - b.sortOrder;
+      if (a.sortOrder > 0) return -1;
+      if (b.sortOrder > 0) return 1;
+    }
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
+export const Sidebar: React.FC = memo(() => {
+  const {
+    transport,
+    daemonStatus,
+    loadingProjects,
+    projects,
+    folders,
+    discoveredProjects,
+    sidebarHistoryLimit,
+    sessions,
+    accounts,
+    activeProjectId,
+    activeSessionId,
+    selectProject,
+    selectSession,
+    openProjectExplorer,
+    openProjectOverview,
+    addProject,
+    createSession,
+    toggleStarSession,
+    deleteSession,
+    moveAndReorderSession,
+    createFolder,
+    deleteFolder,
+    setSidebarHistoryLimit,
+    scanActiveProjectHistory,
+    discoverExternalProjects,
+    setAccountsModalOpen,
+    openToolsModal,
+    openModelsModal,
+    setSelfEditModalOpen,
+  } = usePumpStore(
+    useShallow((s) => ({
+      transport: s.transport,
+      daemonStatus: s.daemonStatus,
+      loadingProjects: s.loadingProjects,
+      projects: s.projects,
+      folders: s.folders,
+      discoveredProjects: s.discoveredProjects,
+      sidebarHistoryLimit: s.sidebarHistoryLimit,
+      sessions: s.sessions,
+      accounts: s.accounts,
+      activeProjectId: s.activeProjectId,
+      activeSessionId: s.activeSessionId,
+      selectProject: s.selectProject,
+      selectSession: s.selectSession,
+      openProjectExplorer: s.openProjectExplorer,
+      openProjectOverview: s.openProjectOverview,
+      addProject: s.addProject,
+      createSession: s.createSession,
+      toggleStarSession: s.toggleStarSession,
+      deleteSession: s.deleteSession,
+      moveAndReorderSession: s.moveAndReorderSession,
+      createFolder: s.createFolder,
+      deleteFolder: s.deleteFolder,
+      setSidebarHistoryLimit: s.setSidebarHistoryLimit,
+      scanActiveProjectHistory: s.scanActiveProjectHistory,
+      discoverExternalProjects: s.discoverExternalProjects,
+      setAccountsModalOpen: s.setAccountsModalOpen,
+      openToolsModal: s.openToolsModal,
+      openModelsModal: s.openModelsModal,
+      setSelfEditModalOpen: s.setSelfEditModalOpen,
+    })),
+  );
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<
+    Array<{ sessionId: string; projectId: string; title: string; snippet: string }>
+  >([]);
+  const {
+    sidebarTab,
+    projectGroups,
+    projectGroupByProjectId,
+    unreadSessionIds,
+    activityCategoryLimit,
+    setSidebarTab,
+    setActivityCategoryLimit,
+    createProjectGroup,
+    deleteProjectGroup,
+    toggleProjectGroupCollapsed,
+    assignProjectToGroup,
+    markSessionRead,
+    markAllSessionsRead,
+  } = useSidebarPrefsStore(
+    useShallow((s) => ({
+      sidebarTab: s.sidebarTab,
+      projectGroups: s.projectGroups,
+      projectGroupByProjectId: s.projectGroupByProjectId,
+      unreadSessionIds: s.unreadSessionIds,
+      activityCategoryLimit: s.activityCategoryLimit,
+      setSidebarTab: s.setSidebarTab,
+      setActivityCategoryLimit: s.setActivityCategoryLimit,
+      createProjectGroup: s.createProjectGroup,
+      deleteProjectGroup: s.deleteProjectGroup,
+      toggleProjectGroupCollapsed: s.toggleProjectGroupCollapsed,
+      assignProjectToGroup: s.assignProjectToGroup,
+      markSessionRead: s.markSessionRead,
+      markAllSessionsRead: s.markAllSessionsRead,
+    })),
+  );
+
+  const [manualPath, setManualPath] = useState("");
+  const [showPathPrompt, setShowPathPrompt] = useState(false);
+  const [showNewSectionPrompt, setShowNewSectionPrompt] = useState(false);
+  const [newSectionName, setNewSectionName] = useState("");
+  const [dragProjectId, setDragProjectId] = useState<string | null>(null);
+  const [dragOverSection, setDragOverSection] = useState<string | null>(null);
+  const [defaultSectionCollapsed, setDefaultSectionCollapsed] = useState(false);
+  const [collapsedActivitySections, setCollapsedActivitySections] = useState<
+    Record<string, boolean>
+  >({});
+  const [activityMounted, setActivityMounted] = useState(
+    () => sidebarTab === "activity",
+  );
+  const projectsScrollRef = useRef<HTMLDivElement | null>(null);
+  const activityScrollRef = useRef<HTMLDivElement | null>(null);
+  const [showDiscover, setShowDiscover] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [scanningProjectIds, setScanningProjectIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [newFolderParent, setNewFolderParent] = useState<string | null | undefined>(
+    undefined,
+  );
+  const [newFolderName, setNewFolderName] = useState("");
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  // Explicit expand state per project; falls back to "is active" when unset.
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [dragSessionId, setDragSessionId] = useState<string | null>(null);
+  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+
+  const handleSearch = async (q: string) => {
+    setSearchQuery(q);
+    if (!q.trim() || !transport) {
+      setSearchResults([]);
+      return;
+    }
+    const res = await transport.call("sessions.search", { query: q });
+    setSearchResults(res);
+  };
+
+  const handleAddProjectClick = async () => {
+    if (transport?.selectDirectory) {
+      await addProject();
+    } else {
+      setShowPathPrompt((v) => !v);
+    }
+  };
+
+  const handleDiscoverClick = async () => {
+    const next = !showDiscover;
+    setShowDiscover(next);
+    if (next) {
+      setDiscovering(true);
+      try {
+        await discoverExternalProjects();
+      } finally {
+        setDiscovering(false);
+      }
+    }
+  };
+
+  const isProjectExpanded = (projectId: string) =>
+    expandedProjects[projectId] ?? projectId === activeProjectId;
+
+  // Folder/session actions operate on the active project, so switch first.
+  const ensureProjectActive = async (projectId: string) => {
+    if (projectId !== activeProjectId) await selectProject(projectId);
+  };
+
+  const handleProjectClick = async (projectId: string) => {
+    const expanded = isProjectExpanded(projectId);
+    if (projectId !== activeProjectId) {
+      // Keep the previously active project open while switching.
+      setExpandedProjects((prev) => ({
+        ...prev,
+        ...(activeProjectId ? { [activeProjectId]: isProjectExpanded(activeProjectId) } : {}),
+        [projectId]: true,
+      }));
+      await selectProject(projectId);
+    } else {
+      setExpandedProjects((prev) => ({ ...prev, [projectId]: !expanded }));
+    }
+  };
+
+  const handleNewSession = async (folderId: string | null = null) => {
+    const defaultClaude =
+      accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
+    await createSession("claude", defaultClaude, folderId);
+  };
+
+  const handleCreateFolderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newFolderName.trim() || newFolderParent === undefined) return;
+    await createFolder(newFolderName.trim(), newFolderParent);
+    setNewFolderName("");
+    setNewFolderParent(undefined);
+  };
+
+  const handleDropOnSession = async (
+    targetSession: Session,
+    folderSessions: Session[],
+  ) => {
+    if (!dragSessionId || dragSessionId === targetSession.id) return;
+    const ids = folderSessions
+      .map((s) => s.id)
+      .filter((id) => id !== dragSessionId);
+    const targetIdx = ids.indexOf(targetSession.id);
+    if (targetIdx === -1) {
+      ids.push(dragSessionId);
+    } else {
+      ids.splice(targetIdx, 0, dragSessionId);
+    }
+    await moveAndReorderSession(dragSessionId, targetSession.folderId, ids);
+    setDragSessionId(null);
+    setDragOverTarget(null);
+  };
+
+  const handleDropOnFolder = async (
+    projectId: string,
+    folderId: string | null,
+  ) => {
+    if (!dragSessionId) return;
+    const targetList = sortSessionsForFolder(
+      sessions.filter(
+        (s) =>
+          s.projectId === projectId &&
+          s.folderId === folderId &&
+          s.id !== dragSessionId,
+      ),
+    );
+    const orderedIds = [dragSessionId, ...targetList.map((s) => s.id)];
+    await moveAndReorderSession(dragSessionId, folderId, orderedIds);
+    setDragSessionId(null);
+    setDragOverTarget(null);
+  };
+
+  const accountsById = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts],
+  );
+
+  const sessionsByProject = useMemo(() => {
+    const map = new Map<string, Session[]>();
+    for (const s of sessions) {
+      const list = map.get(s.projectId);
+      if (list) list.push(s);
+      else map.set(s.projectId, [s]);
+    }
+    return map;
+  }, [sessions]);
+
+  const foldersByProject = useMemo(() => {
+    const map = new Map<string, ProjectFolder[]>();
+    for (const f of folders) {
+      const list = map.get(f.projectId);
+      if (list) list.push(f);
+      else map.set(f.projectId, [f]);
+    }
+    return map;
+  }, [folders]);
+
+  const projectsById = useMemo(
+    () => new Map(projects.map((p) => [p.id, p])),
+    [projects],
+  );
+
+  const { sideChatsByParentId, childSideChatIds } = useMemo(() => {
+    const idSet = new Set(sessions.map((s) => s.id));
+    const byParent = new Map<string, Session[]>();
+    const childIds = new Set<string>();
+    for (const s of sessions) {
+      if (s.parentSessionId && idSet.has(s.parentSessionId)) {
+        childIds.add(s.id);
+        const list = byParent.get(s.parentSessionId);
+        if (list) list.push(s);
+        else byParent.set(s.parentSessionId, [s]);
+      }
+    }
+    for (const list of byParent.values()) {
+      list.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+    return { sideChatsByParentId: byParent, childSideChatIds: childIds };
+  }, [sessions]);
+
+  const groupedProjects = useMemo(() => {
+    const latestActivityByProject = new Map<string, number>();
+    for (const s of sessions) {
+      const prev = latestActivityByProject.get(s.projectId) ?? 0;
+      if (s.updatedAt > prev) latestActivityByProject.set(s.projectId, s.updatedAt);
+    }
+    const sortedProjects = [...projects].sort((a, b) => {
+      const aTime = Math.max(a.updatedAt, latestActivityByProject.get(a.id) ?? 0);
+      const bTime = Math.max(b.updatedAt, latestActivityByProject.get(b.id) ?? 0);
+      return bTime - aTime;
+    });
+    const validGroupIds = new Set(projectGroups.map((g) => g.id));
+    const byGroup = new Map<string, Project[]>();
+    const ungrouped: Project[] = [];
+    for (const p of sortedProjects) {
+      const gid = projectGroupByProjectId[p.id];
+      if (gid && validGroupIds.has(gid)) {
+        const list = byGroup.get(gid);
+        if (list) list.push(p);
+        else byGroup.set(gid, [p]);
+      } else {
+        ungrouped.push(p);
+      }
+    }
+    return { byGroup, ungrouped };
+  }, [projects, sessions, projectGroups, projectGroupByProjectId]);
+
+  const activityBuckets = useMemo(() => {
+    const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+    const needsInput: Session[] = [];
+    const running: Session[] = [];
+    const unread: Session[] = [];
+    const everything: Session[] = [];
+
+    for (const s of sorted) {
+      if (s.status === "waiting_input") {
+        needsInput.push(s);
+      } else if (s.status === "running") {
+        running.push(s);
+      } else {
+        const isUnread =
+          s.id !== activeSessionId && Boolean(unreadSessionIds[s.id]);
+        if (isUnread) {
+          unread.push(s);
+        } else {
+          everything.push(s);
+        }
+      }
+    }
+    return { needsInput, running, unread, everything };
+  }, [sessions, unreadSessionIds, activeSessionId]);
+
+  const activityAlertCount =
+    activityBuckets.needsInput.length + activityBuckets.running.length;
+
+  const renderSessionRow = (
+    session: Session,
+    siblingList: Session[],
+    options?: { nestSideChats?: boolean; isSideChat?: boolean },
+  ): React.ReactNode => {
+    const active = session.id === activeSessionId;
+    const acc = session.accountId ? accountsById.get(session.accountId) : undefined;
+    const isDropTarget = dragOverTarget === `sess:${session.id}`;
+    const childSideChats =
+      options?.nestSideChats !== false
+        ? sideChatsByParentId.get(session.id) ?? []
+        : [];
+
+    const row = (
+      <div
+        key={session.id}
+        draggable
+        onDragStart={() => setDragSessionId(session.id)}
+        onDragEnd={() => {
+          setDragSessionId(null);
+          setDragOverTarget(null);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverTarget(`sess:${session.id}`);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void handleDropOnSession(session, siblingList);
+        }}
+        onClick={() =>
+          void (async () => {
+            markSessionRead(session.id);
+            await ensureProjectActive(session.projectId);
+            await selectSession(session.id, { pin: false });
+          })()
+        }
+        onDoubleClick={() =>
+          void (async () => {
+            markSessionRead(session.id);
+            await ensureProjectActive(session.projectId);
+            await selectSession(session.id, { pin: true });
+          })()
+        }
+        className={`group flex cursor-pointer items-start justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
+          isDropTarget
+            ? "border-t-2 border-cyan-400 bg-slate-800/60"
+            : active
+              ? "bg-cyan-500/10 text-cyan-100 ring-1 ring-cyan-500/30"
+              : "text-slate-400 hover:bg-slate-800/40 hover:text-slate-200"
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            {options?.isSideChat && (
+              <GitBranch className="h-3 w-3 shrink-0 text-violet-400" />
+            )}
+            <OriginIcon origin={session.originTool} />
+            <span className="truncate text-xs font-medium">{session.title}</span>
+          </div>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+            <StatusBadge status={session.status} />
+            {acc && <span className="truncate">{acc.label}</span>}
+          </div>
+        </div>
+
+        <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void toggleStarSession(session.id, !session.starred);
+            }}
+            title={session.starred ? "Unstar (remove from top)" : "Star to pin to top of folder"}
+            className={`rounded p-0.5 transition ${
+              session.starred
+                ? "text-amber-400"
+                : "text-slate-600 opacity-0 hover:text-amber-300 group-hover:opacity-100"
+            }`}
+          >
+            <Star
+              className="h-3 w-3"
+              fill={session.starred ? "currentColor" : "none"}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void deleteSession(session.id);
+            }}
+            title="Remove conversation from Super Mega Pump"
+            className="rounded p-0.5 text-slate-600 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+    );
+
+    if (childSideChats.length === 0) return row;
+
+    return (
+      <div key={session.id} className="space-y-0.5">
+        {row}
+        <div className="ml-3 space-y-0.5 border-l border-violet-500/30 pl-1.5">
+          {childSideChats.map((child) =>
+            renderSessionRow(child, childSideChats, {
+              nestSideChats: true,
+              isSideChat: true,
+            }),
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderFolderTree = (
+    projectId: string,
+    parentFolderId: string | null,
+    allProjectFolders: ProjectFolder[],
+    allProjectSessions: Session[],
+    depth = 0,
+  ): React.ReactNode => {
+    const childFolders = allProjectFolders.filter(
+      (f) => f.parentFolderId === parentFolderId,
+    );
+
+    return childFolders.map((folder) => {
+      const collapsed = Boolean(collapsedFolders[folder.id]);
+      const folderSessions = sortSessionsForFolder(
+        allProjectSessions.filter(
+          (s) => s.folderId === folder.id && !childSideChatIds.has(s.id),
+        ),
+      ).slice(0, sidebarHistoryLimit);
+      const isDropFolder = dragOverTarget === `folder:${folder.id}`;
+
+      return (
+        <div
+          key={folder.id}
+          style={{ marginLeft: depth > 0 ? 10 : 0 }}
+          className="space-y-0.5"
+        >
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverTarget(`folder:${folder.id}`);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              void handleDropOnFolder(projectId, folder.id);
+            }}
+            className={`group flex items-center justify-between rounded px-1.5 py-1 text-xs ${
+              isDropFolder
+                ? "bg-cyan-500/20 text-cyan-200"
+                : "text-slate-300 hover:bg-slate-800/40"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() =>
+                setCollapsedFolders((prev) => ({
+                  ...prev,
+                  [folder.id]: !prev[folder.id],
+                }))
+              }
+              className="flex min-w-0 flex-1 items-center gap-1 text-left"
+            >
+              {collapsed ? (
+                <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+              )}
+              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
+              <span className="truncate font-medium">{folder.name}</span>
+            </button>
+
+            <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+              <button
+                type="button"
+                onClick={() =>
+                  void (async () => {
+                    await ensureProjectActive(projectId);
+                    await handleNewSession(folder.id);
+                  })()
+                }
+                title="New chat in folder"
+                className="rounded p-0.5 text-slate-400 hover:text-cyan-300"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void ensureProjectActive(projectId);
+                  setNewFolderParent(folder.id);
+                }}
+                title="New subfolder"
+                className="rounded p-0.5 text-slate-400 hover:text-white"
+              >
+                <FolderPlus className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void (async () => {
+                    await ensureProjectActive(projectId);
+                    await deleteFolder(folder.id);
+                  })()
+                }
+                title="Delete folder (keeps chats)"
+                className="rounded p-0.5 text-slate-500 hover:text-rose-400"
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+
+          {!collapsed && (
+            <div className="ml-2.5 space-y-0.5 border-l pl-1.5">
+              {renderFolderTree(
+                projectId,
+                folder.id,
+                allProjectFolders,
+                allProjectSessions,
+                depth + 1,
+              )}
+              {folderSessions.map((s) => renderSessionRow(s, folderSessions))}
+            </div>
+          )}
+        </div>
+      );
+    });
+  };
+
+  const activeTotalCount = useMemo(
+    () =>
+      activeProjectId
+        ? sessions.filter((s) => s.projectId === activeProjectId).length
+        : 0,
+    [sessions, activeProjectId],
+  );
+
+  return (
+    <aside className="flex h-full w-full flex-col bg-[#0d1117]">
+      {/* Brand header */}
+      <div className="flex items-center justify-between border-b px-3.5 py-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-violet-500 to-cyan-500 text-xs font-bold text-white">
+              SM
+            </span>
+            <span className="text-sm font-semibold tracking-tight text-slate-100">
+              Super Mega Pump
+            </span>
+          </div>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span>Offline Ready</span>
+            {daemonStatus && (
+              <span className="text-slate-500">· pid {daemonStatus.pid}</span>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={openModelsModal}
+            title="Model Routing, Plans & Cost Estimator"
+            className="rounded-md border bg-[#131922] p-1.5 text-slate-300 transition hover:border-cyan-500 hover:text-cyan-300"
+          >
+            <Sparkles className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => openToolsModal("global")}
+            title="Global Native, CLI & MCP Tool Permissions"
+            className="rounded-md border bg-[#131922] p-1.5 text-slate-300 transition hover:border-slate-600 hover:text-white"
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => setAccountsModalOpen(true)}
+            title="Manage AI Accounts & CLIs"
+            className="rounded-md border bg-[#131922] p-1.5 text-slate-300 transition hover:border-slate-600 hover:text-white"
+          >
+            <Users className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Global FTS5 Search */}
+      <div className="border-b p-2.5">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => void handleSearch(e.target.value)}
+            placeholder="Search all chats & projects..."
+            className="w-full rounded-md border bg-[#090b10] py-1.5 pl-8 pr-2.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+          />
+        </div>
+        {searchResults.length > 0 && (
+          <div className="mt-2 max-h-48 space-y-1 overflow-y-auto rounded-md border bg-[#090b10] p-1.5">
+            {searchResults.map((hit, i) => (
+              <button
+                key={`${hit.sessionId}-${i}`}
+                onClick={async () => {
+                  await selectProject(hit.projectId);
+                  await selectSession(hit.sessionId);
+                  setSearchQuery("");
+                  setSearchResults([]);
+                }}
+                className="w-full rounded px-2 py-1 text-left hover:bg-slate-800/70"
+              >
+                <div className="truncate text-xs font-medium text-slate-200">
+                  {hit.title}
+                </div>
+                <div className="truncate text-[11px] text-slate-400">
+                  {hit.snippet}
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Projects / Activity Segmented Toggle */}
+      <div className="flex items-center gap-1 border-b border-slate-800/80 px-2.5 py-1.5">
+        <button
+          type="button"
+          onClick={() => setSidebarTab("projects")}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition ${
+            sidebarTab === "projects"
+              ? "bg-slate-800 text-white ring-1 ring-cyan-500/30"
+              : "text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+          }`}
+        >
+          <FolderGit2 className="h-3.5 w-3.5" />
+          <span>Projects</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActivityMounted(true);
+            setSidebarTab("activity");
+          }}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition ${
+            sidebarTab === "activity"
+              ? "bg-slate-800 text-white ring-1 ring-cyan-500/30"
+              : "text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+          }`}
+        >
+          <Activity className="h-3.5 w-3.5" />
+          <span>Activity</span>
+          {activityAlertCount > 0 && (
+            <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-300">
+              {activityAlertCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* Mode Header */}
+      {sidebarTab === "projects" ? (
+        <div className="flex items-center justify-between px-3 pt-2 pb-1">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Workspace
+          </span>
+          <div className="flex items-center gap-1">
+            <select
+              value={sidebarHistoryLimit}
+              onChange={(e) =>
+                void setSidebarHistoryLimit(Number(e.target.value))
+              }
+              title="Max conversation history items shown per project"
+              className="rounded border bg-[#090b10] px-1 py-0.5 text-[10px] text-slate-400"
+            >
+              {HISTORY_LIMIT_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setShowNewSectionPrompt((v) => !v)}
+              title="Add a new project section (group)"
+              className={`rounded p-1 transition ${
+                showNewSectionPrompt
+                  ? "bg-cyan-500/20 text-cyan-300"
+                  : "text-slate-400 hover:bg-slate-800 hover:text-white"
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => void handleDiscoverClick()}
+              title="Auto-discover local projects from Claude, Antigravity & Codex"
+              className={`rounded p-1 transition ${
+                showDiscover
+                  ? "bg-cyan-500/20 text-cyan-300"
+                  : "text-slate-400 hover:bg-slate-800 hover:text-white"
+              }`}
+            >
+              <Compass className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => void handleAddProjectClick()}
+              title="Open Project Folder"
+              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between px-3 pt-2 pb-1">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            All Activity ({sessions.length})
+          </span>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={activityCategoryLimit}
+              onChange={(e) =>
+                setActivityCategoryLimit(Number(e.target.value))
+              }
+              title="Top items shown per activity category"
+              className="rounded border bg-[#090b10] px-1 py-0.5 text-[10px] text-slate-400"
+            >
+              {HISTORY_LIMIT_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            {activityBuckets.unread.length > 0 && (
+              <button
+                type="button"
+                onClick={() => markAllSessionsRead()}
+                title="Mark all unread conversations as read"
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-cyan-400 hover:bg-slate-800"
+              >
+                <CheckCheck className="h-3 w-3" />
+                <span>Mark read</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* New Project Section inline form */}
+      {sidebarTab === "projects" && showNewSectionPrompt && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!newSectionName.trim()) return;
+            createProjectGroup(newSectionName.trim());
+            setNewSectionName("");
+            setShowNewSectionPrompt(false);
+          }}
+          className="mx-2.5 mb-2 flex gap-1"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={newSectionName}
+            onChange={(e) => setNewSectionName(e.target.value)}
+            placeholder="New section name (e.g. Work)..."
+            className="min-w-0 flex-1 rounded border bg-[#090b10] px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded bg-cyan-600 px-2 py-1 text-xs font-medium text-white hover:bg-cyan-500"
+          >
+            Add
+          </button>
+        </form>
+      )}
+
+      {/* Auto-Discovered External Projects */}
+      {showDiscover && (
+        <div className="mx-2.5 mb-2 max-h-48 space-y-1 overflow-y-auto rounded-lg border bg-[#090b10] p-2 text-xs">
+          <div className="flex items-center justify-between text-[10px] font-semibold uppercase text-slate-400">
+            <span>Detected Local Projects</span>
+            {discovering && <span className="text-cyan-400">Scanning...</span>}
+          </div>
+          {!discovering && discoveredProjects.length === 0 && (
+            <p className="py-2 text-center text-[11px] text-slate-500">
+              No external tool projects found on disk.
+            </p>
+          )}
+          {discoveredProjects.map((dp) => (
+            <div
+              key={dp.rootPath}
+              className="flex items-center justify-between gap-1.5 rounded border bg-[#0d1117] px-2 py-1"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1">
+                  {dp.origins.map((o) => (
+                    <OriginIcon key={o} origin={o} />
+                  ))}
+                  <span className="truncate font-medium text-slate-200">
+                    {dp.name}
+                  </span>
+                </div>
+                <div className="truncate text-[10px] text-slate-500">
+                  {dp.conversationCount} chats · {dp.rootPath}
+                </div>
+              </div>
+              <button
+                onClick={async () => {
+                  await addProject(dp.rootPath);
+                  setShowDiscover(false);
+                }}
+                className="shrink-0 rounded bg-cyan-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-cyan-500"
+              >
+                {dp.alreadyAdded ? "Sync" : "Open"}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showPathPrompt && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!manualPath.trim()) return;
+            await addProject(manualPath.trim());
+            setManualPath("");
+            setShowPathPrompt(false);
+          }}
+          className="mx-2.5 mb-2 flex gap-1"
+        >
+          <input
+            type="text"
+            value={manualPath}
+            onChange={(e) => setManualPath(e.target.value)}
+            placeholder="C:\path\to\project"
+            className="min-w-0 flex-1 rounded border bg-[#090b10] px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded bg-cyan-600 px-2 py-1 text-xs font-medium text-white hover:bg-cyan-500"
+          >
+            Add
+          </button>
+        </form>
+      )}
+
+      {/* New Subfolder inline input */}
+      {newFolderParent !== undefined && activeProjectId && (
+        <form
+          onSubmit={(e) => void handleCreateFolderSubmit(e)}
+          className="mx-2.5 mb-2 flex gap-1"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={newFolderName}
+            onChange={(e) => setNewFolderName(e.target.value)}
+            placeholder="Subfolder name..."
+            className="min-w-0 flex-1 rounded border bg-[#090b10] px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded bg-cyan-600 px-2 py-1 text-xs font-medium text-white"
+          >
+            Create
+          </button>
+          <button
+            type="button"
+            onClick={() => setNewFolderParent(undefined)}
+            className="rounded border px-2 py-1 text-xs text-slate-400"
+          >
+            x
+          </button>
+        </form>
+      )}
+
+      {/* Keep-alive cached Activity view (mounted once visited, toggled via CSS hidden for instant 0ms switch + preserved scroll) */}
+      {(activityMounted || sidebarTab === "activity") && (
+        <div
+          ref={activityScrollRef}
+          className={`flex-1 space-y-2.5 overflow-y-auto px-2 pt-1 pb-3 ${
+            sidebarTab === "activity" ? "" : "hidden"
+          }`}
+        >
+          {(
+            [
+              {
+                key: "needs_input",
+                label: "Needs Input",
+                allItems: activityBuckets.needsInput,
+                accent: "text-amber-300",
+              },
+              {
+                key: "running",
+                label: "Running",
+                allItems: activityBuckets.running,
+                accent: "text-emerald-400",
+              },
+              {
+                key: "unread",
+                label: "Unread",
+                allItems: activityBuckets.unread,
+                accent: "text-cyan-300",
+              },
+              {
+                key: "idle",
+                label: "Idle",
+                allItems: activityBuckets.everything,
+                accent: "text-slate-400",
+              },
+            ] as const
+          ).map((sec) => {
+            const collapsed = Boolean(collapsedActivitySections[sec.key]);
+            const visibleItems = sec.allItems.slice(0, activityCategoryLimit);
+            const totalCount = sec.allItems.length;
+            return (
+              <div key={sec.key} className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedActivitySections((prev) => ({
+                      ...prev,
+                      [sec.key]: !prev[sec.key],
+                    }))
+                  }
+                  className="flex w-full items-center justify-between rounded px-1.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 hover:bg-slate-800/40 hover:text-slate-200"
+                >
+                  <span className="flex items-center gap-1">
+                    {collapsed ? (
+                      <ChevronRight className="h-3 w-3 text-slate-500" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 text-slate-500" />
+                    )}
+                    <span className={sec.accent}>{sec.label}</span>
+                  </span>
+                  <span className="text-slate-500">{totalCount}</span>
+                </button>
+                {!collapsed && (
+                  <div className="space-y-0.5 pl-1">
+                    {visibleItems.length === 0 ? (
+                      <div className="px-2 py-1 text-[11px] italic text-slate-600">
+                        None
+                      </div>
+                    ) : (
+                      <>
+                        {visibleItems.map((s) =>
+                          renderSessionRow(s, visibleItems as Session[]),
+                        )}
+                        {totalCount > activityCategoryLimit && (
+                          <div className="px-2 py-0.5 text-[10px] text-slate-500">
+                            Showing top {activityCategoryLimit} of {totalCount}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Keep-alive cached Projects view (stays mounted so switching back from Activity is instant with preserved scroll) */}
+      <div
+        ref={projectsScrollRef}
+        className={`flex-1 space-y-2 overflow-y-auto px-2 pb-3 ${
+          sidebarTab === "projects" ? "" : "hidden"
+        }`}
+      >
+            {loadingProjects && projects.length === 0 && (
+              <div className="mt-6 flex flex-col items-center justify-center gap-2 rounded-lg border border-slate-800/80 bg-[#0d1117]/60 p-5 text-center">
+                <Loader2 className="h-5 w-5 animate-spin text-cyan-400" />
+                <p className="text-xs text-slate-400">Loading projects…</p>
+              </div>
+            )}
+
+            {!loadingProjects && projects.length === 0 && (
+              <div className="mt-6 rounded-lg border border-dashed p-4 text-center">
+                <FolderGit2 className="mx-auto mb-2 h-6 w-6 text-slate-500" />
+                <p className="text-xs text-slate-400">
+                  Open a project folder (or click the compass above to discover projects from Claude, Antigravity, or Codex).
+                </p>
+                <button
+                  onClick={() => void handleAddProjectClick()}
+                  className="mt-2.5 rounded-md bg-cyan-600 px-3 py-1 text-xs font-medium text-white hover:bg-cyan-500"
+                >
+                  Open Project Folder
+                </button>
+              </div>
+            )}
+
+            {(() => {
+              const renderProjectCard = (project: Project) => {
+                const isProjectActive = project.id === activeProjectId;
+                const allProjectSessions =
+                  sessionsByProject.get(project.id) ?? [];
+                const projectFolders = foldersByProject.get(project.id) ?? [];
+                const rootSessions = sortSessionsForFolder(
+                  allProjectSessions.filter(
+                    (s) => !s.folderId && !childSideChatIds.has(s.id),
+                  ),
+                ).slice(0, sidebarHistoryLimit);
+
+                return (
+                  <div key={project.id} className="space-y-0.5">
+                    <div
+                      draggable
+                      onDragStart={(e) => {
+                        e.stopPropagation();
+                        setDragProjectId(project.id);
+                        e.dataTransfer.effectAllowed = "move";
+                      }}
+                      onDragEnd={() => {
+                        setDragProjectId(null);
+                        setDragOverSection(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (dragProjectId) return;
+                        if (isProjectActive) {
+                          e.preventDefault();
+                          setDragOverTarget(`root:${project.id}`);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (dragProjectId) return;
+                        if (isProjectActive) {
+                          e.preventDefault();
+                          void handleDropOnFolder(project.id, null);
+                        }
+                      }}
+                      className={`flex items-center justify-between rounded-md px-2 py-1.5 text-xs transition ${
+                        dragOverTarget === `root:${project.id}`
+                          ? "bg-cyan-500/20 text-white"
+                          : isProjectActive
+                            ? "bg-slate-800/80 font-medium text-white"
+                            : "text-slate-300 hover:bg-slate-800/40"
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedProjects((prev) => ({
+                              ...prev,
+                              [project.id]: !isProjectExpanded(project.id),
+                            }));
+                          }}
+                          title={
+                            isProjectExpanded(project.id)
+                              ? "Collapse project conversations"
+                              : "Expand project conversations"
+                          }
+                          className="shrink-0 rounded p-0.5 text-slate-500 transition hover:bg-slate-700/60 hover:text-slate-200"
+                        >
+                          {isProjectExpanded(project.id) ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openProjectOverview(project.id, { pin: false })}
+                          onDoubleClick={() => void openProjectOverview(project.id, { pin: true })}
+                          title={`Open ${project.name} overview`}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                          <span className="truncate">{project.name}</span>
+                        </button>
+                      </div>
+
+                      <div className="ml-1 flex shrink-0 items-center gap-1">
+                        {isProjectActive && (
+                          <>
+                            <button
+                              onClick={() => void openProjectExplorer(project.id)}
+                              title="Open File Explorer for this project"
+                              className="rounded p-0.5 text-slate-400 hover:text-cyan-300"
+                            >
+                              <FolderTree className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(scanningProjectIds[project.id])}
+                              aria-busy={Boolean(scanningProjectIds[project.id])}
+                              onClick={() => {
+                                if (scanningProjectIds[project.id]) return;
+                                setScanningProjectIds((prev) => ({
+                                  ...prev,
+                                  [project.id]: true,
+                                }));
+                                void scanActiveProjectHistory().finally(() => {
+                                  setScanningProjectIds((prev) => ({
+                                    ...prev,
+                                    [project.id]: false,
+                                  }));
+                                });
+                              }}
+                              title={
+                                scanningProjectIds[project.id]
+                                  ? "Refreshing project history…"
+                                  : "Rescan Claude, Antigravity & Codex history for this project"
+                              }
+                              className={
+                                scanningProjectIds[project.id]
+                                  ? "cursor-not-allowed rounded p-0.5 text-cyan-400 opacity-75"
+                                  : "rounded p-0.5 text-slate-400 hover:text-cyan-300"
+                              }
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${
+                                  scanningProjectIds[project.id] ? "animate-spin" : ""
+                                }`}
+                              />
+                            </button>
+                            <button
+                              onClick={() => setNewFolderParent(null)}
+                              title="New subfolder"
+                              className="rounded p-0.5 text-slate-400 hover:text-white"
+                            >
+                              <FolderPlus className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => void handleNewSession(null)}
+                              title="New AI chat"
+                              className="rounded p-0.5 text-cyan-400 hover:bg-cyan-500/15"
+                            >
+                              <Play className="h-3 w-3" />
+                            </button>
+                          </>
+                        )}
+                        {!isProjectActive && (
+                          <button
+                            onClick={() => void openProjectExplorer(project.id)}
+                            title="Open File Explorer for this project"
+                            className="rounded p-0.5 text-slate-500 hover:text-cyan-300"
+                          >
+                            <FolderTree className="h-3 w-3" />
+                          </button>
+                        )}
+                        <span className="text-[10px] text-slate-500">
+                          {allProjectSessions.length}
+                        </span>
+                      </div>
+                    </div>
+
+                    {isProjectExpanded(project.id) && (
+                      <div className="ml-2.5 space-y-0.5 border-l pl-1.5">
+                        {renderFolderTree(
+                          project.id,
+                          null,
+                          projectFolders,
+                          allProjectSessions,
+                        )}
+                        {rootSessions.map((s) =>
+                          renderSessionRow(s, rootSessions),
+                        )}
+                        {activeTotalCount > sidebarHistoryLimit && (
+                          <button
+                            onClick={() =>
+                              void setSidebarHistoryLimit(
+                                sidebarHistoryLimit + 25,
+                              )
+                            }
+                            className="w-full py-1 text-center text-[10px] text-cyan-400 hover:underline"
+                          >
+                            Showing{" "}
+                            {Math.min(sidebarHistoryLimit, activeTotalCount)} of{" "}
+                            {activeTotalCount} · Show more
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              };
+
+              return (
+                <>
+                  {/* 1. Custom Project Sections (appear BEFORE default Projects section) */}
+                  {projectGroups.map((group) => {
+                    const groupItems = groupedProjects.byGroup.get(group.id) ?? [];
+                    const isOver = dragOverSection === group.id;
+                    return (
+                      <div
+                        key={group.id}
+                        onDragOver={(e) => {
+                          if (!dragProjectId) return;
+                          e.preventDefault();
+                          setDragOverSection(group.id);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverSection === group.id) {
+                            setDragOverSection(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!dragProjectId) return;
+                          e.preventDefault();
+                          assignProjectToGroup(dragProjectId, group.id);
+                          setDragProjectId(null);
+                          setDragOverSection(null);
+                        }}
+                        className={`space-y-1 rounded-md p-1 transition ${
+                          isOver ? "bg-cyan-500/15 ring-1 ring-cyan-400" : ""
+                        }`}
+                      >
+                        <div className="group flex items-center justify-between px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          <button
+                            type="button"
+                            onClick={() => toggleProjectGroupCollapsed(group.id)}
+                            className="flex min-w-0 flex-1 items-center gap-1 text-left hover:text-slate-200"
+                          >
+                            {group.collapsed ? (
+                              <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+                            )}
+                            <Layers className="h-3 w-3 shrink-0 text-violet-400" />
+                            <span className="truncate">{group.name}</span>
+                            <span className="text-slate-500">
+                              ({groupItems.length})
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteProjectGroup(group.id)}
+                            title="Delete section (moves projects back to Projects)"
+                            className="rounded p-0.5 text-slate-500 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        {!group.collapsed && (
+                          <div className="space-y-0.5">
+                            {groupItems.length === 0 ? (
+                              <div className="rounded border border-dashed border-slate-800 px-2 py-1.5 text-center text-[10px] text-slate-500">
+                                Drag projects here
+                              </div>
+                            ) : (
+                              groupItems.map(renderProjectCard)
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* 2. Default "Projects" Section (always shown AFTER all custom groups) */}
+                  {projects.length > 0 && (
+                    <div
+                      onDragOver={(e) => {
+                        if (!dragProjectId) return;
+                        e.preventDefault();
+                        setDragOverSection("__default__");
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverSection === "__default__") {
+                          setDragOverSection(null);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!dragProjectId) return;
+                        e.preventDefault();
+                        assignProjectToGroup(dragProjectId, null);
+                        setDragProjectId(null);
+                        setDragOverSection(null);
+                      }}
+                      className={`space-y-1 rounded-md p-1 transition ${
+                        dragOverSection === "__default__"
+                          ? "bg-cyan-500/15 ring-1 ring-cyan-400"
+                          : ""
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setDefaultSectionCollapsed((c) => !c)}
+                        className="flex w-full items-center justify-between px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200"
+                      >
+                        <span className="flex items-center gap-1">
+                          {defaultSectionCollapsed ? (
+                            <ChevronRight className="h-3 w-3 text-slate-500" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3 text-slate-500" />
+                          )}
+                          <span>Projects</span>
+                        </span>
+                        <span className="text-slate-500">
+                          {groupedProjects.ungrouped.length}
+                        </span>
+                      </button>
+
+                      {!defaultSectionCollapsed && (
+                        <div className="space-y-0.5">
+                          {groupedProjects.ungrouped.map(renderProjectCard)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+      </div>
+
+      {/* Footer: Modify Super Mega Pump */}
+      <div className="border-t p-2.5">
+        <button
+          onClick={() => setSelfEditModalOpen(true)}
+          className="flex w-full items-center justify-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs font-medium text-violet-200 transition hover:bg-violet-500/20"
+        >
+          <Wrench className="h-3.5 w-3.5 text-violet-300" />
+          Modify Super Mega Pump
+        </button>
+      </div>
+    </aside>
+  );
+});

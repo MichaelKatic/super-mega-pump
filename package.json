@@ -1,0 +1,20 @@
+{
+  "name": "super-mega-pump",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter @pump/desktop start",
+    "dev:daemon": "pnpm --filter @pump/core dev:daemon",
+    "smp": "tsx packages/cli/src/bin.ts",
+    "smp:mcp": "tsx packages/cli/src/bin.ts mcp",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "turbo": "^2.4.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

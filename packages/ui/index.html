@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="preload" as="image" href="/logo-wordmark.png" />
+    <link rel="preload" as="image" href="/logo-p.png" />
+    <title>Super Mega Pump</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #090b10;
+        overflow: hidden;
+      }
+      #smp-boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9998;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background:
+          radial-gradient(ellipse 68% 42% at 50% 50%, rgba(168,85,247,0.13) 0%, rgba(34,211,238,0.06) 40%, rgba(9,11,16,0) 72%),
+          #090b10;
+        pointer-events: none;
+      }
+      #smp-boot-splash img {
+        width: min(82vw, 820px);
+        padding: 0 24px;
+        box-sizing: border-box;
+        height: auto;
+        aspect-ratio: 1280 / 163;
+        object-fit: contain;
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="smp-boot-splash" aria-hidden="true">
+      <img src="/logo-wordmark.png" alt="Super Mega Pump" decoding="sync" fetchpriority="high" />
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

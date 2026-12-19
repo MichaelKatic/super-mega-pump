@@ -1,0 +1,57 @@
+import type http from "node:http";
+import { McpServer } from "./protocol.js";
+import {
+  registerBuiltinAdapterTools,
+  registerClientMcpTools,
+} from "./tools.js";
+
+export const MCP_SERVER_VERSION = "0.1.0";
+
+export type SmpMcpMode = "client" | "tools";
+
+export {
+  McpServer,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpToolDefinition,
+  type McpToolResult,
+} from "./protocol.js";
+
+export function createSmpMcpServer(mode: SmpMcpMode = "client"): McpServer {
+  const server = new McpServer({
+    name: mode === "tools" ? "super-mega-pump-tools" : "super-mega-pump",
+    version: MCP_SERVER_VERSION,
+  });
+
+  if (mode === "tools") {
+    registerBuiltinAdapterTools(server);
+  } else {
+    registerClientMcpTools(server);
+  }
+
+  return server;
+}
+
+export async function startSmpMcpServer(options?: {
+  mode?: SmpMcpMode;
+  transport?: "stdio" | "http";
+  port?: number;
+  host?: string;
+}): Promise<http.Server | void> {
+  const mode = options?.mode ?? "client";
+  const transport = options?.transport ?? "stdio";
+  const server = createSmpMcpServer(mode);
+
+  if (transport === "http") {
+    const port = options?.port ?? 47832;
+    const host = options?.host ?? "127.0.0.1";
+    const httpServer = await server.serveHttp(port, host);
+    process.stderr.write(
+      `smp-mcp: listening on http://${host}:${port}/mcp (mode=${mode})\n`,
+    );
+    return httpServer;
+  }
+
+  process.stderr.write(`smp-mcp: serving over stdio (mode=${mode})\n`);
+  await server.serveStdio();
+}

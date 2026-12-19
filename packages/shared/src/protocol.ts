@@ -1,0 +1,484 @@
+import type {
+  AccountProfile,
+  AiNotesChangeProposal,
+  AudioTranscriptionResult,
+  CostEstimateSummary,
+  DaemonStatus,
+  DiscoveredExternalProject,
+  EffectiveToolPolicy,
+  FsDirEntry,
+  FsFileContent,
+  GitDiffDetail,
+  InstalledToolPlan,
+  JournalEvent,
+  ManagedProcess,
+  ModelCatalogEntry,
+  ProcessCategory,
+  Project,
+  ProjectAiNotesState,
+  ProjectChangesSnapshot,
+  ProjectFolder,
+  ProjectOverviewStats,
+  ProjectRunnersSnapshot,
+  ProviderCliStatus,
+  ProviderId,
+  ReviewChecklistResult,
+  RunnerKind,
+  Session,
+  TaskModelRule,
+  ToolDefinition,
+} from "./types.js";
+
+export type DaemonMethodMap = {
+  "daemon.status": {
+    params: Record<string, never>;
+    result: DaemonStatus;
+  };
+  "daemon.setAutoResume": {
+    params: { enabled: boolean };
+    result: DaemonStatus;
+  };
+  "daemon.gracefulDrain": {
+    params: { timeoutMs?: number; restartAfter?: boolean };
+    result: { pausedSessionIds: string[]; status: DaemonStatus };
+  };
+  "daemon.resumePaused": {
+    params: { sessionIds?: string[] };
+    result: { resumedSessionIds: string[] };
+  };
+  "daemon.checkProviders": {
+    params: Record<string, never>;
+    result: ProviderCliStatus[];
+  };
+  "projects.list": {
+    params: Record<string, never>;
+    result: Project[];
+  };
+  "projects.add": {
+    params: { rootPath: string; name?: string };
+    result: Project;
+  };
+  "projects.remove": {
+    params: { projectId: string };
+    result: { ok: true };
+  };
+  "projects.getOverview": {
+    params: { projectId: string };
+    result: ProjectOverviewStats;
+  };
+  "projects.recordFileActivity": {
+    params: {
+      projectId: string;
+      relativePath: string;
+      action: "user_open" | "user_edit" | "ai_edit";
+    };
+    result: { ok: true };
+  };
+  "accounts.list": {
+    params: { provider?: ProviderId };
+    result: AccountProfile[];
+  };
+  "accounts.create": {
+    params: { provider: ProviderId; label: string; isDefault?: boolean };
+    result: AccountProfile;
+  };
+  "accounts.setDefault": {
+    params: { accountId: string };
+    result: AccountProfile;
+  };
+  "accounts.delete": {
+    params: { accountId: string };
+    result: { ok: true };
+  };
+  "sessions.list": {
+    params: { projectId?: string };
+    result: Session[];
+  };
+  "sessions.create": {
+    params: {
+      projectId: string;
+      provider: ProviderId;
+      accountId?: string | null;
+      folderId?: string | null;
+      title?: string;
+    };
+    result: Session;
+  };
+  "sessions.createSideChat": {
+    params: {
+      parentSessionId: string;
+      branchedFromSeq?: number | null;
+      seedRole: "user" | "assistant";
+      seedText: string;
+      title?: string;
+    };
+    result: Session;
+  };
+  "sessions.star": {
+    params: { sessionId: string; starred: boolean };
+    result: Session;
+  };
+  "sessions.delete": {
+    params: { sessionId: string };
+    result: { ok: true };
+  };
+  "sessions.move": {
+    params: {
+      sessionId: string;
+      folderId: string | null;
+      orderedSessionIds: string[];
+    };
+    result: Session[];
+  };
+  "sessions.openInOrigin": {
+    params: { sessionId: string };
+    result: { ok: boolean; launched: string; message?: string };
+  };
+  "folders.list": {
+    params: { projectId?: string };
+    result: ProjectFolder[];
+  };
+  "folders.create": {
+    params: { projectId: string; name: string; parentFolderId?: string | null };
+    result: ProjectFolder;
+  };
+  "folders.rename": {
+    params: { folderId: string; name: string };
+    result: ProjectFolder;
+  };
+  "folders.delete": {
+    params: { folderId: string };
+    result: { ok: true };
+  };
+  "collector.scanProject": {
+    params: { projectId: string };
+    result: { importedCount: number; updatedCount: number };
+  };
+  "collector.discoverProjects": {
+    params: Record<string, never>;
+    result: DiscoveredExternalProject[];
+  };
+  "settings.getSidebarLimit": {
+    params: Record<string, never>;
+    result: { limit: number };
+  };
+  "settings.setSidebarLimit": {
+    params: { limit: number };
+    result: { limit: number };
+  };
+  "sessions.getEvents": {
+    params: {
+      sessionId: string;
+      afterSeq?: number;
+      beforeSeq?: number;
+      limit?: number;
+    };
+    result: {
+      session: Session;
+      events: JournalEvent[];
+      hasMoreBefore?: boolean;
+    };
+  };
+  "sessions.sendPrompt": {
+    params: {
+      sessionId: string;
+      prompt: string;
+      permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions";
+    };
+    result: Session;
+  };
+  "sessions.respondInput": {
+    params: {
+      sessionId: string;
+      promptId: string;
+      response: string;
+      approved?: boolean;
+    };
+    result: { ok: true };
+  };
+  "sessions.pause": {
+    params: { sessionId: string };
+    result: Session;
+  };
+  "sessions.resume": {
+    params: { sessionId: string; prompt?: string };
+    result: Session;
+  };
+  "sessions.abort": {
+    params: { sessionId: string };
+    result: Session;
+  };
+  "sessions.search": {
+    params: { query: string; projectId?: string };
+    result: Array<{
+      sessionId: string;
+      projectId: string;
+      title: string;
+      snippet: string;
+      updatedAt: number;
+    }>;
+  };
+  "git.changes": {
+    params: { projectId: string; sessionId?: string };
+    result: ProjectChangesSnapshot;
+  };
+  "git.diff": {
+    params: { projectId: string; filePath: string; staged?: boolean };
+    result: GitDiffDetail;
+  };
+  "git.stage": {
+    params: { projectId: string; paths: string[] };
+    result: ProjectChangesSnapshot;
+  };
+  "git.unstage": {
+    params: { projectId: string; paths: string[] };
+    result: ProjectChangesSnapshot;
+  };
+  "git.quickReview": {
+    params: { projectId: string; verifyCommand?: string };
+    result: ReviewChecklistResult;
+  };
+  "git.createPr": {
+    params: { projectId: string; title: string; body: string; draft?: boolean };
+    result: { url: string; output: string };
+  };
+  "pty.create": {
+    params: { cwd: string; cols?: number; rows?: number; accountId?: string | null; command?: string[] };
+    result: { ptyId: string };
+  };
+  "pty.write": {
+    params: { ptyId: string; data: string };
+    result: { ok: true };
+  };
+  "pty.resize": {
+    params: { ptyId: string; cols: number; rows: number };
+    result: { ok: true };
+  };
+  "pty.kill": {
+    params: { ptyId: string };
+    result: { ok: true };
+  };
+  "tools.catalog": {
+    params: { refresh?: boolean };
+    result: ToolDefinition[];
+  };
+  "tools.getPolicy": {
+    params: { sessionId?: string; projectId?: string; rescan?: boolean };
+    result: EffectiveToolPolicy;
+  };
+  "tools.setGlobal": {
+    params: { toolId: string; enabled: boolean };
+    result: EffectiveToolPolicy;
+  };
+  "tools.setSessionOverride": {
+    params: { sessionId: string; toolId: string; enabled: boolean | null };
+    result: EffectiveToolPolicy;
+  };
+  "tools.resetSession": {
+    params: { sessionId: string };
+    result: EffectiveToolPolicy;
+  };
+  "tools.addCustomCli": {
+    params: { name: string; command: string; description?: string };
+    result: ToolDefinition[];
+  };
+  "tools.removeCustomCli": {
+    params: { toolId: string };
+    result: ToolDefinition[];
+  };
+  "tools.addMcpServer": {
+    params: {
+      name: string;
+      command: string;
+      args?: string[];
+      env?: Record<string, string>;
+    };
+    result: ToolDefinition[];
+  };
+  "tools.removeMcpServer": {
+    params: { toolId: string };
+    result: ToolDefinition[];
+  };
+  "processes.shortcuts": {
+    params: { projectId: string };
+    result: ProjectRunnersSnapshot;
+  };
+  "processes.list": {
+    params: { projectId?: string };
+    result: ManagedProcess[];
+  };
+  "processes.logs": {
+    params: { processId: string };
+    result: { process: ManagedProcess; logs: string };
+  };
+  "processes.start": {
+    params: {
+      projectId: string;
+      command: string;
+      args?: string[];
+      label?: string;
+      runnerKind?: RunnerKind;
+      category?: ProcessCategory;
+      sessionId?: string | null;
+    };
+    result: ManagedProcess;
+  };
+  "processes.stop": {
+    params: { processId: string };
+    result: ManagedProcess;
+  };
+  "processes.restart": {
+    params: { processId: string };
+    result: ManagedProcess;
+  };
+  "processes.clearExited": {
+    params: { projectId?: string };
+    result: { ok: true };
+  };
+  "models.catalog": {
+    params: Record<string, never>;
+    result: ModelCatalogEntry[];
+  };
+  "models.listTasks": {
+    params: Record<string, never>;
+    result: TaskModelRule[];
+  };
+  "models.updateTask": {
+    params: {
+      taskId: string;
+      modelId?: string;
+      label?: string;
+      description?: string;
+      presetType?: string;
+      enabled?: boolean;
+    };
+    result: TaskModelRule[];
+  };
+  "models.addTask": {
+    params: {
+      label: string;
+      modelId: string;
+      description?: string;
+      presetType?: string;
+    };
+    result: TaskModelRule[];
+  };
+  "models.removeTask": {
+    params: { taskId: string };
+    result: TaskModelRule[];
+  };
+  "models.listPlans": {
+    params: Record<string, never>;
+    result: InstalledToolPlan[];
+  };
+  "models.updatePlan": {
+    params: {
+      provider: ProviderId;
+      planName: string;
+      monthlyCostUsd: number;
+      utilizationPct?: number;
+    };
+    result: InstalledToolPlan[];
+  };
+  "models.estimateCost": {
+    params: { draftAssignments?: Record<string, string> };
+    result: CostEstimateSummary;
+  };
+  "notes.getProject": {
+    params: { projectId: string; rescan?: boolean };
+    result: ProjectAiNotesState;
+  };
+  "notes.regenerate": {
+    params: { projectId: string };
+    result: ProjectAiNotesState;
+  };
+  "notes.proposeChange": {
+    params: { projectId: string; requestText: string };
+    result: AiNotesChangeProposal;
+  };
+  "notes.applyChange": {
+    params: {
+      projectId: string;
+      requestText: string;
+      removeRuleIds?: string[];
+    };
+    result: ProjectAiNotesState;
+  };
+  "notes.toggleRule": {
+    params: { projectId: string; ruleId: string; active: boolean };
+    result: ProjectAiNotesState;
+  };
+  "notes.removeRule": {
+    params: { projectId: string; ruleId: string };
+    result: ProjectAiNotesState;
+  };
+  "audio.transcribe": {
+    params: { audioBase64: string; mimeType: string };
+    result: AudioTranscriptionResult;
+  };
+  "self.getRepoInfo": {
+    params: Record<string, never>;
+    result: { repoPath: string | null; project: Project | null };
+  };
+  "self.ensureProject": {
+    params: { customPath?: string };
+    result: Project;
+  };
+  "fs.listDir": {
+    params: { projectId: string; relativePath?: string };
+    result: { rootPath: string; relativePath: string; entries: FsDirEntry[] };
+  };
+  "fs.readFile": {
+    params: { projectId: string; relativePath: string };
+    result: FsFileContent;
+  };
+  "fs.writeFile": {
+    params: { projectId: string; relativePath: string; content: string };
+    result: { ok: true; size: number };
+  };
+};
+
+export type DaemonMethod = keyof DaemonMethodMap;
+
+export interface RpcRequestEnvelope<M extends DaemonMethod = DaemonMethod> {
+  id: string;
+  method: M;
+  params: DaemonMethodMap[M]["params"];
+}
+
+export interface RpcResponseEnvelope<M extends DaemonMethod = DaemonMethod> {
+  id: string;
+  ok: true;
+  result: DaemonMethodMap[M]["result"];
+}
+
+export interface RpcErrorEnvelope {
+  id: string;
+  ok: false;
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+export type DaemonBroadcast =
+  | { event: "event.appended"; data: JournalEvent }
+  | { event: "session.updated"; data: Session }
+  | { event: "daemon.status"; data: DaemonStatus }
+  | { event: "pty.data"; data: { ptyId: string; chunk: string } }
+  | { event: "pty.exit"; data: { ptyId: string; exitCode: number } }
+  | { event: "process.updated"; data: ManagedProcess }
+  | {
+      event: "process.log";
+      data: { processId: string; chunk: string; stream: "stdout" | "stderr" };
+    }
+  | { event: "notes.updated"; data: ProjectAiNotesState };
+
+export interface PumpTransport {
+  call<M extends DaemonMethod>(
+    method: M,
+    params: DaemonMethodMap[M]["params"],
+  ): Promise<DaemonMethodMap[M]["result"]>;
+  subscribe(listener: (msg: DaemonBroadcast) => void): () => void;
+  selectDirectory?(): Promise<string | null>;
+}

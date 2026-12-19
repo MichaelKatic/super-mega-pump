@@ -1,0 +1,1894 @@
+import { create } from "zustand";
+import { useDockLayoutStore } from "../layout/useDockLayoutStore.js";
+import { loadUiCache, scheduleUiCacheSave } from "./uiCache.js";
+import { useSidebarPrefsStore } from "./useSidebarPrefsStore.js";
+import type {
+  AccountProfile,
+  AiNotesChangeProposal,
+  AudioTranscriptionResult,
+  CommandShortcut,
+  CostEstimateSummary,
+  DaemonBroadcast,
+  DaemonStatus,
+  DiscoveredExternalProject,
+  EffectiveToolPolicy,
+  FsDirEntry,
+  FsFileContent,
+  GitDiffDetail,
+  InstalledToolPlan,
+  JournalEvent,
+  ManagedProcess,
+  ModelCatalogEntry,
+  ProcessCategory,
+  Project,
+  ProjectAiNotesState,
+  ProjectChangesSnapshot,
+  ProjectFolder,
+  ProjectOverviewStats,
+  ProjectRunnersSnapshot,
+  ProviderCliStatus,
+  ProviderId,
+  PumpTransport,
+  ReviewChecklistResult,
+  RunnerKind,
+  Session,
+  TaskModelRule,
+} from "@pump/shared";
+
+export type WorkspaceTab =
+  | {
+      id: string;
+      kind: "chat";
+      sessionId: string;
+      projectId: string;
+      pinned: boolean;
+    }
+  | {
+      id: string;
+      kind: "file";
+      projectId: string;
+      relativePath: string;
+      name: string;
+      pinned: boolean;
+      dirty?: boolean;
+    }
+  | {
+      id: string;
+      kind: "scratch";
+      title: string;
+      pinned: boolean;
+    }
+  | {
+      id: string;
+      kind: "project";
+      projectId: string;
+      name: string;
+      pinned: boolean;
+    };
+
+function projectTabId(projectId: string): string {
+  return `project:${projectId}`;
+}
+
+function chatTabId(sessionId: string): string {
+  return `chat:${sessionId}`;
+}
+
+export function fileTabKey(projectId: string, relativePath: string): string {
+  return `${projectId}:${relativePath}`;
+}
+
+const inFlightDirLoads = new Map<string, Promise<FsDirEntry[]>>();
+const inFlightFileLoads = new Map<string, Promise<void>>();
+const fileLoadedAtByKey = new Map<string, number>();
+const FILE_FRESH_TTL_MS = 3_000;
+
+function fileTabId(projectId: string, relativePath: string): string {
+  return `file:${projectId}:${relativePath}`;
+}
+
+function upsertWorkspaceTab(
+  tabs: WorkspaceTab[],
+  incoming: WorkspaceTab,
+  pin: boolean,
+): WorkspaceTab[] {
+  const existingIdx = tabs.findIndex((t) => t.id === incoming.id);
+  if (existingIdx >= 0) {
+    if (!pin || tabs[existingIdx]!.pinned) return tabs;
+    return tabs.map((t, idx) => (idx === existingIdx ? { ...t, pinned: true } : t));
+  }
+  if (pin) {
+    return [...tabs, { ...incoming, pinned: true }];
+  }
+  const previewIdx = tabs.findIndex((t) => !t.pinned);
+  if (previewIdx >= 0) {
+    return tabs.map((t, idx) =>
+      idx === previewIdx ? { ...incoming, pinned: false } : t,
+    );
+  }
+  return [...tabs, { ...incoming, pinned: false }];
+}
+
+interface PumpState {
+  transport: PumpTransport | null;
+  connected: boolean;
+  loadingProjects: boolean;
+  lastError: string | null;
+  clearError: () => void;
+  daemonStatus: DaemonStatus | null;
+  providers: ProviderCliStatus[];
+  projects: Project[];
+  folders: ProjectFolder[];
+  discoveredProjects: DiscoveredExternalProject[];
+  sidebarHistoryLimit: number;
+  accounts: AccountProfile[];
+  sessions: Session[];
+  activeProjectId: string | null;
+  activeSessionId: string | null;
+  openTabs: WorkspaceTab[];
+  activeTabId: string | null;
+  explorerOpen: boolean;
+  fsEntriesByKey: Record<string, FsDirEntry[]>;
+  fsLoadingByKey: Record<string, boolean>;
+  fileContentsByKey: Record<string, FsFileContent>;
+  fileDraftsByKey: Record<string, string>;
+  fileLoadingByKey: Record<string, boolean>;
+  scratchContentById: Record<string, string>;
+  scratchCounter: number;
+  eventsBySession: Record<string, JournalEvent[]>;
+  projectOverviewByProjectId: Record<string, ProjectOverviewStats>;
+  projectOverviewLoadingById: Record<string, boolean>;
+  loadingEventsBySession: Record<string, boolean>;
+  loadingOlderBySession: Record<string, boolean>;
+  hasMoreBeforeBySession: Record<string, boolean>;
+  changesSnapshot: ProjectChangesSnapshot | null;
+  selectedDiff: GitDiffDetail | null;
+  selectedDiffFile: string | null;
+  reviewResult: ReviewChecklistResult | null;
+  reviewOpen: boolean;
+  reviewTab: "diffs" | "pr" | "notes";
+  terminalOpen: boolean;
+  accountsModalOpen: boolean;
+  toolsModalOpen: boolean;
+  toolsModalMode: "global" | "session";
+  modelsModalOpen: boolean;
+  selfEditModalOpen: boolean;
+  globalToolPolicy: EffectiveToolPolicy | null;
+  sessionToolPolicy: EffectiveToolPolicy | null;
+  modelCatalog: ModelCatalogEntry[];
+  taskRules: TaskModelRule[];
+  installedPlans: InstalledToolPlan[];
+  costEstimate: CostEstimateSummary | null;
+  projectAiNotes: ProjectAiNotesState | null;
+  processesOpen: boolean;
+  runnersSnapshot: ProjectRunnersSnapshot | null;
+  processes: ManagedProcess[];
+  processLogs: Record<string, string>;
+  activeProcessId: string | null;
+  terminalLaunchCmd: { command?: string[]; accountId?: string | null } | null;
+  ptyListeners: Map<string, (data: string) => void>;
+
+  initTransport: (transport: PumpTransport) => () => void;
+  refreshAll: () => Promise<void>;
+  selectProject: (projectId: string) => Promise<void>;
+  openProjectOverview: (
+    projectId: string,
+    options?: { pin?: boolean; forceRefresh?: boolean },
+  ) => Promise<void>;
+  refreshProjectOverview: (projectId: string) => Promise<void>;
+  selectSession: (sessionId: string, options?: { pin?: boolean }) => Promise<void>;
+  loadOlderEvents: (sessionId: string, limit?: number) => Promise<void>;
+  activateTab: (tabId: string) => Promise<void>;
+  pinTab: (tabId: string) => void;
+  closeTab: (tabId: string) => void;
+  setExplorerOpen: (open: boolean) => void;
+  openProjectExplorer: (projectId: string) => Promise<void>;
+  loadDirectory: (projectId: string, relativePath?: string) => Promise<FsDirEntry[]>;
+  openFileTab: (
+    projectId: string,
+    relativePath: string,
+    options?: { pin?: boolean; forceReload?: boolean },
+  ) => Promise<void>;
+  updateFileDraft: (projectId: string, relativePath: string, content: string) => void;
+  saveFileTab: (projectId: string, relativePath: string) => Promise<void>;
+  openScratchTab: () => void;
+  updateScratchContent: (tabId: string, content: string) => void;
+  renameScratchTab: (tabId: string, title: string) => void;
+  addProject: (rootPath?: string) => Promise<void>;
+  createSession: (
+    provider: ProviderId,
+    accountId?: string | null,
+    folderId?: string | null,
+  ) => Promise<Session | null>;
+  createSideChat: (
+    parentSessionId: string,
+    branchedFromSeq: number | null,
+    seedRole: "user" | "assistant",
+    seedText: string,
+    title?: string,
+  ) => Promise<Session | null>;
+  toggleStarSession: (sessionId: string, starred: boolean) => Promise<void>;
+  moveAndReorderSession: (
+    sessionId: string,
+    folderId: string | null,
+    orderedSessionIds: string[],
+  ) => Promise<void>;
+  openInOriginTool: (
+    sessionId: string,
+  ) => Promise<{ ok: boolean; launched: string; message?: string }>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  createFolder: (name: string, parentFolderId?: string | null) => Promise<void>;
+  renameFolder: (folderId: string, name: string) => Promise<void>;
+  deleteFolder: (folderId: string) => Promise<void>;
+  setSidebarHistoryLimit: (limit: number) => Promise<void>;
+  scanActiveProjectHistory: () => Promise<{ importedCount: number; updatedCount: number }>;
+  discoverExternalProjects: () => Promise<void>;
+  sendPrompt: (
+    prompt: string,
+    permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
+  ) => Promise<void>;
+  respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
+  pauseSession: (sessionId: string) => Promise<void>;
+  resumeSession: (sessionId: string) => Promise<void>;
+  abortSession: (sessionId: string) => Promise<void>;
+  gracefulDrain: () => Promise<void>;
+  resumeAllPaused: () => Promise<void>;
+  setAutoResume: (enabled: boolean) => Promise<void>;
+  refreshChanges: () => Promise<void>;
+  selectDiffFile: (filePath: string, staged?: boolean) => Promise<void>;
+  toggleStageFile: (filePath: string, currentlyStaged: boolean) => Promise<void>;
+  runQuickReview: (verifyCommand?: string) => Promise<void>;
+  createPr: (title: string, body: string, draft?: boolean) => Promise<{ url: string; output: string }>;
+  createAccount: (provider: ProviderId, label: string) => Promise<void>;
+  setDefaultAccount: (accountId: string) => Promise<void>;
+  deleteAccount: (accountId: string) => Promise<void>;
+  openLoginTerminal: (accountId: string, command: string[]) => void;
+  setReviewOpen: (open: boolean) => void;
+  setReviewTab: (tab: "diffs" | "pr" | "notes") => void;
+  setTerminalOpen: (open: boolean) => void;
+  setAccountsModalOpen: (open: boolean) => void;
+  openModelsModal: () => void;
+  closeModelsModal: () => void;
+  setSelfEditModalOpen: (open: boolean) => void;
+  refreshModelRouting: (draftAssignments?: Record<string, string>) => Promise<void>;
+  updateTaskModel: (taskId: string, modelId: string) => Promise<void>;
+  addTaskRule: (input: {
+    label: string;
+    modelId: string;
+    description?: string;
+    presetType?: string;
+  }) => Promise<void>;
+  removeTaskRule: (taskId: string) => Promise<void>;
+  updateProviderPlan: (input: {
+    provider: ProviderId;
+    planName: string;
+    monthlyCostUsd: number;
+    utilizationPct?: number;
+  }) => Promise<void>;
+  previewCostEstimate: (draftAssignments: Record<string, string>) => Promise<void>;
+  refreshProjectNotes: (rescan?: boolean) => Promise<void>;
+  regenerateProjectNotes: () => Promise<void>;
+  proposeNotesChange: (requestText: string) => Promise<AiNotesChangeProposal | null>;
+  applyNotesChange: (requestText: string, removeRuleIds?: string[]) => Promise<void>;
+  toggleNoteRule: (ruleId: string, active: boolean) => Promise<void>;
+  removeNoteRule: (ruleId: string) => Promise<void>;
+  transcribeAudio: (audioBase64: string, mimeType: string) => Promise<AudioTranscriptionResult>;
+  sendSelfEditPrompt: (prompt: string, customRepoPath?: string) => Promise<void>;
+  openToolsModal: (mode: "global" | "session") => void;
+  closeToolsModal: () => void;
+  refreshToolPolicies: (rescan?: boolean) => Promise<void>;
+  setGlobalTool: (toolId: string, enabled: boolean) => Promise<void>;
+  setSessionToolOverride: (toolId: string, enabled: boolean | null) => Promise<void>;
+  resetSessionTools: () => Promise<void>;
+  addCustomCli: (name: string, command: string, description?: string) => Promise<void>;
+  removeCustomCli: (toolId: string) => Promise<void>;
+  addMcpServer: (name: string, command: string, args: string[]) => Promise<void>;
+  removeMcpServer: (toolId: string) => Promise<void>;
+  setProcessesOpen: (open: boolean) => void;
+  refreshRunnersAndProcesses: () => Promise<void>;
+  runShortcut: (shortcut: CommandShortcut) => Promise<void>;
+  startCustomProcess: (commandLine: string, category?: ProcessCategory) => Promise<void>;
+  stopProcess: (processId: string) => Promise<void>;
+  restartProcess: (processId: string) => Promise<void>;
+  selectProcess: (processId: string) => Promise<void>;
+  clearExitedProcesses: () => Promise<void>;
+  registerPtyListener: (ptyId: string, cb: (chunk: string) => void) => () => void;
+}
+
+const initialUiCache = loadUiCache();
+
+export const usePumpStore = create<PumpState>((set, get) => ({
+  transport: null,
+  connected: false,
+  loadingProjects: !(initialUiCache && initialUiCache.projects.length > 0),
+  lastError: null,
+  clearError: () => set({ lastError: null }),
+  daemonStatus: null,
+  providers: initialUiCache?.providers ?? [],
+  projects: initialUiCache?.projects ?? [],
+  folders: initialUiCache?.folders ?? [],
+  discoveredProjects: [],
+  sidebarHistoryLimit: initialUiCache?.sidebarHistoryLimit ?? 25,
+  accounts: initialUiCache?.accounts ?? [],
+  sessions: initialUiCache?.sessions ?? [],
+  activeProjectId: initialUiCache?.activeProjectId ?? null,
+  activeSessionId: initialUiCache?.activeSessionId ?? null,
+  openTabs: initialUiCache?.openTabs ?? [],
+  activeTabId: initialUiCache?.activeTabId ?? null,
+  explorerOpen: false,
+  fsEntriesByKey: initialUiCache?.fsEntriesByKey ?? {},
+  fsLoadingByKey: {},
+  fileContentsByKey: initialUiCache?.fileContentsByKey ?? {},
+  fileDraftsByKey: {},
+  fileLoadingByKey: {},
+  scratchContentById: {},
+  scratchCounter: 0,
+  eventsBySession: initialUiCache?.activeSessionEvents
+    ? {
+        [initialUiCache.activeSessionEvents.sessionId]:
+          initialUiCache.activeSessionEvents.events,
+      }
+    : {},
+  projectOverviewByProjectId: {},
+  projectOverviewLoadingById: {},
+  loadingEventsBySession: {},
+  loadingOlderBySession: {},
+  hasMoreBeforeBySession:
+    initialUiCache?.activeSessionEvents &&
+    initialUiCache.activeSessionEvents.events.length > 0 &&
+    initialUiCache.activeSessionEvents.events[0]!.seq > 1
+      ? { [initialUiCache.activeSessionEvents.sessionId]: true }
+      : {},
+  changesSnapshot: null,
+  selectedDiff: null,
+  selectedDiffFile: null,
+  reviewResult: null,
+  reviewOpen: true,
+  reviewTab: "diffs",
+  terminalOpen: false,
+  accountsModalOpen: false,
+  toolsModalOpen: false,
+  toolsModalMode: "global",
+  modelsModalOpen: false,
+  selfEditModalOpen: false,
+  globalToolPolicy: null,
+  sessionToolPolicy: null,
+  modelCatalog: [],
+  taskRules: [],
+  installedPlans: [],
+  costEstimate: null,
+  projectAiNotes: null,
+  processesOpen: false,
+  runnersSnapshot: null,
+  processes: [],
+  processLogs: {},
+  activeProcessId: null,
+  terminalLaunchCmd: null,
+  ptyListeners: new Map(),
+
+  initTransport(rawTransport) {
+    const transport: PumpTransport = {
+      async call(method, params) {
+        try {
+          return await rawTransport.call(method, params);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          set({ lastError: `${method}: ${message}` });
+          throw err;
+        }
+      },
+      subscribe: rawTransport.subscribe.bind(rawTransport),
+      selectDirectory: rawTransport.selectDirectory
+        ? rawTransport.selectDirectory.bind(rawTransport)
+        : undefined,
+    };
+    set({ transport, connected: true, lastError: null });
+    const unsubscribe = transport.subscribe((msg: DaemonBroadcast) => {
+      if (msg.event === "daemon.status") {
+        set({ daemonStatus: msg.data });
+      } else if (msg.event === "session.updated") {
+        const prevSession = get().sessions.find((s) => s.id === msg.data.id);
+        set((state) => {
+          const idx = state.sessions.findIndex((s) => s.id === msg.data.id);
+          const nextSessions =
+            idx >= 0
+              ? state.sessions.map((s) => (s.id === msg.data.id ? msg.data : s))
+              : [msg.data, ...state.sessions];
+          // Keep project ordering updated based on synced & live message timestamps
+          let projectsChanged = false;
+          const nextProjects = state.projects.map((p) => {
+            if (p.id === msg.data.projectId && msg.data.updatedAt > p.updatedAt) {
+              projectsChanged = true;
+              return { ...p, updatedAt: msg.data.updatedAt };
+            }
+            return p;
+          });
+          if (projectsChanged) {
+            nextProjects.sort((a, b) => b.updatedAt - a.updatedAt);
+          }
+          return {
+            sessions: nextSessions,
+            ...(projectsChanged ? { projects: nextProjects } : {}),
+          };
+        });
+        // If new external messages were synced into the currently open conversation, pull them live
+        if (get().activeSessionId === msg.data.id) {
+          const loaded = get().eventsBySession[msg.data.id] ?? [];
+          const lastSeq = loaded.length > 0 ? loaded[loaded.length - 1]!.seq : 0;
+          if (msg.data.lastEventSeq > lastSeq) {
+            void transport
+              .call("sessions.getEvents", {
+                sessionId: msg.data.id,
+                afterSeq: lastSeq,
+              })
+              .then(({ events }) => {
+                if (events.length === 0) return;
+                set((state) => {
+                  const cur = state.eventsBySession[msg.data.id] ?? [];
+                  const existingSeqs = new Set(cur.map((e) => e.seq));
+                  const fresh = events.filter((e) => !existingSeqs.has(e.seq));
+                  if (fresh.length === 0) return state;
+                  return {
+                    eventsBySession: {
+                      ...state.eventsBySession,
+                      [msg.data.id]: [...cur, ...fresh],
+                    },
+                  };
+                });
+              })
+              .catch(() => {});
+          }
+        }
+        // Mark unread only when an active SMP run finishes while the user isn't viewing it
+        const wasActiveInSmp =
+          prevSession?.status === "running" ||
+          prevSession?.status === "waiting_input";
+        const isStillActive =
+          msg.data.status === "running" || msg.data.status === "waiting_input";
+        if (
+          wasActiveInSmp &&
+          !isStillActive &&
+          get().activeSessionId !== msg.data.id
+        ) {
+          useSidebarPrefsStore.getState().markSessionUnread(msg.data.id);
+        }
+        if (get().activeSessionId === msg.data.id && msg.data.touchedFiles.length > 0) {
+          void get().refreshChanges();
+        }
+      } else if (msg.event === "event.appended") {
+        // Work occurred in SMP: mark unread if the user is not currently viewing this session
+        if (get().activeSessionId !== msg.data.sessionId) {
+          useSidebarPrefsStore.getState().markSessionUnread(msg.data.sessionId);
+        }
+        set((state) => {
+          const list = state.eventsBySession[msg.data.sessionId] ?? [];
+          if (list.some((e) => e.seq === msg.data.seq)) return state;
+          return {
+            eventsBySession: {
+              ...state.eventsBySession,
+              [msg.data.sessionId]: [...list, msg.data],
+            },
+          };
+        });
+      } else if (msg.event === "pty.data") {
+        get().ptyListeners.get(msg.data.ptyId)?.(msg.data.chunk);
+      } else if (msg.event === "process.updated") {
+        set((state) => {
+          const exists = state.processes.some((p) => p.id === msg.data.id);
+          const next = exists
+            ? state.processes.map((p) => (p.id === msg.data.id ? msg.data : p))
+            : [msg.data, ...state.processes];
+          next.sort((a, b) => {
+            if (a.status === "running" && b.status !== "running") return -1;
+            if (a.status !== "running" && b.status === "running") return 1;
+            return b.startedAt - a.startedAt;
+          });
+          return {
+            processes: next,
+            activeProcessId: state.activeProcessId ?? msg.data.id,
+          };
+        });
+      } else if (msg.event === "process.log") {
+        set((state) => {
+          const prev = state.processLogs[msg.data.processId] ?? "";
+          const combined = (prev + msg.data.chunk).slice(-128_000);
+          return {
+            processLogs: {
+              ...state.processLogs,
+              [msg.data.processId]: combined,
+            },
+          };
+        });
+      } else if (msg.event === "notes.updated") {
+        if (get().activeProjectId === msg.data.projectId) {
+          set({ projectAiNotes: msg.data });
+        }
+      }
+    });
+
+    void get().refreshAll();
+    return unsubscribe;
+  },
+
+  async refreshAll() {
+    const t = get().transport;
+    if (!t) return;
+    try {
+      // Stage 1 (Fast critical path — SQLite-only RPCs, <15ms):
+      // Never block initial render on slow CLI/network detection (checkProviders, tools.getPolicy).
+      const [
+        daemonStatus,
+        projects,
+        folders,
+        accounts,
+        sessions,
+        processes,
+        limitRes,
+      ] = await Promise.all([
+        t.call("daemon.status", {}),
+        t.call("projects.list", {}),
+        t.call("folders.list", {}),
+        t.call("accounts.list", {}),
+        t.call("sessions.list", {}),
+        t.call("processes.list", {}),
+        t.call("settings.getSidebarLimit", {}),
+      ]);
+
+      const activeProjectId =
+        get().activeProjectId && projects.some((p) => p.id === get().activeProjectId)
+          ? get().activeProjectId
+          : (projects[0]?.id ?? null);
+
+      set({
+        daemonStatus,
+        projects,
+        folders,
+        accounts,
+        sessions,
+        activeProjectId,
+        processes,
+        sidebarHistoryLimit: limitRes.limit,
+        loadingProjects: false,
+      });
+
+      // Immediately hydrate active session so the main workspace is interactive right away
+      if (activeProjectId) {
+        const projectSessions = sessions.filter((s) => s.projectId === activeProjectId);
+        const nextSessionId =
+          get().activeSessionId && projectSessions.some((s) => s.id === get().activeSessionId)
+            ? get().activeSessionId
+            : (projectSessions[0]?.id ?? null);
+        if (nextSessionId) {
+          void get().selectSession(nextSessionId);
+        }
+      }
+
+      // Stage 2 (Non-blocking background hydration — CLI checks, git status, tool catalog, routing)
+      void t
+        .call("daemon.checkProviders", {})
+        .then((providers) => set({ providers }))
+        .catch(() => {});
+      void t
+        .call("tools.getPolicy", {})
+        .then((globalToolPolicy) => set({ globalToolPolicy }))
+        .catch(() => {});
+      if (activeProjectId) {
+        void get().refreshChanges();
+        void get().refreshRunnersAndProcesses();
+        void get().refreshProjectNotes(false);
+      }
+      void get().refreshModelRouting();
+    } finally {
+      set({ loadingProjects: false });
+    }
+  },
+
+  async selectProject(projectId) {
+    const projectSessions = get().sessions.filter((s) => s.projectId === projectId);
+    const first = projectSessions[0];
+    set({
+      activeProjectId: projectId,
+      activeSessionId: first ? first.id : null,
+      selectedDiff: null,
+      selectedDiffFile: null,
+      reviewResult: null,
+    });
+    const tasks: Array<Promise<unknown>> = [
+      get().refreshChanges(),
+      get().refreshRunnersAndProcesses(),
+      get().refreshProjectNotes(false),
+    ];
+    if (first) {
+      tasks.unshift(get().selectSession(first.id));
+    }
+    await Promise.all(tasks);
+  },
+
+  async selectSession(sessionId, options) {
+    const t = get().transport;
+    if (!t) return;
+    useSidebarPrefsStore.getState().markSessionRead(sessionId);
+    const targetSession = get().sessions.find((s) => s.id === sessionId);
+    const projectId = targetSession?.projectId ?? get().activeProjectId ?? "";
+    const tid = chatTabId(sessionId);
+    const existing = get().eventsBySession[sessionId] ?? [];
+    const isInitialLoad = existing.length === 0;
+
+    set((state) => ({
+      activeSessionId: sessionId,
+      ...(projectId ? { activeProjectId: projectId } : {}),
+      openTabs: upsertWorkspaceTab(
+        state.openTabs,
+        {
+          id: tid,
+          kind: "chat",
+          sessionId,
+          projectId,
+          pinned: Boolean(options?.pin),
+        },
+        Boolean(options?.pin),
+      ),
+      activeTabId: tid,
+      ...(isInitialLoad
+        ? {
+            loadingEventsBySession: {
+              ...state.loadingEventsBySession,
+              [sessionId]: true,
+            },
+          }
+        : {}),
+    }));
+
+    const lastSeq = existing.length > 0 ? existing[existing.length - 1]!.seq : 0;
+    const activeProjectId = get().activeProjectId ?? undefined;
+
+    // Fetch events and tool policy in parallel, and apply events immediately as soon as they arrive
+    const policyPromise = t
+      .call("tools.getPolicy", { sessionId, projectId: activeProjectId })
+      .then((sessionToolPolicy) => {
+        if (get().activeSessionId === sessionId) {
+          set({ sessionToolPolicy });
+        }
+      })
+      .catch(() => {
+        // Handled by error proxy
+      });
+
+    try {
+      // Load ONLY the 80 most recent events on initial open so the conversation paints fast,
+      // then backload older messages on demand / scroll up.
+      const { session, events, hasMoreBefore } = await t.call(
+        "sessions.getEvents",
+        isInitialLoad
+          ? { sessionId, limit: 80 }
+          : { sessionId, afterSeq: lastSeq },
+      );
+
+      set((state) => {
+        const current = state.eventsBySession[sessionId] ?? [];
+        const merged =
+          events.length === 0
+            ? current
+            : isInitialLoad && current.length === 0
+              ? events
+              : [
+                  ...current,
+                  ...events.filter(
+                    (ev) => !current.some((c) => c.seq === ev.seq),
+                  ),
+                ];
+        const prevHasMore = state.hasMoreBeforeBySession[sessionId];
+        const nextHasMore = isInitialLoad
+          ? Boolean(hasMoreBefore)
+          : prevHasMore !== undefined
+            ? prevHasMore
+            : merged.length > 0 && merged[0]!.seq > 1;
+        return {
+          sessions: state.sessions.map((s) =>
+            s.id === session.id ? session : s,
+          ),
+          eventsBySession: {
+            ...state.eventsBySession,
+            [sessionId]: merged,
+          },
+          hasMoreBeforeBySession: {
+            ...state.hasMoreBeforeBySession,
+            [sessionId]: nextHasMore,
+          },
+        };
+      });
+    } finally {
+      if (isInitialLoad) {
+        set((state) => ({
+          loadingEventsBySession: {
+            ...state.loadingEventsBySession,
+            [sessionId]: false,
+          },
+        }));
+      }
+    }
+    await policyPromise;
+  },
+
+  async loadOlderEvents(sessionId, limit = 120) {
+    const t = get().transport;
+    if (!t) return;
+    if (get().loadingOlderBySession[sessionId]) return;
+    if (!get().hasMoreBeforeBySession[sessionId]) return;
+
+    const current = get().eventsBySession[sessionId] ?? [];
+    const earliestSeq = current[0]?.seq;
+    if (earliestSeq === undefined || earliestSeq <= 1) {
+      set((state) => ({
+        hasMoreBeforeBySession: {
+          ...state.hasMoreBeforeBySession,
+          [sessionId]: false,
+        },
+      }));
+      return;
+    }
+
+    set((state) => ({
+      loadingOlderBySession: {
+        ...state.loadingOlderBySession,
+        [sessionId]: true,
+      },
+    }));
+
+    try {
+      const { events, hasMoreBefore } = await t.call("sessions.getEvents", {
+        sessionId,
+        beforeSeq: earliestSeq,
+        limit,
+      });
+      set((state) => {
+        const latest = state.eventsBySession[sessionId] ?? [];
+        const existingSeqs = new Set(latest.map((e) => e.seq));
+        const older = events.filter((e) => !existingSeqs.has(e.seq));
+        return {
+          eventsBySession: {
+            ...state.eventsBySession,
+            [sessionId]: older.length > 0 ? [...older, ...latest] : latest,
+          },
+          hasMoreBeforeBySession: {
+            ...state.hasMoreBeforeBySession,
+            [sessionId]: Boolean(hasMoreBefore),
+          },
+        };
+      });
+    } finally {
+      set((state) => ({
+        loadingOlderBySession: {
+          ...state.loadingOlderBySession,
+          [sessionId]: false,
+        },
+      }));
+    }
+  },
+
+  async addProject(rootPath) {
+    const t = get().transport;
+    if (!t) return;
+    const chosen = rootPath ?? (t.selectDirectory ? await t.selectDirectory() : null);
+    if (!chosen) return;
+    const project = await t.call("projects.add", { rootPath: chosen });
+    set((state) => ({
+      projects: [project, ...state.projects.filter((p) => p.id !== project.id)],
+      activeProjectId: project.id,
+      activeSessionId: null,
+    }));
+    await get().refreshAll();
+  },
+
+  async createSideChat(
+    parentSessionId,
+    branchedFromSeq,
+    seedRole,
+    seedText,
+    title,
+  ) {
+    const t = get().transport;
+    if (!t) return null;
+    const created = await t.call("sessions.createSideChat", {
+      parentSessionId,
+      branchedFromSeq,
+      seedRole,
+      seedText,
+      title,
+    });
+    set((state) => {
+      const nextSessions = state.sessions.some((s) => s.id === created.id)
+        ? state.sessions.map((s) => (s.id === created.id ? created : s))
+        : [created, ...state.sessions];
+      const nextProjects = state.projects
+        .map((p) =>
+          p.id === created.projectId && created.updatedAt > p.updatedAt
+            ? { ...p, updatedAt: created.updatedAt }
+            : p,
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      return { sessions: nextSessions, projects: nextProjects };
+    });
+    await get().selectSession(created.id, { pin: true });
+    return created;
+  },
+
+  async createSession(provider, accountId, folderId) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return null;
+    const session = await t.call("sessions.create", {
+      projectId,
+      provider,
+      accountId: accountId ?? null,
+      folderId: folderId ?? null,
+    });
+    const tid = chatTabId(session.id);
+    set((state) => ({
+      sessions: [session, ...state.sessions.filter((s) => s.id !== session.id)],
+      activeSessionId: session.id,
+      openTabs: upsertWorkspaceTab(
+        state.openTabs,
+        {
+          id: tid,
+          kind: "chat",
+          sessionId: session.id,
+          projectId: session.projectId,
+          pinned: true,
+        },
+        true,
+      ),
+      activeTabId: tid,
+    }));
+    return session;
+  },
+
+  async toggleStarSession(sessionId, starred) {
+    const t = get().transport;
+    if (!t) return;
+    const prevSessions = get().sessions;
+    // Optimistic update: instant 0ms UI feedback without waiting for RPC round-trip
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, starred } : s,
+      ),
+    }));
+    try {
+      const updated = await t.call("sessions.star", { sessionId, starred });
+      set((state) => ({
+        sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+      }));
+    } catch {
+      set({ sessions: prevSessions });
+    }
+  },
+
+  async deleteSession(sessionId) {
+    const t = get().transport;
+    if (!t) return;
+    const prevSessions = get().sessions;
+    const prevActiveSessionId = get().activeSessionId;
+    const prevTabs = get().openTabs;
+    const prevActiveTabId = get().activeTabId;
+
+    // Optimistic removal + immediate tab cleanup
+    set((state) => ({
+      sessions: state.sessions.filter((s) => s.id !== sessionId),
+      ...(state.activeSessionId === sessionId ? { activeSessionId: null } : {}),
+    }));
+    get().closeTab(chatTabId(sessionId));
+
+    try {
+      await t.call("sessions.delete", { sessionId });
+    } catch {
+      set({
+        sessions: prevSessions,
+        activeSessionId: prevActiveSessionId,
+        openTabs: prevTabs,
+        activeTabId: prevActiveTabId,
+      });
+    }
+  },
+
+  async moveAndReorderSession(sessionId, folderId, orderedSessionIds) {
+    const t = get().transport;
+    if (!t) return;
+    const prevSessions = get().sessions;
+    const orderMap = new Map<string, number>();
+    orderedSessionIds.forEach((id, idx) => orderMap.set(id, idx + 1));
+
+    // Optimistic reorder
+    set((state) => ({
+      sessions: state.sessions.map((s) => {
+        const nextOrder = orderMap.get(s.id);
+        if (s.id === sessionId) {
+          return {
+            ...s,
+            folderId,
+            sortOrder: nextOrder ?? s.sortOrder,
+          };
+        }
+        if (nextOrder !== undefined) {
+          return { ...s, sortOrder: nextOrder };
+        }
+        return s;
+      }),
+    }));
+
+    try {
+      const updatedList = await t.call("sessions.move", {
+        sessionId,
+        folderId,
+        orderedSessionIds,
+      });
+      if (Array.isArray(updatedList) && updatedList.length > 0) {
+        const byId = new Map(updatedList.map((s) => [s.id, s]));
+        set((state) => ({
+          sessions: state.sessions.map((s) => byId.get(s.id) ?? s),
+        }));
+      }
+    } catch {
+      set({ sessions: prevSessions });
+    }
+  },
+
+  async openInOriginTool(sessionId) {
+    const t = get().transport;
+    if (!t) return { ok: false, launched: "", message: "Not connected" };
+    return t.call("sessions.openInOrigin", { sessionId });
+  },
+
+  async createFolder(name, parentFolderId = null) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId || !name.trim()) return;
+    const created = await t.call("folders.create", {
+      projectId,
+      name: name.trim(),
+      parentFolderId,
+    });
+    set((state) => ({
+      folders: [...state.folders.filter((f) => f.id !== created.id), created],
+    }));
+  },
+
+  async renameFolder(folderId, name) {
+    const t = get().transport;
+    const trimmed = name.trim();
+    if (!t || !trimmed) return;
+    const prevFolders = get().folders;
+    set((state) => ({
+      folders: state.folders.map((f) =>
+        f.id === folderId ? { ...f, name: trimmed } : f,
+      ),
+    }));
+    try {
+      const updated = await t.call("folders.rename", { folderId, name: trimmed });
+      set((state) => ({
+        folders: state.folders.map((f) => (f.id === updated.id ? updated : f)),
+      }));
+    } catch {
+      set({ folders: prevFolders });
+    }
+  },
+
+  async deleteFolder(folderId) {
+    const t = get().transport;
+    if (!t) return;
+    const prevFolders = get().folders;
+    const prevSessions = get().sessions;
+    set((state) => ({
+      folders: state.folders.filter((f) => f.id !== folderId),
+      sessions: state.sessions.map((s) =>
+        s.folderId === folderId ? { ...s, folderId: null } : s,
+      ),
+    }));
+    try {
+      await t.call("folders.delete", { folderId });
+    } catch {
+      set({ folders: prevFolders, sessions: prevSessions });
+    }
+  },
+
+  async setSidebarHistoryLimit(limit) {
+    const t = get().transport;
+    if (!t) return;
+    const prevLimit = get().sidebarHistoryLimit;
+    set({ sidebarHistoryLimit: limit });
+    try {
+      const res = await t.call("settings.setSidebarLimit", { limit });
+      set({ sidebarHistoryLimit: res.limit });
+    } catch {
+      set({ sidebarHistoryLimit: prevLimit });
+    }
+  },
+
+  async scanActiveProjectHistory() {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return { importedCount: 0, updatedCount: 0 };
+    const res = await t.call("collector.scanProject", { projectId });
+    const sessions = await t.call("sessions.list", {});
+    set({ sessions });
+    return res;
+  },
+
+  async discoverExternalProjects() {
+    const t = get().transport;
+    if (!t) return;
+    const discoveredProjects = await t.call("collector.discoverProjects", {});
+    set({ discoveredProjects });
+  },
+
+  async sendPrompt(prompt, permissionMode) {
+    const t = get().transport;
+    if (!t) return;
+    let sessionId = get().activeSessionId;
+    if (!sessionId) {
+      const defaultClaudeAccount =
+        get().accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
+      const created = await get().createSession("claude", defaultClaudeAccount);
+      if (!created) return;
+      sessionId = created.id;
+    }
+    // Sending a prompt pins the conversation tab
+    get().pinTab(chatTabId(sessionId));
+    const updated = await t.call("sessions.sendPrompt", {
+      sessionId,
+      prompt,
+      permissionMode,
+    });
+    set((state) => ({
+      sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+    }));
+  },
+
+  async respondInput(promptId, response, approved = true) {
+    const t = get().transport;
+    const sessionId = get().activeSessionId;
+    if (!t || !sessionId) return;
+    get().pinTab(chatTabId(sessionId));
+    await t.call("sessions.respondInput", {
+      sessionId,
+      promptId,
+      response,
+      approved,
+    });
+  },
+
+  async pauseSession(sessionId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("sessions.pause", { sessionId });
+  },
+
+  async resumeSession(sessionId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("sessions.resume", { sessionId });
+  },
+
+  async abortSession(sessionId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("sessions.abort", { sessionId });
+  },
+
+  async gracefulDrain() {
+    const t = get().transport;
+    if (!t) return;
+    const res = await t.call("daemon.gracefulDrain", { timeoutMs: 8000 });
+    set({ daemonStatus: res.status });
+    await get().refreshAll();
+  },
+
+  async resumeAllPaused() {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("daemon.resumePaused", {});
+    await get().refreshAll();
+  },
+
+  async setAutoResume(enabled) {
+    const t = get().transport;
+    if (!t) return;
+    const daemonStatus = await t.call("daemon.setAutoResume", { enabled });
+    set({ daemonStatus });
+  },
+
+  async refreshChanges() {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const snapshot = await t.call("git.changes", {
+      projectId,
+      sessionId: get().activeSessionId ?? undefined,
+    });
+    set({ changesSnapshot: snapshot });
+  },
+
+  async selectDiffFile(filePath, staged = false) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const diff = await t.call("git.diff", { projectId, filePath, staged });
+    set({ selectedDiffFile: filePath, selectedDiff: diff });
+  },
+
+  async toggleStageFile(filePath, currentlyStaged) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const snapshot = currentlyStaged
+      ? await t.call("git.unstage", { projectId, paths: [filePath] })
+      : await t.call("git.stage", { projectId, paths: [filePath] });
+    set({ changesSnapshot: snapshot });
+  },
+
+  async runQuickReview(verifyCommand) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const result = await t.call("git.quickReview", { projectId, verifyCommand });
+    set({ reviewResult: result });
+  },
+
+  async createPr(title, body, draft) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) {
+      throw new Error("No active project");
+    }
+    return t.call("git.createPr", { projectId, title, body, draft });
+  },
+
+  async createAccount(provider, label) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("accounts.create", { provider, label });
+    const accounts = await t.call("accounts.list", {});
+    set({ accounts });
+  },
+
+  async setDefaultAccount(accountId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("accounts.setDefault", { accountId });
+    const accounts = await t.call("accounts.list", {});
+    set({ accounts });
+  },
+
+  async deleteAccount(accountId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("accounts.delete", { accountId });
+    const accounts = await t.call("accounts.list", {});
+    set({ accounts });
+  },
+
+  openLoginTerminal(accountId, command) {
+    set({
+      terminalLaunchCmd: { accountId, command },
+      terminalOpen: true,
+      accountsModalOpen: false,
+    });
+    useDockLayoutStore.getState().openTool("terminal");
+  },
+
+  setReviewOpen: (reviewOpen) => set({ reviewOpen }),
+  setReviewTab: (reviewTab) => set({ reviewTab, reviewOpen: true }),
+  setTerminalOpen: (terminalOpen) =>
+    set((state) => ({
+      terminalOpen,
+      terminalLaunchCmd: terminalOpen ? state.terminalLaunchCmd : null,
+    })),
+  setAccountsModalOpen: (accountsModalOpen) => set({ accountsModalOpen }),
+  setSelfEditModalOpen: (selfEditModalOpen) => set({ selfEditModalOpen }),
+
+  openModelsModal() {
+    set({ modelsModalOpen: true });
+    void get().refreshModelRouting();
+  },
+
+  closeModelsModal() {
+    set({ modelsModalOpen: false });
+  },
+
+  async refreshModelRouting(draftAssignments) {
+    const t = get().transport;
+    if (!t) return;
+    const [modelCatalog, taskRules, installedPlans, costEstimate] =
+      await Promise.all([
+        t.call("models.catalog", {}),
+        t.call("models.listTasks", {}),
+        t.call("models.listPlans", {}),
+        t.call("models.estimateCost", { draftAssignments }),
+      ]);
+    set({ modelCatalog, taskRules, installedPlans, costEstimate });
+  },
+
+  async updateTaskModel(taskId, modelId) {
+    const t = get().transport;
+    if (!t) return;
+    const taskRules = await t.call("models.updateTask", { taskId, modelId });
+    const costEstimate = await t.call("models.estimateCost", {});
+    set({ taskRules, costEstimate });
+  },
+
+  async addTaskRule(input) {
+    const t = get().transport;
+    if (!t) return;
+    const taskRules = await t.call("models.addTask", input);
+    const costEstimate = await t.call("models.estimateCost", {});
+    set({ taskRules, costEstimate });
+  },
+
+  async removeTaskRule(taskId) {
+    const t = get().transport;
+    if (!t) return;
+    const taskRules = await t.call("models.removeTask", { taskId });
+    const costEstimate = await t.call("models.estimateCost", {});
+    set({ taskRules, costEstimate });
+  },
+
+  async updateProviderPlan(input) {
+    const t = get().transport;
+    if (!t) return;
+    const installedPlans = await t.call("models.updatePlan", input);
+    const costEstimate = await t.call("models.estimateCost", {});
+    set({ installedPlans, costEstimate });
+  },
+
+  async previewCostEstimate(draftAssignments) {
+    const t = get().transport;
+    if (!t) return;
+    const costEstimate = await t.call("models.estimateCost", {
+      draftAssignments,
+    });
+    set({ costEstimate });
+  },
+
+  async refreshProjectNotes(rescan = false) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) {
+      set({ projectAiNotes: null });
+      return;
+    }
+    const projectAiNotes = await t.call("notes.getProject", {
+      projectId,
+      rescan,
+    });
+    set({ projectAiNotes });
+  },
+
+  async regenerateProjectNotes() {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const projectAiNotes = await t.call("notes.regenerate", { projectId });
+    set({ projectAiNotes });
+  },
+
+  async proposeNotesChange(requestText) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return null;
+    return t.call("notes.proposeChange", { projectId, requestText });
+  },
+
+  async applyNotesChange(requestText, removeRuleIds) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const projectAiNotes = await t.call("notes.applyChange", {
+      projectId,
+      requestText,
+      removeRuleIds,
+    });
+    set({ projectAiNotes });
+  },
+
+  async toggleNoteRule(ruleId, active) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const projectAiNotes = await t.call("notes.toggleRule", {
+      projectId,
+      ruleId,
+      active,
+    });
+    set({ projectAiNotes });
+  },
+
+  async removeNoteRule(ruleId) {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId) return;
+    const projectAiNotes = await t.call("notes.removeRule", {
+      projectId,
+      ruleId,
+    });
+    set({ projectAiNotes });
+  },
+
+  async transcribeAudio(audioBase64, mimeType) {
+    const t = get().transport;
+    if (!t) {
+      return { text: "", engine: "none", warning: "Daemon not connected" };
+    }
+    return t.call("audio.transcribe", { audioBase64, mimeType });
+  },
+
+  async sendSelfEditPrompt(prompt, customRepoPath) {
+    const t = get().transport;
+    if (!t) return;
+    const selfProj = await t.call("self.ensureProject", {
+      customPath: customRepoPath,
+    });
+    await get().refreshAll();
+    await get().selectProject(selfProj.id);
+    const defaultAccount =
+      get().accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ??
+      null;
+    const created = await t.call("sessions.create", {
+      projectId: selfProj.id,
+      provider: "claude",
+      accountId: defaultAccount,
+      title: `Self-Edit: ${prompt.slice(0, 48)}`,
+    });
+    set((state) => ({
+      sessions: [created, ...state.sessions],
+      activeSessionId: created.id,
+      selfEditModalOpen: false,
+    }));
+    await get().sendPrompt(prompt, "acceptEdits");
+  },
+
+  openToolsModal(mode) {
+    set({ toolsModalOpen: true, toolsModalMode: mode });
+    void get().refreshToolPolicies(false);
+  },
+
+  closeToolsModal() {
+    set({ toolsModalOpen: false });
+  },
+
+  async refreshToolPolicies(rescan = false) {
+    const t = get().transport;
+    if (!t) return;
+    if (rescan) {
+      await t.call("tools.catalog", { refresh: true });
+    }
+    const activeSessionId = get().activeSessionId;
+    const activeProjectId = get().activeProjectId ?? undefined;
+    const [globalToolPolicy, sessionToolPolicy] = await Promise.all([
+      t.call("tools.getPolicy", { projectId: activeProjectId, rescan }),
+      activeSessionId
+        ? t.call("tools.getPolicy", {
+            sessionId: activeSessionId,
+            projectId: activeProjectId,
+            rescan,
+          })
+        : Promise.resolve(null),
+    ]);
+    set({ globalToolPolicy, sessionToolPolicy });
+  },
+
+  async setGlobalTool(toolId, enabled) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("tools.setGlobal", {
+      toolId,
+      enabled,
+    });
+    await get().refreshToolPolicies(false);
+  },
+
+  async setSessionToolOverride(toolId, enabled) {
+    const t = get().transport;
+    const sessionId = get().activeSessionId;
+    if (!t || !sessionId) return;
+    const sessionToolPolicy = await t.call("tools.setSessionOverride", {
+      sessionId,
+      toolId,
+      enabled,
+    });
+    set({ sessionToolPolicy });
+  },
+
+  async resetSessionTools() {
+    const t = get().transport;
+    const sessionId = get().activeSessionId;
+    if (!t || !sessionId) return;
+    const sessionToolPolicy = await t.call("tools.resetSession", { sessionId });
+    set({ sessionToolPolicy });
+  },
+
+  async addCustomCli(name, command, description) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("tools.addCustomCli", { name, command, description });
+    await get().refreshToolPolicies(false);
+  },
+
+  async removeCustomCli(toolId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("tools.removeCustomCli", { toolId });
+    await get().refreshToolPolicies(false);
+  },
+
+  async addMcpServer(name, command, args) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("tools.addMcpServer", { name, command, args });
+    await get().refreshToolPolicies(false);
+  },
+
+  async removeMcpServer(toolId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("tools.removeMcpServer", { toolId });
+    await get().refreshToolPolicies(false);
+  },
+
+  setProcessesOpen: (processesOpen) => set({ processesOpen }),
+
+  async refreshRunnersAndProcesses() {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t) return;
+    const [processes, runnersSnapshot] = await Promise.all([
+      t.call("processes.list", {}),
+      projectId ? t.call("processes.shortcuts", { projectId }) : Promise.resolve(null),
+    ]);
+    set({ processes, runnersSnapshot });
+  },
+
+  async runShortcut(shortcut) {
+    const t = get().transport;
+    if (!t) return;
+    const proc = await t.call("processes.start", {
+      projectId: shortcut.projectId,
+      command: shortcut.command,
+      args: shortcut.args,
+      label: shortcut.label,
+      runnerKind: shortcut.runnerKind,
+      category: shortcut.category,
+      sessionId: get().activeSessionId,
+    });
+    set({ activeProcessId: proc.id, processesOpen: true });
+  },
+
+  async startCustomProcess(commandLine, category = "other") {
+    const t = get().transport;
+    const projectId = get().activeProjectId;
+    if (!t || !projectId || !commandLine.trim()) return;
+    const parts = commandLine.trim().split(/\s+/);
+    const proc = await t.call("processes.start", {
+      projectId,
+      command: parts[0]!,
+      args: parts.slice(1),
+      label: commandLine.trim(),
+      category,
+      sessionId: get().activeSessionId,
+    });
+    set({ activeProcessId: proc.id, processesOpen: true });
+  },
+
+  async stopProcess(processId) {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("processes.stop", { processId });
+  },
+
+  async restartProcess(processId) {
+    const t = get().transport;
+    if (!t) return;
+    const proc = await t.call("processes.restart", { processId });
+    set({ activeProcessId: proc.id });
+  },
+
+  async selectProcess(processId) {
+    const t = get().transport;
+    if (!t) return;
+    set({ activeProcessId: processId });
+    const { logs } = await t.call("processes.logs", { processId });
+    set((state) => ({
+      processLogs: { ...state.processLogs, [processId]: logs },
+    }));
+  },
+
+  async clearExitedProcesses() {
+    const t = get().transport;
+    if (!t) return;
+    await t.call("processes.clearExited", {});
+    const processes = await t.call("processes.list", {});
+    set({ processes });
+  },
+
+  registerPtyListener(ptyId, cb) {
+    get().ptyListeners.set(ptyId, cb);
+    return () => {
+      get().ptyListeners.delete(ptyId);
+    };
+  },
+
+  async activateTab(tabId) {
+    const tab = get().openTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.kind === "chat") {
+      set({ activeTabId: tabId, activeSessionId: tab.sessionId });
+      await get().selectSession(tab.sessionId, { pin: tab.pinned });
+    } else if (tab.kind === "file") {
+      set({ activeTabId: tabId });
+      const key = fileTabKey(tab.projectId, tab.relativePath);
+      if (!get().fileContentsByKey[key]) {
+        await get().openFileTab(tab.projectId, tab.relativePath, { pin: tab.pinned });
+      }
+    } else if (tab.kind === "project") {
+      set({ activeTabId: tabId, activeProjectId: tab.projectId });
+      if (!get().projectOverviewByProjectId[tab.projectId]) {
+        await get().refreshProjectOverview(tab.projectId);
+      }
+    } else {
+      set({ activeTabId: tabId });
+    }
+  },
+
+  pinTab(tabId) {
+    set((state) => ({
+      openTabs: state.openTabs.map((t) =>
+        t.id === tabId ? { ...t, pinned: true } : t,
+      ),
+    }));
+  },
+
+  closeTab(tabId) {
+    const state = get();
+    const idx = state.openTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const nextTabs = state.openTabs.filter((t) => t.id !== tabId);
+    let nextActiveId = state.activeTabId;
+    let nextSessionId = state.activeSessionId;
+
+    if (state.activeTabId === tabId) {
+      const replacement = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? null;
+      nextActiveId = replacement?.id ?? null;
+      if (replacement?.kind === "chat") {
+        nextSessionId = replacement.sessionId;
+      } else if (!replacement) {
+        nextSessionId = null;
+      }
+    }
+
+    set({
+      openTabs: nextTabs,
+      activeTabId: nextActiveId,
+      activeSessionId: nextSessionId,
+    });
+  },
+
+  setExplorerOpen(open) {
+    set({ explorerOpen: open });
+    const pid = get().activeProjectId;
+    if (open && pid) {
+      void get().loadDirectory(pid, "");
+    }
+  },
+
+  async openProjectOverview(projectId, options) {
+    const project = get().projects.find((p) => p.id === projectId);
+    const tid = projectTabId(projectId);
+    const name = project?.name ?? "Project Overview";
+
+    set((state) => ({
+      activeProjectId: projectId,
+      openTabs: upsertWorkspaceTab(
+        state.openTabs,
+        {
+          id: tid,
+          kind: "project",
+          projectId,
+          name,
+          pinned: Boolean(options?.pin),
+        },
+        Boolean(options?.pin),
+      ),
+      activeTabId: tid,
+    }));
+
+    const existing = get().projectOverviewByProjectId[projectId];
+    if (!existing || options?.forceRefresh || Date.now() - existing.generatedAt > 30_000) {
+      await get().refreshProjectOverview(projectId);
+    }
+  },
+
+  async refreshProjectOverview(projectId) {
+    const t = get().transport;
+    if (!t) return;
+    set((state) => ({
+      projectOverviewLoadingById: {
+        ...state.projectOverviewLoadingById,
+        [projectId]: true,
+      },
+    }));
+    try {
+      const overview = await t.call("projects.getOverview", { projectId });
+      set((state) => ({
+        projectOverviewByProjectId: {
+          ...state.projectOverviewByProjectId,
+          [projectId]: overview,
+        },
+      }));
+    } finally {
+      set((state) => ({
+        projectOverviewLoadingById: {
+          ...state.projectOverviewLoadingById,
+          [projectId]: false,
+        },
+      }));
+    }
+  },
+
+  async openProjectExplorer(projectId) {
+    if (get().activeProjectId !== projectId) {
+      await get().selectProject(projectId);
+    }
+    set({ explorerOpen: true });
+    useDockLayoutStore.getState().openTool("explorer");
+    await get().loadDirectory(projectId, "");
+  },
+
+  async loadDirectory(projectId, relativePath = "") {
+    const t = get().transport;
+    if (!t) return [];
+    const key = fileTabKey(projectId, relativePath);
+    const existingPromise = inFlightDirLoads.get(key);
+    if (existingPromise) return existingPromise;
+
+    const hasCached = Boolean(get().fsEntriesByKey[key]);
+    if (!hasCached) {
+      set((state) => ({
+        fsLoadingByKey: { ...state.fsLoadingByKey, [key]: true },
+      }));
+    }
+    const promise = (async () => {
+      try {
+        const res = await t.call("fs.listDir", { projectId, relativePath });
+        set((state) => ({
+          fsEntriesByKey: { ...state.fsEntriesByKey, [key]: res.entries },
+        }));
+        return res.entries;
+      } finally {
+        inFlightDirLoads.delete(key);
+        if (!hasCached) {
+          set((state) => ({
+            fsLoadingByKey: { ...state.fsLoadingByKey, [key]: false },
+          }));
+        }
+      }
+    })();
+    inFlightDirLoads.set(key, promise);
+    return promise;
+  },
+
+  async openFileTab(projectId, relativePath, options) {
+    const t = get().transport;
+    if (!t) return;
+    const normalized = relativePath.replaceAll("\\", "/").replace(/^\/+/, "");
+    const name = normalized.split("/").pop() || normalized;
+    const tid = fileTabId(projectId, normalized);
+    const key = fileTabKey(projectId, normalized);
+    const cachedFile = get().fileContentsByKey[key];
+
+    set((state) => ({
+      openTabs: upsertWorkspaceTab(
+        state.openTabs,
+        {
+          id: tid,
+          kind: "file",
+          projectId,
+          relativePath: normalized,
+          name,
+          pinned: Boolean(options?.pin),
+        },
+        Boolean(options?.pin),
+      ),
+      activeTabId: tid,
+      // Stale-while-revalidate: show cached file immediately with zero spinner
+      ...(cachedFile
+        ? {}
+        : { fileLoadingByKey: { ...state.fileLoadingByKey, [key]: true } }),
+    }));
+
+    // Fire-and-forget user open stat tracking (never blocks file load)
+    void t
+      .call("projects.recordFileActivity", {
+        projectId,
+        relativePath: normalized,
+        action: "user_open",
+      })
+      .catch(() => {});
+
+    // Skip redundant RPCs when double-clicking or switching back to a freshly loaded file
+    const lastLoaded = fileLoadedAtByKey.get(key) ?? 0;
+    if (
+      cachedFile &&
+      !options?.forceReload &&
+      Date.now() - lastLoaded < FILE_FRESH_TTL_MS
+    ) {
+      return;
+    }
+
+    const existingPromise = inFlightFileLoads.get(key);
+    if (existingPromise && !options?.forceReload) {
+      return existingPromise;
+    }
+
+    const promise = (async () => {
+      try {
+        const file = await t.call("fs.readFile", {
+          projectId,
+          relativePath: normalized,
+        });
+        fileLoadedAtByKey.set(key, Date.now());
+        set((state) => {
+          const prev = state.fileContentsByKey[key];
+          if (
+            prev &&
+            prev.content === file.content &&
+            prev.size === file.size &&
+            prev.isBinary === file.isBinary
+          ) {
+            return state;
+          }
+          return {
+            fileContentsByKey: { ...state.fileContentsByKey, [key]: file },
+          };
+        });
+      } finally {
+        inFlightFileLoads.delete(key);
+        if (!cachedFile) {
+          set((state) => ({
+            fileLoadingByKey: { ...state.fileLoadingByKey, [key]: false },
+          }));
+        }
+      }
+    })();
+
+    inFlightFileLoads.set(key, promise);
+    return promise;
+  },
+
+  updateFileDraft(projectId, relativePath, content) {
+    const normalized = relativePath.replaceAll("\\", "/").replace(/^\/+/, "");
+    const key = fileTabKey(projectId, normalized);
+    const tid = fileTabId(projectId, normalized);
+    const saved = get().fileContentsByKey[key]?.content ?? "";
+    const dirty = content !== saved;
+    set((state) => ({
+      fileDraftsByKey: { ...state.fileDraftsByKey, [key]: content },
+      openTabs: state.openTabs.map((t) =>
+        t.id === tid && t.kind === "file"
+          ? { ...t, pinned: true, dirty }
+          : t,
+      ),
+    }));
+  },
+
+  async saveFileTab(projectId, relativePath) {
+    const t = get().transport;
+    if (!t) return;
+    const normalized = relativePath.replaceAll("\\", "/").replace(/^\/+/, "");
+    const key = fileTabKey(projectId, normalized);
+    const tid = fileTabId(projectId, normalized);
+    const content =
+      get().fileDraftsByKey[key] ?? get().fileContentsByKey[key]?.content ?? "";
+    const res = await t.call("fs.writeFile", {
+      projectId,
+      relativePath: normalized,
+      content,
+    });
+    void t
+      .call("projects.recordFileActivity", {
+        projectId,
+        relativePath: normalized,
+        action: "user_edit",
+      })
+      .catch(() => {});
+    set((state) => {
+      const existing = state.fileContentsByKey[key];
+      const nextDrafts = { ...state.fileDraftsByKey };
+      delete nextDrafts[key];
+      return {
+        fileDraftsByKey: nextDrafts,
+        fileContentsByKey: existing
+          ? {
+              ...state.fileContentsByKey,
+              [key]: { ...existing, content, size: res.size },
+            }
+          : state.fileContentsByKey,
+        openTabs: state.openTabs.map((tab) =>
+          tab.id === tid && tab.kind === "file"
+            ? { ...tab, pinned: true, dirty: false }
+            : tab,
+        ),
+      };
+    });
+    void get().refreshChanges();
+  },
+
+  openScratchTab() {
+    const nextNum = get().scratchCounter + 1;
+    const id = `scratch:${nextNum}:${Date.now()}`;
+    const title = `Untitled-${nextNum}`;
+    set((state) => ({
+      scratchCounter: nextNum,
+      openTabs: [...state.openTabs, { id, kind: "scratch", title, pinned: true }],
+      activeTabId: id,
+      scratchContentById: { ...state.scratchContentById, [id]: "" },
+    }));
+  },
+
+  updateScratchContent(tabId, content) {
+    set((state) => ({
+      scratchContentById: { ...state.scratchContentById, [tabId]: content },
+      openTabs: state.openTabs.map((t) =>
+        t.id === tabId ? { ...t, pinned: true } : t,
+      ),
+    }));
+  },
+
+  renameScratchTab(tabId, title) {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    set((state) => ({
+      openTabs: state.openTabs.map((t) =>
+        t.id === tabId && t.kind === "scratch" ? { ...t, title: trimmed } : t,
+      ),
+    }));
+  },
+}));
+
+// Stale-while-revalidate UI persistence: automatically cache projects, folders,
+// sessions, accounts, providers, open tabs, and explorer directory trees (debounced).
+usePumpStore.subscribe((state, prev) => {
+  if (
+    state.projects !== prev.projects ||
+    state.folders !== prev.folders ||
+    state.sessions !== prev.sessions ||
+    state.accounts !== prev.accounts ||
+    state.providers !== prev.providers ||
+    state.activeProjectId !== prev.activeProjectId ||
+    state.activeSessionId !== prev.activeSessionId ||
+    state.sidebarHistoryLimit !== prev.sidebarHistoryLimit ||
+    state.openTabs !== prev.openTabs ||
+    state.activeTabId !== prev.activeTabId ||
+    state.fsEntriesByKey !== prev.fsEntriesByKey ||
+    state.fileContentsByKey !== prev.fileContentsByKey ||
+    (state.activeSessionId &&
+      state.eventsBySession[state.activeSessionId] !==
+        prev.eventsBySession[state.activeSessionId])
+  ) {
+    scheduleUiCacheSave(() => {
+      const s = usePumpStore.getState();
+      return {
+        projects: s.projects,
+        folders: s.folders,
+        sessions: s.sessions,
+        accounts: s.accounts,
+        providers: s.providers,
+        activeProjectId: s.activeProjectId,
+        activeSessionId: s.activeSessionId,
+        sidebarHistoryLimit: s.sidebarHistoryLimit,
+        openTabs: s.openTabs,
+        activeTabId: s.activeTabId,
+        fsEntriesByKey: s.fsEntriesByKey,
+        fileContentsByKey: s.fileContentsByKey,
+        eventsBySession: s.eventsBySession,
+      };
+    });
+  }
+});

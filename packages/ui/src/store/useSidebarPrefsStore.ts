@@ -1,0 +1,184 @@
+import { create } from "zustand";
+
+export type SidebarTabMode = "projects" | "activity";
+
+export interface ProjectSectionGroup {
+  id: string;
+  name: string;
+  collapsed: boolean;
+}
+
+interface PersistedSidebarPrefs {
+  sidebarTab: SidebarTabMode;
+  projectGroups: ProjectSectionGroup[];
+  projectGroupByProjectId: Record<string, string>;
+  unreadSessionIds: Record<string, true>;
+  activityCategoryLimit: number;
+}
+
+const STORAGE_KEY = "smp-sidebar-prefs-v1";
+
+function loadPrefs(): PersistedSidebarPrefs | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedSidebarPrefs>;
+    return {
+      sidebarTab: parsed.sidebarTab === "activity" ? "activity" : "projects",
+      projectGroups: Array.isArray(parsed.projectGroups)
+        ? parsed.projectGroups
+        : [],
+      projectGroupByProjectId:
+        parsed.projectGroupByProjectId &&
+        typeof parsed.projectGroupByProjectId === "object"
+          ? parsed.projectGroupByProjectId
+          : {},
+      unreadSessionIds:
+        parsed.unreadSessionIds && typeof parsed.unreadSessionIds === "object"
+          ? parsed.unreadSessionIds
+          : {},
+      activityCategoryLimit:
+        typeof parsed.activityCategoryLimit === "number" &&
+        parsed.activityCategoryLimit >= 1
+          ? parsed.activityCategoryLimit
+          : 5,
+    };
+  } catch {
+    return null;
+  }
+}
+
+let pendingPrefsTimer: ReturnType<typeof setTimeout> | null = null;
+
+function savePrefs(prefs: PersistedSidebarPrefs): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  if (pendingPrefsTimer !== null) clearTimeout(pendingPrefsTimer);
+  pendingPrefsTimer = setTimeout(() => {
+    pendingPrefsTimer = null;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage errors
+    }
+  }, 150);
+}
+
+export interface SidebarPrefsState extends PersistedSidebarPrefs {
+  setSidebarTab: (tab: SidebarTabMode) => void;
+  setActivityCategoryLimit: (limit: number) => void;
+  createProjectGroup: (name: string) => ProjectSectionGroup | null;
+  renameProjectGroup: (groupId: string, name: string) => void;
+  deleteProjectGroup: (groupId: string) => void;
+  toggleProjectGroupCollapsed: (groupId: string) => void;
+  assignProjectToGroup: (projectId: string, groupId: string | null) => void;
+  markSessionUnread: (sessionId: string) => void;
+  markSessionRead: (sessionId: string) => void;
+  markAllSessionsRead: () => void;
+}
+
+const initial = loadPrefs();
+
+export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
+  const commit = (partial: Partial<PersistedSidebarPrefs>) => {
+    const state = get();
+    const next: PersistedSidebarPrefs = {
+      sidebarTab: partial.sidebarTab ?? state.sidebarTab,
+      projectGroups: partial.projectGroups ?? state.projectGroups,
+      projectGroupByProjectId:
+        partial.projectGroupByProjectId ?? state.projectGroupByProjectId,
+      unreadSessionIds: partial.unreadSessionIds ?? state.unreadSessionIds,
+      activityCategoryLimit:
+        partial.activityCategoryLimit ?? state.activityCategoryLimit,
+    };
+    savePrefs(next);
+    set(next);
+  };
+
+  return {
+    sidebarTab: initial?.sidebarTab ?? "projects",
+    projectGroups: initial?.projectGroups ?? [],
+    projectGroupByProjectId: initial?.projectGroupByProjectId ?? {},
+    unreadSessionIds: initial?.unreadSessionIds ?? {},
+    activityCategoryLimit: initial?.activityCategoryLimit ?? 5,
+
+    setSidebarTab(tab) {
+      commit({ sidebarTab: tab });
+    },
+
+    setActivityCategoryLimit(limit) {
+      const clamped = Math.max(1, Math.min(250, Math.round(limit)));
+      commit({ activityCategoryLimit: clamped });
+    },
+
+    createProjectGroup(name) {
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      const group: ProjectSectionGroup = {
+        id: `pgrp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: trimmed,
+        collapsed: false,
+      };
+      commit({ projectGroups: [...get().projectGroups, group] });
+      return group;
+    },
+
+    renameProjectGroup(groupId, name) {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      commit({
+        projectGroups: get().projectGroups.map((g) =>
+          g.id === groupId ? { ...g, name: trimmed } : g,
+        ),
+      });
+    },
+
+    deleteProjectGroup(groupId) {
+      const nextMap: Record<string, string> = {};
+      for (const [pid, gid] of Object.entries(get().projectGroupByProjectId)) {
+        if (gid !== groupId) nextMap[pid] = gid;
+      }
+      commit({
+        projectGroups: get().projectGroups.filter((g) => g.id !== groupId),
+        projectGroupByProjectId: nextMap,
+      });
+    },
+
+    toggleProjectGroupCollapsed(groupId) {
+      commit({
+        projectGroups: get().projectGroups.map((g) =>
+          g.id === groupId ? { ...g, collapsed: !g.collapsed } : g,
+        ),
+      });
+    },
+
+    assignProjectToGroup(projectId, groupId) {
+      const nextMap = { ...get().projectGroupByProjectId };
+      if (!groupId) {
+        delete nextMap[projectId];
+      } else {
+        nextMap[projectId] = groupId;
+      }
+      commit({ projectGroupByProjectId: nextMap });
+    },
+
+    markSessionUnread(sessionId) {
+      if (get().unreadSessionIds[sessionId]) return;
+      commit({
+        unreadSessionIds: { ...get().unreadSessionIds, [sessionId]: true },
+      });
+    },
+
+    markSessionRead(sessionId) {
+      if (!get().unreadSessionIds[sessionId]) return;
+      const next = { ...get().unreadSessionIds };
+      delete next[sessionId];
+      commit({ unreadSessionIds: next });
+    },
+
+    markAllSessionsRead() {
+      if (Object.keys(get().unreadSessionIds).length === 0) return;
+      commit({ unreadSessionIds: {} });
+    },
+  };
+});

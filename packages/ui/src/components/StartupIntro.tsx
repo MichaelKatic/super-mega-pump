@@ -1,0 +1,383 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import logoP from "../assets/logo-p.png";
+import logoWordmark from "../assets/logo-wordmark.png";
+
+type IntroPhase = "loading" | "shine" | "wash" | "collapse" | "exit" | "done";
+
+// Measured boundaries in logo-wordmark.png (1280x163):
+// - "SUPER MEGA" : 0% .. 66.72% (x: 0..854)
+// - Lightning P  : 66.72% .. 75.23% (x: 854..963, center 71.48%)
+// - "UMP"        : 75.23% .. 100% (x: 963..1280)
+const P_CENTER_PCT = 71.48;
+const CENTER_SHIFT_PCT = 50 - P_CENTER_PCT; // -21.48%
+
+function preloadImage(src: string): Promise<void> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.src = src;
+    if (img.complete) {
+      if (typeof img.decode === "function") {
+        img.decode().then(resolve, resolve);
+      } else {
+        resolve();
+      }
+      return;
+    }
+    img.onload = () => {
+      if (typeof img.decode === "function") {
+        img.decode().then(resolve, resolve);
+      } else {
+        resolve();
+      }
+    };
+    img.onerror = () => resolve();
+  });
+}
+
+export const StartupIntro: React.FC = () => {
+  const [phase, setPhase] = useState<IntroPhase>("loading");
+  const [started, setStarted] = useState(false);
+  const hadBootSplashRef = useRef(
+    typeof document !== "undefined" && Boolean(document.getElementById("smp-boot-splash")),
+  );
+
+  const removeBootSplash = useCallback(() => {
+    document.getElementById("smp-boot-splash")?.remove();
+  }, []);
+
+  const skip = useCallback(() => {
+    removeBootSplash();
+    setPhase("done");
+  }, [removeBootSplash]);
+
+  // Wait for both logo images to decode + first paint before starting the timeline,
+  // so cold startup never burns through the animation before pixels are visible.
+  useEffect(() => {
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+
+    const begin = () => {
+      if (cancelled) return;
+      raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          if (!cancelled) {
+            setPhase((prev) => (prev === "done" ? "done" : "shine"));
+            setStarted(true);
+            // Seamlessly hand off from the zero-JS HTML boot splash on the exact same frame
+            removeBootSplash();
+          }
+        });
+      });
+    };
+
+    const safety = window.setTimeout(begin, 350);
+    Promise.all([preloadImage(logoWordmark), preloadImage(logoP)]).then(() => {
+      window.clearTimeout(safety);
+      begin();
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" || e.key === " " || e.key === "Enter") {
+        removeBootSplash();
+        setPhase("done");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(safety);
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      window.removeEventListener("keydown", onKeyDown);
+      removeBootSplash();
+    };
+  }, [removeBootSplash]);
+
+  // Run the 4-beat sequence once the wordmark is painted ("shine" -> "wash" -> "collapse" -> "exit" -> "done")
+  useEffect(() => {
+    if (!started) return;
+
+    const advance = (next: IntroPhase) =>
+      setPhase((prev) => (prev === "done" ? "done" : next));
+
+    const tWash = window.setTimeout(() => advance("wash"), 650);
+    const tCollapse = window.setTimeout(() => advance("collapse"), 1350);
+    const tExit = window.setTimeout(() => advance("exit"), 1900);
+    const tDone = window.setTimeout(() => advance("done"), 2280);
+
+    return () => {
+      window.clearTimeout(tWash);
+      window.clearTimeout(tCollapse);
+      window.clearTimeout(tExit);
+      window.clearTimeout(tDone);
+    };
+  }, [started]);
+
+  if (phase === "done") return null;
+
+  const isVisible = phase !== "loading";
+  const isWashing = phase === "wash";
+  const isCollapsed = phase === "collapse" || phase === "exit";
+  const isExiting = phase === "exit";
+
+  return (
+    <div
+      role="presentation"
+      onClick={skip}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 9999,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        overflow: "hidden",
+        backgroundColor: "#090b10",
+        cursor: "pointer",
+        userSelect: "none",
+        opacity: isExiting || (!isVisible && hadBootSplashRef.current) ? 0 : 1,
+        pointerEvents: isExiting ? "none" : "auto",
+        transition: isExiting ? "opacity 360ms ease-out" : "none",
+      }}
+    >
+      {/* Subtle ambient obsidian radial glow */}
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          pointerEvents: "none",
+          background: isCollapsed
+            ? "radial-gradient(circle at 50% 50%, rgba(168,85,247,0.24) 0%, rgba(34,211,238,0.11) 26%, rgba(9,11,16,0) 62%)"
+            : "radial-gradient(ellipse 68% 42% at 50% 50%, rgba(168,85,247,0.13) 0%, rgba(34,211,238,0.06) 40%, rgba(9,11,16,0) 72%)",
+          transition: "background 450ms ease-out",
+        }}
+      />
+
+      {/* Centered wordmark stage that glides so the lightning P lands at 50% center on collapse */}
+      {isVisible && (
+        <div
+          className={hadBootSplashRef.current ? undefined : "smp-intro-stage-in"}
+          style={{
+            position: "relative",
+            width: "min(82vw, 820px)",
+            padding: "0 24px",
+            boxSizing: "border-box",
+          }}
+        >
+          <div
+            style={{
+              position: "relative",
+              width: "100%",
+              aspectRatio: "1280 / 163",
+              transform: isCollapsed
+                ? `translateX(${CENTER_SHIFT_PCT}%)`
+                : "translateX(0%)",
+              transition: "transform 480ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          >
+            {/* ── LEFT SEGMENT: "SUPER MEGA" ─────────────────────────────── */}
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                pointerEvents: "none",
+                transformOrigin: `${P_CENTER_PCT}% 50%`,
+                transform: isCollapsed
+                  ? "scaleX(0.05) scaleY(0.82) translateX(6%)"
+                  : "scaleX(1) scaleY(1) translateX(0%)",
+                opacity: isCollapsed ? 0 : 1,
+                transition:
+                  "transform 420ms cubic-bezier(0.4, 0, 0.2, 1), opacity 320ms ease-out",
+              }}
+            >
+              {/* Grayscale base (revealed as the color washes away left -> right) */}
+              <img
+                src={logoWordmark}
+                alt=""
+                loading="eager"
+                decoding="sync"
+                draggable={false}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "contain",
+                  clipPath: "inset(0 33.28% 0 0%)",
+                  filter: "grayscale(1) brightness(0.65) contrast(1.06)",
+                }}
+              />
+              {/* Colored overlay wiped from left edge toward the lightning P with a soft gradient edge */}
+              <img
+                src={logoWordmark}
+                alt=""
+                loading="eager"
+                decoding="sync"
+                draggable={false}
+                className={isWashing ? "smp-wash-left-active" : undefined}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "contain",
+                  clipPath: "inset(0 33.28% 0 0%)",
+                  opacity: isCollapsed ? 0 : 1,
+                }}
+              />
+            </div>
+
+            {/* ── RIGHT SEGMENT: "UMP" ───────────────────────────────────── */}
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                pointerEvents: "none",
+                transformOrigin: `${P_CENTER_PCT}% 50%`,
+                transform: isCollapsed
+                  ? "scaleX(0.05) scaleY(0.82) translateX(-6%)"
+                  : "scaleX(1) scaleY(1) translateX(0%)",
+                opacity: isCollapsed ? 0 : 1,
+                transition:
+                  "transform 420ms cubic-bezier(0.4, 0, 0.2, 1), opacity 320ms ease-out",
+              }}
+            >
+              {/* Grayscale base (revealed as the color washes away right -> left) */}
+              <img
+                src={logoWordmark}
+                alt=""
+                loading="eager"
+                decoding="sync"
+                draggable={false}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "contain",
+                  clipPath: "inset(0 0% 0 75.23%)",
+                  filter: "grayscale(1) brightness(0.65) contrast(1.06)",
+                }}
+              />
+              {/* Colored overlay wiped from right edge toward the lightning P with a soft gradient edge */}
+              <img
+                src={logoWordmark}
+                alt=""
+                loading="eager"
+                decoding="sync"
+                draggable={false}
+                className={isWashing ? "smp-wash-right-active" : undefined}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "contain",
+                  clipPath: "inset(0 0% 0 75.23%)",
+                  opacity: isCollapsed ? 0 : 1,
+                }}
+              />
+            </div>
+
+            {/* ── SOFT CIRCULAR AMBIENT GLOW BEHIND LIGHTNING "P" (zero rectangular edges) ── */}
+            <div
+              style={{
+                position: "absolute",
+                left: `${P_CENTER_PCT}%`,
+                top: "50%",
+                width: "22%",
+                aspectRatio: "1 / 1",
+                transform: "translate(-50%, -50%)",
+                borderRadius: "9999px",
+                pointerEvents: "none",
+                background:
+                  "radial-gradient(circle, rgba(34,211,238,0.34) 0%, rgba(168,85,247,0.26) 42%, rgba(251,113,133,0.12) 64%, rgba(9,11,16,0) 76%)",
+                filter: "blur(16px)",
+                opacity: isWashing || isCollapsed ? 1 : 0,
+                transition: "opacity 420ms ease-out",
+              }}
+            />
+
+            {/* ── CENTER HERO: LIGHTNING "P" (stays vivid color throughout) ── */}
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                pointerEvents: "none",
+                transformOrigin: `${P_CENTER_PCT}% 50%`,
+                transform: isCollapsed ? "scale(1.65)" : "scale(1)",
+                opacity: isCollapsed ? 0 : 1,
+                transition:
+                  "transform 480ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease-out 100ms",
+              }}
+            >
+              <img
+                src={logoWordmark}
+                alt="Super Mega Pump"
+                loading="eager"
+                decoding="sync"
+                draggable={false}
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "contain",
+                  clipPath: "inset(0 24.77% 0 66.72%)",
+                }}
+              />
+            </div>
+
+            {/* ── HIGH-RES LONE "P" (cross-fades in as the wordmark collapses) ── */}
+            <img
+              src={logoP}
+              alt="Super Mega Pump"
+              loading="eager"
+              decoding="sync"
+              draggable={false}
+              style={{
+                position: "absolute",
+                pointerEvents: "none",
+                left: `${P_CENTER_PCT}%`,
+                top: "50%",
+                height: "104%",
+                width: "auto",
+                transform: isExiting
+                  ? "translate(-50%, -50%) scale(1.95)"
+                  : isCollapsed
+                    ? "translate(-50%, -50%) scale(1.78)"
+                    : "translate(-50%, -50%) scale(0.95)",
+                opacity: isCollapsed ? 1 : 0,
+                filter:
+                  "drop-shadow(0 0 22px rgba(34,211,238,0.65)) drop-shadow(0 0 42px rgba(168,85,247,0.5)) drop-shadow(0 0 64px rgba(251,113,133,0.35))",
+                transition:
+                  "transform 480ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out",
+              }}
+            />
+
+            {/* ── FLOWING SHINE OVERLAY (masked strictly to all letters) ── */}
+            {phase === "shine" && (
+              <div
+                className="smp-shine-layer"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  pointerEvents: "none",
+                  WebkitMaskImage: `url(${logoWordmark})`,
+                  maskImage: `url(${logoWordmark})`,
+                  WebkitMaskSize: "contain",
+                  maskSize: "contain",
+                  WebkitMaskRepeat: "no-repeat",
+                  maskRepeat: "no-repeat",
+                  WebkitMaskPosition: "center",
+                  maskPosition: "center",
+                  mixBlendMode: "screen",
+                }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

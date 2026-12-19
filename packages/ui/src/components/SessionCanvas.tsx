@@ -1,0 +1,979 @@
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useShallow } from "zustand/react/shallow";
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  GitBranch,
+  Loader2,
+  Mic,
+  MicOff,
+  Paperclip,
+  Send,
+  User,
+  Wrench,
+  X,
+} from "lucide-react";
+import type { JournalEvent, ProviderId } from "@pump/shared";
+import { usePumpStore } from "../store/usePumpStore.js";
+import { OriginIcon } from "./OriginIcon.js";
+
+const EMPTY_EVENTS: JournalEvent[] = [];
+const INITIAL_VISIBLE_MESSAGES = 60;
+
+type DisplayItem =
+  | { kind: "user"; key: string; seq?: number; text: string }
+  | { kind: "assistant"; key: string; seq?: number; text: string; thinking?: string }
+  | { kind: "tool"; key: string; toolName: string; input: unknown; result?: string; isError?: boolean }
+  | { kind: "question"; key: string; promptId: string; question: string; options: Array<{ label: string; description?: string }> }
+  | { kind: "approval"; key: string; requestId: string; toolName: string; description: string; input: unknown }
+  | { kind: "error"; key: string; message: string };
+
+export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
+  const items: DisplayItem[] = [];
+  let streamingText = "";
+  let streamingThinking = "";
+
+  const flushStream = (keySuffix: string) => {
+    if (streamingText || streamingThinking) {
+      items.push({
+        kind: "assistant",
+        key: `stream-${keySuffix}`,
+        text: streamingText,
+        thinking: streamingThinking || undefined,
+      });
+      streamingText = "";
+      streamingThinking = "";
+    }
+  };
+
+  for (const ev of events) {
+    const p = ev.payload;
+    switch (ev.type) {
+      case "user_message":
+        flushStream(`u-${ev.seq}`);
+        items.push({
+          kind: "user",
+          key: `ev-${ev.seq}`,
+          seq: ev.seq,
+          text: String(p.text ?? ""),
+        });
+        break;
+
+      case "text_delta":
+        streamingText += String(p.text ?? "");
+        break;
+
+      case "thinking_delta":
+        streamingThinking += String(p.text ?? "");
+        break;
+
+      case "assistant_message":
+        // Prefer full assistant message block over duplicate deltas
+        streamingText = "";
+        items.push({
+          kind: "assistant",
+          key: `ev-${ev.seq}`,
+          seq: ev.seq,
+          text: String(p.text ?? ""),
+          thinking: streamingThinking || undefined,
+        });
+        streamingThinking = "";
+        break;
+
+      case "tool_call":
+        flushStream(`t-${ev.seq}`);
+        items.push({
+          kind: "tool",
+          key: `ev-${ev.seq}`,
+          toolName: String(p.toolName ?? "tool"),
+          input: p.input ?? {},
+        });
+        break;
+
+      case "tool_result": {
+        const lastTool = [...items].reverse().find((x) => x.kind === "tool");
+        if (lastTool && lastTool.kind === "tool" && lastTool.result === undefined) {
+          lastTool.result = String(p.content ?? "");
+          lastTool.isError = Boolean(p.isError);
+        }
+        break;
+      }
+
+      case "question_prompt":
+        flushStream(`q-${ev.seq}`);
+        items.push({
+          kind: "question",
+          key: `ev-${ev.seq}`,
+          promptId: String(p.promptId ?? ev.seq),
+          question: String(p.question ?? "Input needed:"),
+          options: Array.isArray(p.options)
+            ? (p.options as Array<{ label: string; description?: string }>)
+            : [],
+        });
+        break;
+
+      case "approval_request":
+        flushStream(`a-${ev.seq}`);
+        items.push({
+          kind: "approval",
+          key: `ev-${ev.seq}`,
+          requestId: String(p.requestId ?? ev.seq),
+          toolName: String(p.toolName ?? "tool"),
+          description: String(p.description ?? "Approve tool call?"),
+          input: p.input ?? {},
+        });
+        break;
+
+      case "error":
+        flushStream(`e-${ev.seq}`);
+        items.push({
+          kind: "error",
+          key: `ev-${ev.seq}`,
+          message: String(p.message ?? "Unknown error"),
+        });
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  flushStream("tail");
+  return items;
+}
+
+interface SubagentPayload {
+  conversationId?: string;
+  role?: string;
+  typeName?: string;
+  prompt?: string;
+  transcript?: Array<{ role: "assistant" | "tool" | "system"; text: string }>;
+}
+
+const ToolCard: React.FC<{
+  item: Extract<DisplayItem, { kind: "tool" }>;
+}> = memo(({ item }) => {
+  const [open, setOpen] = useState(false);
+
+  if (item.toolName === "invoke_subagent" && item.input && typeof item.input === "object") {
+    const sub = item.input as SubagentPayload;
+    const roleLabel = sub.role || "Subagent";
+    const typeLabel = sub.typeName || "agent";
+    const transcript = Array.isArray(sub.transcript) ? sub.transcript : [];
+
+    return (
+      <div className="rounded-lg border border-violet-500/30 bg-[#0d1117] text-xs">
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-violet-500/10"
+        >
+          <span className="flex min-w-0 items-center gap-2 text-[11px] text-slate-200">
+            <Bot className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+            <span className="truncate font-medium">
+              Spawned subagent: {roleLabel}
+            </span>
+            <span className="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-300">
+              {typeLabel}
+            </span>
+          </span>
+          <span className="flex shrink-0 items-center gap-2 text-[11px] text-slate-400">
+            <span>
+              {transcript.length} {transcript.length === 1 ? "entry" : "entries"}
+            </span>
+            {open ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </span>
+        </button>
+
+        {open && (
+          <div className="space-y-2.5 border-t border-slate-800/80 bg-[#090b10] p-3 text-xs">
+            {sub.prompt && (
+              <div>
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Delegated Prompt
+                </div>
+                <div className="max-h-32 overflow-auto whitespace-pre-wrap rounded border border-slate-800/70 bg-[#0d1117] p-2 text-[11px] text-slate-300">
+                  {sub.prompt}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                Subagent Transcript
+                {sub.conversationId ? ` (${sub.conversationId.slice(0, 8)})` : ""}
+              </div>
+              {transcript.length === 0 ? (
+                <div className="italic text-[11px] text-slate-500">
+                  No transcript entries recorded.
+                </div>
+              ) : (
+                <div className="max-h-64 space-y-1.5 overflow-auto">
+                  {transcript.map((entry, idx) => (
+                    <div
+                      key={idx}
+                      className={`rounded border p-2 text-[11px] leading-relaxed ${
+                        entry.role === "assistant"
+                          ? "border-violet-500/20 bg-violet-500/5 text-slate-200"
+                          : "border-slate-800/80 bg-[#0d1117] font-mono text-slate-400"
+                      }`}
+                    >
+                      <div className="mb-0.5 text-[9px] font-semibold uppercase text-slate-500">
+                        {entry.role}
+                      </div>
+                      <div className="whitespace-pre-wrap">{entry.text}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-lg border bg-[#0d1117] text-xs">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center justify-between px-3 py-2 text-left hover:bg-slate-800/40"
+      >
+        <span className="flex items-center gap-2 font-mono text-[11px] text-slate-200">
+          <Wrench className="h-3.5 w-3.5 text-cyan-400" />
+          <span>{item.toolName}</span>
+        </span>
+        <span className="flex items-center gap-2 text-[11px] text-slate-400">
+          {item.result !== undefined && (
+            <span className={item.isError ? "text-rose-400" : "text-emerald-400"}>
+              {item.isError ? "error" : "done"}
+            </span>
+          )}
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" />
+          )}
+        </span>
+      </button>
+      {open && (
+        <div className="space-y-2 border-t bg-[#090b10] p-3 font-mono text-[11px]">
+          <div>
+            <div className="mb-1 text-[10px] uppercase text-slate-500">Input</div>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-slate-300">
+              {JSON.stringify(item.input, null, 2)}
+            </pre>
+          </div>
+          {item.result !== undefined && (
+            <div>
+              <div className="mb-1 text-[10px] uppercase text-slate-500">
+                Output
+              </div>
+              <pre className="max-h-48 overflow-auto whitespace-pre-wrap text-slate-300">
+                {item.result}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const MessageItemRow: React.FC<{
+  item: DisplayItem;
+  respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
+  onStartSideChat?: (
+    seq: number | null,
+    role: "user" | "assistant",
+    text: string,
+  ) => void;
+}> = memo(({ item, respondInput, onStartSideChat }) => {
+  const [customAnswer, setCustomAnswer] = useState("");
+
+  if (item.kind === "user") {
+    return (
+      <div className="group flex flex-col items-end gap-1">
+        <div className="flex max-w-2xl items-start gap-2.5 rounded-xl bg-cyan-600/20 px-4 py-2.5 text-sm text-slate-100 ring-1 ring-cyan-500/30">
+          <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
+          <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+        </div>
+        {onStartSideChat && (
+          <button
+            type="button"
+            onClick={() => onStartSideChat(item.seq ?? null, "user", item.text)}
+            title="Start a side chat branched from this message"
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] text-slate-500 opacity-0 transition hover:bg-slate-800/80 hover:text-cyan-300 group-hover:opacity-100"
+          >
+            <GitBranch className="h-3 w-3" />
+            <span>Side chat</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (item.kind === "assistant") {
+    return (
+      <div className="group flex items-start gap-3">
+        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-300 ring-1 ring-violet-500/30">
+          <Bot className="h-4 w-4" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-2">
+          {item.thinking && (
+            <details className="rounded-md border bg-[#0d1117] px-3 py-1.5 text-xs text-slate-400">
+              <summary className="cursor-pointer select-none font-medium text-slate-300">
+                Thinking
+              </summary>
+              <div className="mt-1.5 whitespace-pre-wrap text-[11px] leading-relaxed">
+                {item.thinking}
+              </div>
+            </details>
+          )}
+          <div className="whitespace-pre-wrap text-sm leading-relaxed text-slate-200">
+            {item.text}
+          </div>
+          {onStartSideChat && item.text.trim() && (
+            <div>
+              <button
+                type="button"
+                onClick={() =>
+                  onStartSideChat(item.seq ?? null, "assistant", item.text)
+                }
+                title="Start a side chat branched from this message"
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] text-slate-500 opacity-0 transition hover:bg-slate-800/80 hover:text-cyan-300 group-hover:opacity-100"
+              >
+                <GitBranch className="h-3 w-3" />
+                <span>Side chat</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (item.kind === "tool") {
+    return <ToolCard item={item} />;
+  }
+
+  if (item.kind === "question") {
+    return (
+      <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
+        <div className="text-xs font-semibold text-amber-300">
+          Agent Question
+        </div>
+        <p className="mt-1 text-sm text-slate-100">{item.question}</p>
+        {item.options.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {item.options.map((opt) => (
+              <button
+                key={opt.label}
+                onClick={() => void respondInput(item.promptId, opt.label, true)}
+                className="rounded-md border border-amber-500/40 bg-[#0d1117] px-3 py-1.5 text-xs text-slate-100 hover:bg-amber-500/15"
+              >
+                <div className="font-medium">{opt.label}</div>
+                {opt.description && (
+                  <div className="text-[10px] text-slate-400">
+                    {opt.description}
+                  </div>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="mt-3 flex gap-2">
+          <input
+            type="text"
+            value={customAnswer}
+            onChange={(e) => setCustomAnswer(e.target.value)}
+            placeholder="Or type a custom answer..."
+            className="flex-1 rounded-md border bg-[#090b10] px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
+          />
+          <button
+            onClick={async () => {
+              if (!customAnswer.trim()) return;
+              const ans = customAnswer.trim();
+              setCustomAnswer("");
+              await respondInput(item.promptId, ans, true);
+            }}
+            className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
+          >
+            Reply
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (item.kind === "approval") {
+    return (
+      <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-cyan-300">
+            Permission Request · {item.toolName}
+          </span>
+        </div>
+        <p className="mt-1 text-xs text-slate-200">{item.description}</p>
+        <pre className="mt-2 max-h-32 overflow-auto rounded border bg-[#090b10] p-2 font-mono text-[11px] text-slate-300">
+          {JSON.stringify(item.input, null, 2)}
+        </pre>
+        <div className="mt-3 flex gap-2">
+          <button
+            onClick={() => void respondInput(item.requestId, "Approved", true)}
+            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+          >
+            <Check className="h-3.5 w-3.5" />
+            Approve
+          </button>
+          <button
+            onClick={() => void respondInput(item.requestId, "Denied by user", false)}
+            className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+            Deny
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+      <span className="whitespace-pre-wrap">{item.message}</span>
+    </div>
+  );
+});
+
+export const SessionCanvas: React.FC = memo(() => {
+  const {
+    projects,
+    sessions,
+    accounts,
+    activeProjectId,
+    activeSessionId,
+    sendPrompt,
+    respondInput,
+    createSession,
+    createSideChat,
+    selectSession,
+    transcribeAudio,
+    loadOlderEvents,
+  } = usePumpStore(
+    useShallow((s) => ({
+      projects: s.projects,
+      sessions: s.sessions,
+      accounts: s.accounts,
+      activeProjectId: s.activeProjectId,
+      activeSessionId: s.activeSessionId,
+      sendPrompt: s.sendPrompt,
+      respondInput: s.respondInput,
+      createSession: s.createSession,
+      createSideChat: s.createSideChat,
+      selectSession: s.selectSession,
+      transcribeAudio: s.transcribeAudio,
+      loadOlderEvents: s.loadOlderEvents,
+    })),
+  );
+  const events = usePumpStore((s) =>
+    s.activeSessionId ? (s.eventsBySession[s.activeSessionId] ?? EMPTY_EVENTS) : EMPTY_EVENTS,
+  );
+  const loadingEvents = usePumpStore((s) =>
+    s.activeSessionId ? Boolean(s.loadingEventsBySession[s.activeSessionId]) : false,
+  );
+  const loadingOlder = usePumpStore((s) =>
+    s.activeSessionId ? Boolean(s.loadingOlderBySession[s.activeSessionId]) : false,
+  );
+  const hasMoreBefore = usePumpStore((s) =>
+    s.activeSessionId ? Boolean(s.hasMoreBeforeBySession[s.activeSessionId]) : false,
+  );
+
+  const [draft, setDraft] = useState("");
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId>("claude");
+  const [selectedAccountId, setSelectedAccountId] = useState<string>("");
+  const [permissionMode, setPermissionMode] = useState<
+    "acceptEdits" | "auto" | "manual" | "plan"
+  >("acceptEdits");
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [audioHint, setAudioHint] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledSessionRef = useRef<string | null>(null);
+  const prependScrollHeightRef = useRef<number | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? null,
+    [projects, activeProjectId],
+  );
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId],
+  );
+  const parentSession = useMemo(
+    () =>
+      activeSession?.parentSessionId
+        ? sessions.find((s) => s.id === activeSession.parentSessionId) ?? null
+        : null,
+    [sessions, activeSession?.parentSessionId],
+  );
+  const handleStartSideChat = useCallback(
+    (seq: number | null, role: "user" | "assistant", text: string) => {
+      if (!activeSessionId) return;
+      void createSideChat(activeSessionId, seq, role, text);
+    },
+    [activeSessionId, createSideChat],
+  );
+  const items = useMemo(() => buildDisplayItems(events), [events]);
+
+  // Reset message window when switching conversations
+  useEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE_MESSAGES);
+    prependScrollHeightRef.current = null;
+  }, [activeSessionId]);
+
+  const hiddenCount = Math.max(0, items.length - visibleCount);
+  const visibleItems = useMemo(
+    () => (hiddenCount > 0 ? items.slice(hiddenCount) : items),
+    [items, hiddenCount],
+  );
+
+  // Preserve viewport position when older messages are prepended above the user
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    const prevHeight = prependScrollHeightRef.current;
+    if (!el || prevHeight === null) return;
+    const delta = el.scrollHeight - prevHeight;
+    if (delta > 0) {
+      el.scrollTop += delta;
+    }
+    prependScrollHeightRef.current = null;
+  }, [visibleItems.length]);
+
+  const triggerLoadOlder = useCallback(() => {
+    const el = timelineRef.current;
+    if (hiddenCount > 0) {
+      if (el) prependScrollHeightRef.current = el.scrollHeight;
+      setVisibleCount((c) => c + 60);
+      return;
+    }
+    if (activeSessionId && hasMoreBefore && !loadingOlder) {
+      if (el) prependScrollHeightRef.current = el.scrollHeight;
+      setVisibleCount((c) => c + 120);
+      void loadOlderEvents(activeSessionId, 120);
+    }
+  }, [activeSessionId, hasMoreBefore, hiddenCount, loadOlderEvents, loadingOlder]);
+
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    if (el.scrollTop < 180 && (hiddenCount > 0 || (hasMoreBefore && !loadingOlder))) {
+      triggerLoadOlder();
+    }
+  }, [hasMoreBefore, hiddenCount, loadingOlder, triggerLoadOlder]);
+
+  // Always start at the bottom when opening a conversation (once its events load),
+  // and stay pinned to the bottom when new messages arrive if the user hasn't scrolled up.
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!el || !activeSessionId || items.length === 0) return;
+    const isNewSession = lastScrolledSessionRef.current !== activeSessionId;
+    if (isNewSession) {
+      lastScrolledSessionRef.current = activeSessionId;
+      requestAnimationFrame(() => {
+        if (timelineRef.current) {
+          timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
+        }
+      });
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 140) {
+      requestAnimationFrame(() => {
+        if (timelineRef.current) {
+          timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
+        }
+      });
+    }
+  }, [activeSessionId, items.length]);
+
+  const providerAccounts = accounts.filter(
+    (a) => a.provider === (activeSession?.provider ?? selectedProvider),
+  );
+
+  const handleSend = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const text = draft.trim();
+    if (!text) return;
+    setDraft("");
+
+    if (!activeSession && activeProject) {
+      const accId =
+        selectedAccountId ||
+        providerAccounts.find((a) => a.isDefault)?.id ||
+        null;
+      await createSession(selectedProvider, accId);
+    }
+
+    await sendPrompt(text, permissionMode);
+    setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
+  };
+
+  const transcribeBlob = async (blob: Blob) => {
+    if (blob.size < 256) {
+      setAudioHint("No audio recorded (recording was empty or too short).");
+      return;
+    }
+    setTranscribing(true);
+    setAudioHint(null);
+    try {
+      const arrayBuf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(arrayBuf);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]!);
+      }
+      const base64 = btoa(binary);
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const res = await Promise.race([
+        transcribeAudio(base64, blob.type || "audio/webm"),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error("Transcription timed out after 30s.")),
+            30_000,
+          );
+        }),
+      ]).finally(() => {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      });
+      if (res.text) {
+        setDraft((prev) => (prev ? `${prev} ${res.text}` : res.text));
+      } else if (res.warning) {
+        setAudioHint(res.warning);
+      } else {
+        setAudioHint("No speech detected in recording.");
+      }
+    } catch (err: unknown) {
+      setAudioHint(
+        err instanceof Error
+          ? `Transcription failed: ${err.message}`
+          : "Transcription failed",
+      );
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const toggleRecording = async () => {
+    if (recording && mediaRecorderRef.current) {
+      const rec = mediaRecorderRef.current;
+      setRecording(false);
+      if (rec.state !== "inactive") {
+        try {
+          rec.stop();
+        } catch {
+          // ignore if already stopped
+        }
+      }
+      return;
+    }
+    setAudioHint(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
+        }
+        const blob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size < 256) {
+          setAudioHint("No audio recorded (stopped too quickly).");
+          return;
+        }
+        void transcribeBlob(blob);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch (err: unknown) {
+      setAudioHint(
+        err instanceof Error
+          ? `Microphone error: ${err.message}`
+          : "Could not access microphone",
+      );
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#090b10]">
+      {/* Conversation Title Header */}
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-[#0d1117]/80 px-4 py-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-2">
+            {activeSession && (
+              <span className="shrink-0">
+                <OriginIcon origin={activeSession.originTool} />
+              </span>
+            )}
+            <h1 className="truncate text-sm font-semibold text-slate-100">
+              {activeSession
+                ? activeSession.title
+                : activeProject
+                  ? `${activeProject.name} — New Session`
+                  : "Welcome to Super Mega Pump"}
+            </h1>
+          </div>
+          {activeProject && (
+            <div className="flex items-center gap-2 truncate text-[11px] text-slate-500">
+              <span className="truncate">{activeProject.rootPath}</span>
+              {parentSession && (
+                <button
+                  type="button"
+                  onClick={() => void selectSession(parentSession.id, { pin: true })}
+                  title={`Back to parent conversation: ${parentSession.title}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300 hover:bg-violet-500/25"
+                >
+                  <GitBranch className="h-2.5 w-2.5" />
+                  <span className="max-w-[180px] truncate">
+                    From: {parentSession.title}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Conversation Timeline */}
+      <div
+        ref={timelineRef}
+        onScroll={handleTimelineScroll}
+        className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5"
+      >
+        {!activeProject && (
+          <div className="mx-auto mt-16 max-w-lg rounded-xl border bg-[#0d1117] p-6 text-center">
+            <h2 className="text-base font-semibold text-white">
+              Local-First AI Coding Workspace
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+              Open a project folder from the left sidebar to launch Claude Code with isolated account profiles, inspect live diffs, and run quick PR reviews 100% offline.
+            </p>
+          </div>
+        )}
+
+        {activeProject && activeSession && loadingEvents && items.length === 0 && (
+          <div className="mx-auto mt-14 flex max-w-sm flex-col items-center justify-center gap-2.5 rounded-xl border border-slate-800/80 bg-[#0d1117]/70 p-6 text-center">
+            <Loader2 className="h-5 w-5 animate-spin text-cyan-400" />
+            <p className="text-xs font-medium text-slate-300">
+              Loading recent messages…
+            </p>
+          </div>
+        )}
+
+        {activeProject && !loadingEvents && items.length === 0 && (
+          <div className="mx-auto mt-14 max-w-lg rounded-xl border border-dashed bg-[#0d1117]/60 p-6 text-center">
+            <Bot className="mx-auto mb-2 h-7 w-7 text-cyan-400" />
+            <p className="text-xs text-slate-300">
+              Ready in <strong>{activeProject.name}</strong>. Send a prompt below to start coding.
+            </p>
+          </div>
+        )}
+
+        {loadingOlder && (
+          <div className="flex items-center justify-center gap-2 pb-1 text-[11px] text-slate-400">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+            <span>Loading older messages…</span>
+          </div>
+        )}
+
+        {!loadingOlder && (hiddenCount > 0 || hasMoreBefore) && (
+          <div className="flex items-center justify-center gap-2 pb-1">
+            <button
+              type="button"
+              onClick={triggerLoadOlder}
+              className="rounded-md border border-slate-700/80 bg-[#0d1117] px-3 py-1 text-[11px] font-medium text-cyan-300 transition hover:border-cyan-500/60 hover:bg-slate-800/80"
+            >
+              {hiddenCount > 0
+                ? `Load older messages (${hiddenCount}${hasMoreBefore ? "+" : ""} hidden)`
+                : "Load older messages"}
+            </button>
+          </div>
+        )}
+
+        {visibleItems.map((item) => (
+          <MessageItemRow
+            key={item.key}
+            item={item}
+            respondInput={respondInput}
+            onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
+          />
+        ))}
+        <div ref={endRef} />
+      </div>
+
+      {/* Prompt Composer */}
+      {activeProject && (
+        <form
+          onSubmit={(e) => void handleSend(e)}
+          className="shrink-0 border-t bg-[#0d1117] p-3"
+        >
+          <div className="rounded-xl border bg-[#090b10] p-2.5 focus-within:border-cyan-500/60">
+            <textarea
+              rows={3}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              placeholder={
+                activeSession?.status === "running"
+                  ? "Queue a follow-up message..."
+                  : "Ask Claude Code to build, refactor, or review..."
+              }
+              className="w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  value={activeSession?.provider ?? selectedProvider}
+                  disabled={Boolean(activeSession)}
+                  onChange={(e) =>
+                    setSelectedProvider(e.target.value as ProviderId)
+                  }
+                  className="rounded border bg-[#131922] px-2 py-1 text-[11px] text-slate-200 disabled:opacity-60"
+                >
+                  <option value="claude">Claude Code</option>
+                  <option value="codex" disabled>
+                    Codex (M2)
+                  </option>
+                  <option value="agy" disabled>
+                    Antigravity CLI (M2)
+                  </option>
+                </select>
+
+                <select
+                  value={
+                    activeSession?.accountId ?? selectedAccountId
+                  }
+                  disabled={Boolean(activeSession)}
+                  onChange={(e) => setSelectedAccountId(e.target.value)}
+                  className="rounded border bg-[#131922] px-2 py-1 text-[11px] text-slate-200 disabled:opacity-60"
+                >
+                  <option value="">System Default Login</option>
+                  {providerAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={permissionMode}
+                  onChange={(e) =>
+                    setPermissionMode(
+                      e.target.value as
+                        | "acceptEdits"
+                        | "auto"
+                        | "manual"
+                        | "plan",
+                    )
+                  }
+                  className="rounded border bg-[#131922] px-2 py-1 text-[11px] text-slate-200"
+                >
+                  <option value="acceptEdits">Accept Edits</option>
+                  <option value="auto">Auto</option>
+                  <option value="manual">Manual Approval</option>
+                  <option value="plan">Plan Only</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {audioHint && (
+                  <span className="max-w-xs truncate text-[11px] text-amber-300" title={audioHint}>
+                    {audioHint}
+                  </span>
+                )}
+                <input
+                  ref={audioInputRef}
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void transcribeBlob(file);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => audioInputRef.current?.click()}
+                  disabled={transcribing}
+                  title="Transcribe audio file"
+                  className="rounded-md border bg-[#131922] p-1.5 text-slate-300 hover:border-cyan-500 hover:text-white disabled:opacity-40"
+                >
+                  <Paperclip className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void toggleRecording()}
+                  disabled={transcribing}
+                  title={recording ? "Stop recording & transcribe" : "Dictate with microphone"}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs transition ${
+                    recording
+                      ? "border-rose-500 bg-rose-500/20 text-rose-300 animate-pulse"
+                      : "bg-[#131922] text-slate-300 hover:border-cyan-500 hover:text-white"
+                  }`}
+                >
+                  {recording ? (
+                    <MicOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
+                  {transcribing ? "Transcribing..." : recording ? "Stop" : ""}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!draft.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-cyan-500 disabled:opacity-40"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {activeSession?.status === "running" ? "Queue" : "Run"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+});

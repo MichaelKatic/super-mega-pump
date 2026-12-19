@@ -1,0 +1,547 @@
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { app, BrowserWindow, dialog, ipcMain, Menu } from "electron";
+import WebSocket from "ws";
+import type {
+  DaemonBroadcast,
+  DaemonMethod,
+  RpcErrorEnvelope,
+  RpcResponseEnvelope,
+} from "@pump/shared";
+
+interface DaemonStateFile {
+  pid: number;
+  port: number;
+  token: string;
+  startedAt: number;
+  version: string;
+}
+
+const PUMP_HOME =
+  process.env.PUMP_HOME_DIR ?? path.join(os.homedir(), ".super-mega-pump");
+const DAEMON_STATE_PATH = path.join(PUMP_HOME, "daemon.json");
+const DAEMON_LOG_PATH = path.join(PUMP_HOME, "daemon.log");
+
+let mainWindow: BrowserWindow | null = null;
+let daemonWs: WebSocket | null = null;
+let connectingPromise: Promise<WebSocket> | null = null;
+
+const pendingRpc = new Map<
+  string,
+  { resolve: (v: unknown) => void; reject: (e: Error) => void }
+>();
+
+// Direct local-FS fast-path cache: populated from daemon project responses so
+// fs.listDir / fs.readFile / fs.writeFile run in <2ms in Electron main process
+// without waiting on pump-daemon's WebSocket or background collector.
+const projectRootById = new Map<string, string>();
+
+function resolveProjectTarget(rootPath: string, relativePath?: string): {
+  root: string;
+  rel: string;
+  target: string;
+} {
+  const root = path.resolve(rootPath);
+  const rel = (relativePath ?? "").replace(/^[\\/]+/, "");
+  const target = rel ? path.resolve(root, rel) : root;
+  const rootLower = root.toLowerCase();
+  const targetLower = target.toLowerCase();
+  if (
+    targetLower !== rootLower &&
+    !targetLower.startsWith(rootLower + path.sep)
+  ) {
+    throw new Error("Path escapes project root");
+  }
+  return { root, rel, target };
+}
+
+async function localListDir(rootPath: string, relativePath?: string) {
+  const { root, rel, target } = resolveProjectTarget(rootPath, relativePath);
+  const dirents = await fs.promises.readdir(target, { withFileTypes: true });
+  const entries = dirents.map((d) => {
+    const full = path.join(target, d.name);
+    const relPath = path.relative(root, full).replaceAll("\\", "/");
+    return {
+      name: d.name,
+      relativePath: relPath,
+      kind: d.isDirectory() ? ("directory" as const) : ("file" as const),
+    };
+  });
+  entries.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  return {
+    rootPath: root,
+    relativePath: rel.replaceAll("\\", "/"),
+    entries,
+  };
+}
+
+async function localReadFile(
+  projectId: string,
+  rootPath: string,
+  relativePath: string,
+) {
+  const { root, target } = resolveProjectTarget(rootPath, relativePath);
+  const fd = await fs.promises.open(target, "r");
+  try {
+    const st = await fd.stat();
+    if (!st.isFile()) {
+      throw new Error("Target is not a file");
+    }
+    const MAX_BYTES = 512 * 1024;
+    const truncated = st.size > MAX_BYTES;
+    const readLen = Math.min(st.size, MAX_BYTES);
+    const buf = Buffer.alloc(readLen);
+    if (readLen > 0) {
+      await fd.read(buf, 0, readLen, 0);
+    }
+    const probeLen = Math.min(buf.length, 4096);
+    let isBinary = false;
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) {
+        isBinary = true;
+        break;
+      }
+    }
+    return {
+      projectId,
+      relativePath: path.relative(root, target).replaceAll("\\", "/"),
+      absolutePath: target,
+      content: isBinary ? "" : buf.toString("utf8"),
+      size: st.size,
+      isBinary,
+      truncated,
+    };
+  } finally {
+    await fd.close();
+  }
+}
+
+async function localWriteFile(
+  rootPath: string,
+  relativePath: string,
+  content: string,
+) {
+  const { target } = resolveProjectTarget(rootPath, relativePath);
+  await fs.promises.writeFile(target, content, "utf8");
+  const st = await fs.promises.stat(target);
+  return { ok: true, size: st.size };
+}
+
+interface HealthInfo {
+  ok: boolean;
+  pid: number;
+  startedAt?: number;
+  activeSessions?: number;
+}
+
+function getHealth(port: number): Promise<HealthInfo | null> {
+  return new Promise((resolve) => {
+    const req = http.get(`http://127.0.0.1:${port}/health`, (res) => {
+      let body = "";
+      res.on("data", (c) => {
+        body += String(c);
+      });
+      res.on("end", () => {
+        if (res.statusCode !== 200) return resolve(null);
+        try {
+          resolve(JSON.parse(body) as HealthInfo);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.setTimeout(1000, () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function requestDaemonShutdown(port: number, token: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = http.request(
+      `http://127.0.0.1:${port}/shutdown`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode === 200);
+      },
+    );
+    req.on("error", () => resolve(false));
+    req.setTimeout(1500, () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
+function readDaemonState(): DaemonStateFile | null {
+  try {
+    const raw = fs.readFileSync(DAEMON_STATE_PATH, "utf8");
+    return JSON.parse(raw) as DaemonStateFile;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDaemonScript(): string {
+  const candidates = [
+    path.resolve(app.getAppPath(), "../../packages/core/dist/daemon/cli.js"),
+    path.resolve(process.resourcesPath, "dist/daemon/cli.js"),
+    path.resolve(process.resourcesPath, "daemon/cli.js"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0]!;
+}
+
+async function ensureDetachedDaemon(): Promise<DaemonStateFile> {
+  const scriptPath = resolveDaemonScript();
+  const existing = readDaemonState();
+  if (existing) {
+    const health = await getHealth(existing.port);
+    if (health?.ok) {
+      let scriptMtime = 0;
+      const distDir = path.dirname(scriptPath);
+      for (const f of [
+        scriptPath,
+        path.join(distDir, "server.js"),
+        path.resolve(distDir, "../collector/multiToolCollector.js"),
+      ]) {
+        try {
+          scriptMtime = Math.max(scriptMtime, fs.statSync(f).mtimeMs);
+        } catch {
+          // ignore
+        }
+      }
+      // If @pump/core was rebuilt after daemon started (or running an older daemon
+      // without startedAt/shutdown support) and no sessions are active, cycle it.
+      const isOutdatedDaemon =
+        health.startedAt === undefined || scriptMtime > existing.startedAt;
+      if (isOutdatedDaemon && (health.activeSessions ?? 0) === 0) {
+        const gracefullyStopped = await requestDaemonShutdown(
+          existing.port,
+          existing.token,
+        );
+        if (!gracefullyStopped) {
+          try {
+            process.kill(existing.pid, "SIGTERM");
+          } catch {
+            // Ignore if already exited
+          }
+        }
+        const stopDeadline = Date.now() + 3000;
+        while (Date.now() < stopDeadline && (await getHealth(existing.port))?.ok) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      } else {
+        return existing;
+      }
+    }
+  }
+
+  // Remove stale daemon.json before spawning so we only match the freshly started daemon
+  try {
+    if (fs.existsSync(DAEMON_STATE_PATH)) {
+      fs.unlinkSync(DAEMON_STATE_PATH);
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  fs.mkdirSync(PUMP_HOME, { recursive: true });
+  const outFd = fs.openSync(DAEMON_LOG_PATH, "a");
+  let spawnedPid: number | undefined;
+  let spawnError: Error | null = null;
+  try {
+    const child = spawn("node", [scriptPath], {
+      detached: true,
+      stdio: ["ignore", outFd, outFd],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PUMP_HOME_DIR: PUMP_HOME,
+      },
+    });
+    spawnedPid = child.pid;
+    child.on("error", (err) => {
+      spawnError = err;
+    });
+    child.unref();
+  } finally {
+    fs.closeSync(outFd);
+  }
+
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(
+        `Failed to spawn detached pump-daemon (${scriptPath}): ${(spawnError as Error).message}`,
+      );
+    }
+    const state = readDaemonState();
+    if (
+      state &&
+      (!spawnedPid || state.pid === spawnedPid) &&
+      (await getHealth(state.port))?.ok
+    ) {
+      return state;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  throw new Error(
+    `Timed out waiting for detached pump-daemon to start (${scriptPath})`,
+  );
+}
+
+async function getDaemonSocket(): Promise<WebSocket> {
+  if (daemonWs && daemonWs.readyState === WebSocket.OPEN) {
+    return daemonWs;
+  }
+  if (connectingPromise) return connectingPromise;
+
+  connectingPromise = (async () => {
+    const state = await ensureDetachedDaemon();
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${state.port}?token=${encodeURIComponent(state.token)}`,
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", (err) => reject(err));
+    });
+
+    ws.on("message", (raw) => {
+      let msg: RpcResponseEnvelope | RpcErrorEnvelope | DaemonBroadcast;
+      try {
+        msg = JSON.parse(raw.toString("utf8")) as
+          | RpcResponseEnvelope
+          | RpcErrorEnvelope
+          | DaemonBroadcast;
+      } catch {
+        return;
+      }
+
+      if ("id" in msg) {
+        const entry = pendingRpc.get(msg.id);
+        if (!entry) return;
+        pendingRpc.delete(msg.id);
+        if (msg.ok) entry.resolve(msg.result);
+        else entry.reject(new Error(msg.error.message));
+      } else {
+        mainWindow?.webContents.send("pump:broadcast", msg);
+      }
+    });
+
+    ws.on("close", () => {
+      if (daemonWs === ws) {
+        daemonWs = null;
+      }
+      for (const [id, entry] of pendingRpc.entries()) {
+        entry.reject(new Error("Daemon connection closed"));
+        pendingRpc.delete(id);
+      }
+    });
+
+    daemonWs = ws;
+    return ws;
+  })();
+
+  try {
+    return await connectingPromise;
+  } finally {
+    connectingPromise = null;
+  }
+}
+
+function resolveAppIcon(): string | undefined {
+  const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
+  const candidates = [
+    path.resolve(app.getAppPath(), "build", iconFile),
+    path.resolve(process.resourcesPath, iconFile),
+    path.resolve(process.resourcesPath, "build", iconFile),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return undefined;
+}
+
+function createWindow(): void {
+  const appIcon = resolveAppIcon();
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 1024,
+    minHeight: 680,
+    backgroundColor: "#090b10",
+    title: "Super Mega Pump",
+    ...(appIcon ? { icon: appIcon } : {}),
+    titleBarStyle: "hidden",
+    autoHideMenuBar: true,
+    ...(process.platform !== "darwin"
+      ? {
+          titleBarOverlay: {
+            color: "#0b0f17",
+            symbolColor: "#94a3b8",
+            height: 38,
+          },
+        }
+      : {}),
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    void mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+  } else {
+    void mainWindow.loadFile(
+      path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`),
+    );
+  }
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+}
+
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
+app.whenReady().then(async () => {
+  if (!gotSingleLock) return;
+  ipcMain.handle(
+    "pump:rpc",
+    async (_event, method: DaemonMethod, params: unknown) => {
+      // Direct local-FS fast-path (<2ms, immune to daemon background load)
+      if (method === "fs.listDir" && params && typeof params === "object") {
+        const p = params as { projectId?: string; relativePath?: string };
+        const cachedRoot = p.projectId ? projectRootById.get(p.projectId) : undefined;
+        if (cachedRoot) {
+          return localListDir(cachedRoot, p.relativePath);
+        }
+      } else if (method === "fs.readFile" && params && typeof params === "object") {
+        const p = params as { projectId?: string; relativePath?: string };
+        const cachedRoot = p.projectId ? projectRootById.get(p.projectId) : undefined;
+        if (cachedRoot && p.projectId && typeof p.relativePath === "string") {
+          return localReadFile(p.projectId, cachedRoot, p.relativePath);
+        }
+      } else if (method === "fs.writeFile" && params && typeof params === "object") {
+        const p = params as {
+          projectId?: string;
+          relativePath?: string;
+          content?: string;
+        };
+        const cachedRoot = p.projectId ? projectRootById.get(p.projectId) : undefined;
+        if (
+          cachedRoot &&
+          typeof p.relativePath === "string" &&
+          typeof p.content === "string"
+        ) {
+          return localWriteFile(cachedRoot, p.relativePath, p.content);
+        }
+      }
+
+      const ws = await getDaemonSocket();
+      const id = crypto.randomUUID();
+      const result = await new Promise<unknown>((resolve, reject) => {
+        pendingRpc.set(id, { resolve, reject });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+
+      // Keep projectRootById warm from daemon project responses
+      if (method === "projects.list" && Array.isArray(result)) {
+        for (const proj of result as Array<{ id?: string; rootPath?: string }>) {
+          if (proj?.id && proj?.rootPath) {
+            projectRootById.set(proj.id, proj.rootPath);
+          }
+        }
+      } else if (
+        method === "projects.add" &&
+        result &&
+        typeof result === "object"
+      ) {
+        const proj = result as { id?: string; rootPath?: string };
+        if (proj.id && proj.rootPath) {
+          projectRootById.set(proj.id, proj.rootPath);
+        }
+      } else if (
+        method === "fs.listDir" &&
+        params &&
+        typeof params === "object" &&
+        result &&
+        typeof result === "object"
+      ) {
+        const p = params as { projectId?: string };
+        const r = result as { rootPath?: string };
+        if (p.projectId && r.rootPath) {
+          projectRootById.set(p.projectId, r.rootPath);
+        }
+      }
+
+      return result;
+    },
+  );
+
+  ipcMain.handle("pump:selectDirectory", async () => {
+    const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+    const opts: Electron.OpenDialogOptions = {
+      properties: ["openDirectory"],
+      title: "Select Project Folder",
+    };
+    const res = win
+      ? await dialog.showOpenDialog(win, opts)
+      : await dialog.showOpenDialog(opts);
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0] ?? null;
+  });
+
+  // Connect to or spawn detached daemon in background
+  void getDaemonSocket().catch((err) => {
+    console.error("[desktop] failed to connect to pump-daemon:", err);
+  });
+
+  Menu.setApplicationMenu(null);
+  createWindow();
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      Menu.setApplicationMenu(null);
+  createWindow();
+    }
+  });
+});
+
+// Intentionally keep detached pump-daemon running when Electron closes so
+// active AI sessions are never disturbed during desktop restarts/updates.
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});

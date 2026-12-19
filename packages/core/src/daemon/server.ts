@@ -1,0 +1,1183 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import type {
+  DaemonBroadcast,
+  DaemonMethod,
+  DaemonMethodMap,
+  DaemonStatus,
+  RpcErrorEnvelope,
+  RpcRequestEnvelope,
+  RpcResponseEnvelope,
+} from "@pump/shared";
+import { WebSocket, WebSocketServer } from "ws";
+import { z } from "zod";
+import { AccountProfileManager } from "../accounts/profileManager.js";
+import { transcribeAudioBuffer } from "../audio/transcriber.js";
+import { MultiToolCollector } from "../collector/multiToolCollector.js";
+import { openSessionInOriginTool } from "../collector/openInOrigin.js";
+import { openPumpDatabase, type PumpDatabase } from "../db/database.js";
+import { getPumpPaths, type PumpPaths } from "../db/paths.js";
+import { PumpStore } from "../db/repositories.js";
+import {
+  createGitHubPr,
+  getFileDiff,
+  getProjectChanges,
+  inspectGitRepo,
+  runQuickReview,
+  stageFiles,
+  unstageFiles,
+} from "../git/gitService.js";
+import { ModelRoutingManager } from "../models/modelRouter.js";
+import { AiNotesManager } from "../notes/aiNotesManager.js";
+import { PtyManager } from "../pty/ptyManager.js";
+import { ProcessManager } from "../processes/processManager.js";
+import { collectProjectOverview } from "../projects/projectOverview.js";
+import { detectProjectRunners } from "../processes/runnerDetector.js";
+import { detectSelfRepoPath, ensureSelfProject } from "../self/selfRepo.js";
+import { ToolPolicyManager } from "../tools/toolPolicyManager.js";
+import { SessionRunner } from "./sessionRunner.js";
+
+export interface DaemonStateFile {
+  pid: number;
+  port: number;
+  token: string;
+  startedAt: number;
+  version: string;
+}
+
+export interface PumpDaemonHandle {
+  port: number;
+  token: string;
+  paths: PumpPaths;
+  close: () => Promise<void>;
+}
+
+const DAEMON_VERSION = "0.1.0";
+
+const RpcEnvelopeSchema = z.object({
+  id: z.string().min(1),
+  method: z.string().min(1),
+  params: z.record(z.unknown()).default({}),
+});
+
+function timingSafeTokenEqual(provided: string | null, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isAllowedWsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // Electron main / Node clients send no Origin header
+  try {
+    const u = new URL(origin);
+    if (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      (u.hostname === "127.0.0.1" || u.hostname === "localhost")
+    ) {
+      return true;
+    }
+    if (u.protocol === "chrome-extension:" || u.protocol === "moz-extension:") {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function startPumpDaemon(options?: {
+  port?: number;
+  homeDir?: string;
+  token?: string;
+  enableCollector?: boolean;
+}): Promise<PumpDaemonHandle> {
+  const paths = getPumpPaths(options?.homeDir);
+  const database: PumpDatabase = openPumpDatabase(paths.dbPath);
+  const store = new PumpStore(database);
+  const accounts = new AccountProfileManager(store, paths.profilesDir);
+  const toolPolicies = new ToolPolicyManager(store, paths.homeDir);
+  const modelRouter = new ModelRoutingManager(store);
+  const aiNotes = new AiNotesManager(
+    store,
+    () => modelRouter.getModelForTask("task:ai_notes")?.displayName ?? "Default",
+  );
+  const ptyManager = new PtyManager();
+  const startedAt = Date.now();
+  const token = options?.token ?? crypto.randomBytes(24).toString("hex");
+
+  const clients = new Set<WebSocket>();
+  const broadcast = (msg: DaemonBroadcast): void => {
+    const raw = JSON.stringify(msg);
+    for (const ws of clients) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(raw);
+      }
+    }
+  };
+
+  const processManager = new ProcessManager(
+    (proc) => broadcast({ event: "process.updated", data: proc }),
+    (data) => broadcast({ event: "process.log", data }),
+  );
+
+  const runner = new SessionRunner(
+    store,
+    accounts,
+    toolPolicies,
+    processManager,
+    modelRouter,
+    aiNotes,
+    (ev) => broadcast({ event: "event.appended", data: ev }),
+    (session) => broadcast({ event: "session.updated", data: session }),
+    (notesState) => broadcast({ event: "notes.updated", data: notesState }),
+  );
+
+  // Reconcile any orphaned 'running' sessions from an ungraceful crash
+  for (const s of store.listSessions()) {
+    if (s.status === "running" || s.status === "waiting_input") {
+      store.updateSession(s.id, { status: "paused_for_update" });
+    }
+  }
+
+  const getAutoResume = (): boolean =>
+    store.getSetting("auto_resume_on_boot") === "true";
+
+  const getStatus = (port: number): DaemonStatus => ({
+    pid: process.pid,
+    port,
+    startedAt,
+    version: DAEMON_VERSION,
+    draining: runner.draining,
+    activeSessions: runner.getActiveCount(),
+    pausedSessions: runner.getPausedCount(),
+    autoResumeOnBoot: getAutoResume(),
+  });
+
+  const collector = new MultiToolCollector(store, (session) =>
+    broadcast({ event: "session.updated", data: session }),
+  );
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          pid: process.pid,
+          version: DAEMON_VERSION,
+          startedAt,
+          activeSessions: runner.getActiveCount(),
+        }),
+      );
+      return;
+    }
+    if (req.url === "/shutdown" && req.method === "POST") {
+      const auth = req.headers.authorization;
+      const provided = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+      if (!timingSafeTokenEqual(provided, token)) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (runner.getActiveCount() > 0) {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, reason: "active_sessions" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      setTimeout(() => void close().then(() => process.exit(0)), 50);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  let boundPort = options?.port ?? 47831;
+
+  const handleMethod = async <M extends DaemonMethod>(
+    method: M,
+    params: DaemonMethodMap[M]["params"],
+  ): Promise<DaemonMethodMap[M]["result"]> => {
+    switch (method) {
+      case "daemon.status":
+        return getStatus(boundPort) as DaemonMethodMap[M]["result"];
+
+      case "daemon.setAutoResume": {
+        const p = params as DaemonMethodMap["daemon.setAutoResume"]["params"];
+        store.setSetting("auto_resume_on_boot", p.enabled ? "true" : "false");
+        const st = getStatus(boundPort);
+        broadcast({ event: "daemon.status", data: st });
+        return st as DaemonMethodMap[M]["result"];
+      }
+
+      case "daemon.gracefulDrain": {
+        const p = params as DaemonMethodMap["daemon.gracefulDrain"]["params"];
+        const pausedSessionIds = await runner.gracefulDrain(p.timeoutMs);
+        const st = getStatus(boundPort);
+        broadcast({ event: "daemon.status", data: st });
+        if (p.restartAfter) {
+          setTimeout(() => {
+            void close().then(() => process.exit(0));
+          }, 250);
+        }
+        return {
+          pausedSessionIds,
+          status: st,
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "daemon.resumePaused": {
+        const p = params as DaemonMethodMap["daemon.resumePaused"]["params"];
+        const resumedSessionIds = await runner.resumePaused(p.sessionIds);
+        broadcast({ event: "daemon.status", data: getStatus(boundPort) });
+        return { resumedSessionIds } as DaemonMethodMap[M]["result"];
+      }
+
+      case "daemon.checkProviders":
+        return (await runner.checkProviders()) as DaemonMethodMap[M]["result"];
+
+      case "projects.list":
+        return store.listProjects() as DaemonMethodMap[M]["result"];
+
+      case "projects.add": {
+        const p = params as DaemonMethodMap["projects.add"]["params"];
+        const info = await inspectGitRepo(p.rootPath);
+        const proj = store.upsertProject({
+          name: p.name ?? info.name,
+          rootPath: info.rootPath,
+          gitRemote: info.gitRemote,
+          defaultBranch: info.defaultBranch,
+        });
+        try {
+          toolPolicies.scanProjectTools(proj.id, proj.rootPath, true);
+        } catch {
+          // Non-fatal
+        }
+        try {
+          aiNotes.getProjectState(proj.id, true);
+        } catch {
+          // Non-fatal if project folder has no writable root
+        }
+        try {
+          await collector.scanForProject(proj);
+        } catch {
+          // Non-fatal if external scraper fails
+        }
+        return proj as DaemonMethodMap[M]["result"];
+      }
+
+      case "projects.remove": {
+        const p = params as DaemonMethodMap["projects.remove"]["params"];
+        store.removeProject(p.projectId);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "projects.getOverview": {
+        const p = params as DaemonMethodMap["projects.getOverview"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await collectProjectOverview(
+          store,
+          processManager,
+          project,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "projects.recordFileActivity": {
+        const p = params as DaemonMethodMap["projects.recordFileActivity"]["params"];
+        store.recordProjectFileActivity(p.projectId, p.relativePath, p.action);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "accounts.list": {
+        const p = params as DaemonMethodMap["accounts.list"]["params"];
+        return accounts.list(p.provider) as DaemonMethodMap[M]["result"];
+      }
+
+      case "accounts.create": {
+        const p = params as DaemonMethodMap["accounts.create"]["params"];
+        return accounts.create(p) as DaemonMethodMap[M]["result"];
+      }
+
+      case "accounts.setDefault": {
+        const p = params as DaemonMethodMap["accounts.setDefault"]["params"];
+        return accounts.setDefault(p.accountId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "accounts.delete": {
+        const p = params as DaemonMethodMap["accounts.delete"]["params"];
+        accounts.remove(p.accountId);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.list": {
+        const p = params as DaemonMethodMap["sessions.list"]["params"];
+        return store.listSessions(p.projectId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.create": {
+        const p = params as DaemonMethodMap["sessions.create"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        try {
+          toolPolicies.scanProjectTools(project.id, project.rootPath, true);
+        } catch {
+          // Non-fatal
+        }
+        const created = store.createSession({
+          projectId: project.id,
+          folderId: p.folderId ?? null,
+          provider: p.provider,
+          accountId: p.accountId ?? null,
+          title: p.title ?? "New Session",
+          cwd: project.rootPath,
+        });
+        broadcast({ event: "session.updated", data: created });
+        return created as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.createSideChat": {
+        const p = params as DaemonMethodMap["sessions.createSideChat"]["params"];
+        const parent = store.getSession(p.parentSessionId);
+        if (!parent) {
+          throw new Error(`Parent session not found: ${p.parentSessionId}`);
+        }
+        const preview = p.seedText.replace(/\s+/g, " ").trim().slice(0, 64);
+        const title =
+          p.title?.trim() ||
+          (preview ? `Side chat: ${preview}` : `Side chat: ${parent.title}`);
+        const created = store.createSession({
+          projectId: parent.projectId,
+          folderId: parent.folderId,
+          provider: parent.provider,
+          accountId: parent.accountId,
+          parentSessionId: parent.id,
+          branchedFromSeq: p.branchedFromSeq ?? null,
+          title,
+          cwd: parent.cwd,
+          source: "pump",
+          originTool: "pump",
+        });
+        if (p.seedText.trim()) {
+          store.appendEvent(
+            created.id,
+            p.seedRole === "user" ? "user_message" : "assistant_message",
+            {
+              text: p.seedText,
+              sideChatSeed: true,
+              parentSessionId: parent.id,
+              branchedFromSeq: p.branchedFromSeq ?? null,
+            },
+          );
+        }
+        const fresh = store.getSession(created.id) ?? created;
+        broadcast({ event: "session.updated", data: fresh });
+        return fresh as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.star": {
+        const p = params as DaemonMethodMap["sessions.star"]["params"];
+        const updated = store.updateSession(p.sessionId, { starred: p.starred });
+        broadcast({ event: "session.updated", data: updated });
+        return updated as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.move": {
+        const p = params as DaemonMethodMap["sessions.move"]["params"];
+        const updatedList = store.moveAndReorderSessions(
+          p.sessionId,
+          p.folderId,
+          p.orderedSessionIds,
+        );
+        for (const s of updatedList) {
+          broadcast({ event: "session.updated", data: s });
+        }
+        return updatedList as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.openInOrigin": {
+        const p = params as DaemonMethodMap["sessions.openInOrigin"]["params"];
+        const session = store.getSession(p.sessionId);
+        if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+        return (await openSessionInOriginTool(
+          session,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.delete": {
+        const p = params as DaemonMethodMap["sessions.delete"]["params"];
+        store.deleteSession(p.sessionId);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "folders.list": {
+        const p = params as DaemonMethodMap["folders.list"]["params"];
+        return store.listFolders(p.projectId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "folders.create": {
+        const p = params as DaemonMethodMap["folders.create"]["params"];
+        return store.createFolder(p) as DaemonMethodMap[M]["result"];
+      }
+
+      case "folders.rename": {
+        const p = params as DaemonMethodMap["folders.rename"]["params"];
+        return store.renameFolder(p.folderId, p.name) as DaemonMethodMap[M]["result"];
+      }
+
+      case "folders.delete": {
+        const p = params as DaemonMethodMap["folders.delete"]["params"];
+        store.deleteFolder(p.folderId);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "collector.scanProject": {
+        const p = params as DaemonMethodMap["collector.scanProject"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        store.pruneNoiseSessions();
+        return (await collector.scanForProject(
+          project,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "collector.discoverProjects":
+        return (await collector.discoverExternalProjects()) as DaemonMethodMap[M]["result"];
+
+      case "settings.getSidebarLimit": {
+        const raw = store.getSetting("sidebar_history_limit");
+        const parsed = raw ? Number.parseInt(raw, 10) : 25;
+        return {
+          limit: Number.isFinite(parsed) && parsed > 0 ? parsed : 25,
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "settings.setSidebarLimit": {
+        const p = params as DaemonMethodMap["settings.setSidebarLimit"]["params"];
+        const clamped = Math.max(1, Math.min(500, Math.round(p.limit)));
+        store.setSetting("sidebar_history_limit", String(clamped));
+        return { limit: clamped } as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.getEvents": {
+        const p = params as DaemonMethodMap["sessions.getEvents"]["params"];
+        const session = store.getSession(p.sessionId);
+        if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+        if (p.beforeSeq !== undefined || p.limit !== undefined) {
+          const page = store.getEventsPage(p.sessionId, {
+            afterSeq: p.afterSeq,
+            beforeSeq: p.beforeSeq,
+            limit: p.limit,
+          });
+          return {
+            session,
+            events: page.events,
+            hasMoreBefore: page.hasMoreBefore,
+          } as DaemonMethodMap[M]["result"];
+        }
+        const events = store.getEvents(p.sessionId, p.afterSeq ?? 0);
+        return {
+          session,
+          events,
+          hasMoreBefore: false,
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.sendPrompt": {
+        const p = params as DaemonMethodMap["sessions.sendPrompt"]["params"];
+        return (await runner.sendPrompt(
+          p.sessionId,
+          p.prompt,
+          p.permissionMode,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.respondInput": {
+        const p = params as DaemonMethodMap["sessions.respondInput"]["params"];
+        runner.respondInput(p.sessionId, p.promptId, p.response, p.approved);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.pause": {
+        const p = params as DaemonMethodMap["sessions.pause"]["params"];
+        return (await runner.pauseSession(
+          p.sessionId,
+          true,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.resume": {
+        const p = params as DaemonMethodMap["sessions.resume"]["params"];
+        const session = store.getSession(p.sessionId);
+        if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+        return (await runner.sendPrompt(
+          p.sessionId,
+          p.prompt ?? "Continue from where we left off.",
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.abort": {
+        const p = params as DaemonMethodMap["sessions.abort"]["params"];
+        return runner.abortSession(p.sessionId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.search": {
+        const p = params as DaemonMethodMap["sessions.search"]["params"];
+        return store.searchSessions(
+          p.query,
+          p.projectId,
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.changes": {
+        const p = params as DaemonMethodMap["git.changes"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const session = p.sessionId ? store.getSession(p.sessionId) : null;
+        return (await getProjectChanges(
+          project.id,
+          project.rootPath,
+          session?.touchedFiles ?? [],
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.diff": {
+        const p = params as DaemonMethodMap["git.diff"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await getFileDiff(
+          project.rootPath,
+          p.filePath,
+          p.staged,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.stage": {
+        const p = params as DaemonMethodMap["git.stage"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        await stageFiles(project.rootPath, p.paths);
+        return (await getProjectChanges(
+          project.id,
+          project.rootPath,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.unstage": {
+        const p = params as DaemonMethodMap["git.unstage"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        await unstageFiles(project.rootPath, p.paths);
+        return (await getProjectChanges(
+          project.id,
+          project.rootPath,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.quickReview": {
+        const p = params as DaemonMethodMap["git.quickReview"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await runQuickReview(
+          project.id,
+          project.rootPath,
+          p.verifyCommand,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.createPr": {
+        const p = params as DaemonMethodMap["git.createPr"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await createGitHubPr(
+          project.rootPath,
+          p.title,
+          p.body,
+          p.draft,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "pty.create": {
+        const p = params as DaemonMethodMap["pty.create"]["params"];
+        const account = p.accountId ? store.getAccount(p.accountId) : null;
+        const env = account
+          ? accounts.resolveEnv(account.provider, account)
+          : process.env;
+        const ptyId = ptyManager.create({
+          cwd: p.cwd,
+          cols: p.cols,
+          rows: p.rows,
+          env,
+          command: p.command,
+          onData: (id, chunk) =>
+            broadcast({ event: "pty.data", data: { ptyId: id, chunk } }),
+          onExit: (id, exitCode) =>
+            broadcast({ event: "pty.exit", data: { ptyId: id, exitCode } }),
+        });
+        return { ptyId } as DaemonMethodMap[M]["result"];
+      }
+
+      case "pty.write": {
+        const p = params as DaemonMethodMap["pty.write"]["params"];
+        ptyManager.write(p.ptyId, p.data);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "pty.resize": {
+        const p = params as DaemonMethodMap["pty.resize"]["params"];
+        ptyManager.resize(p.ptyId, p.cols, p.rows);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "pty.kill": {
+        const p = params as DaemonMethodMap["pty.kill"]["params"];
+        ptyManager.kill(p.ptyId);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.catalog": {
+        const p = params as DaemonMethodMap["tools.catalog"]["params"];
+        return (await toolPolicies.getCatalog(
+          Boolean(p.refresh),
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.getPolicy": {
+        const p = params as DaemonMethodMap["tools.getPolicy"]["params"];
+        if (p.rescan && p.projectId) {
+          const proj = store.getProject(p.projectId);
+          if (proj) toolPolicies.scanProjectTools(proj.id, proj.rootPath, true);
+        }
+        return (await toolPolicies.getEffectivePolicy(
+          p.sessionId,
+          p.projectId,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.setGlobal": {
+        const p = params as DaemonMethodMap["tools.setGlobal"]["params"];
+        return (await toolPolicies.setGlobal(
+          p.toolId,
+          p.enabled,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.setSessionOverride": {
+        const p = params as DaemonMethodMap["tools.setSessionOverride"]["params"];
+        return (await toolPolicies.setSessionOverride(
+          p.sessionId,
+          p.toolId,
+          p.enabled,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.resetSession": {
+        const p = params as DaemonMethodMap["tools.resetSession"]["params"];
+        return (await toolPolicies.resetSession(
+          p.sessionId,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.addCustomCli": {
+        const p = params as DaemonMethodMap["tools.addCustomCli"]["params"];
+        return (await toolPolicies.addCustomCli(
+          p,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.removeCustomCli": {
+        const p = params as DaemonMethodMap["tools.removeCustomCli"]["params"];
+        return (await toolPolicies.removeCustomTool(
+          p.toolId,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.addMcpServer": {
+        const p = params as DaemonMethodMap["tools.addMcpServer"]["params"];
+        return (await toolPolicies.addCustomMcp(
+          p,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "tools.removeMcpServer": {
+        const p = params as DaemonMethodMap["tools.removeMcpServer"]["params"];
+        return (await toolPolicies.removeCustomTool(
+          p.toolId,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.shortcuts": {
+        const p = params as DaemonMethodMap["processes.shortcuts"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await detectProjectRunners(
+          project.id,
+          project.rootPath,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.list": {
+        const p = params as DaemonMethodMap["processes.list"]["params"];
+        return processManager.list(p.projectId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.logs": {
+        const p = params as DaemonMethodMap["processes.logs"]["params"];
+        return processManager.getLogs(p.processId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.start": {
+        const p = params as DaemonMethodMap["processes.start"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const session = p.sessionId ? store.getSession(p.sessionId) : null;
+        store.recordProjectRun(
+          project.id,
+          [p.command, ...(p.args ?? [])].join(" ").trim(),
+          p.label ?? null,
+          p.runnerKind ?? null,
+        );
+        return processManager.start({
+          projectId: project.id,
+          cwd: project.rootPath,
+          command: p.command,
+          args: p.args,
+          label: p.label,
+          runnerKind: p.runnerKind,
+          category: p.category,
+          sessionId: session?.id ?? null,
+          sessionTitle: session?.title ?? null,
+        }) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.stop": {
+        const p = params as DaemonMethodMap["processes.stop"]["params"];
+        return (await processManager.stop(
+          p.processId,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.restart": {
+        const p = params as DaemonMethodMap["processes.restart"]["params"];
+        return (await processManager.restart(
+          p.processId,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.clearExited": {
+        const p = params as DaemonMethodMap["processes.clearExited"]["params"];
+        processManager.clearExited(p.projectId);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.catalog":
+        return modelRouter.getCatalog() as DaemonMethodMap[M]["result"];
+
+      case "models.listTasks":
+        return modelRouter.listTasks() as DaemonMethodMap[M]["result"];
+
+      case "models.updateTask": {
+        const p = params as DaemonMethodMap["models.updateTask"]["params"];
+        return modelRouter.updateTask(p) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.addTask": {
+        const p = params as DaemonMethodMap["models.addTask"]["params"];
+        return modelRouter.addTask(p) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.removeTask": {
+        const p = params as DaemonMethodMap["models.removeTask"]["params"];
+        return modelRouter.removeTask(p.taskId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.listPlans": {
+        const cliStatuses = await runner.checkProviders();
+        return modelRouter.listPlans(cliStatuses) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.updatePlan": {
+        const p = params as DaemonMethodMap["models.updatePlan"]["params"];
+        const cliStatuses = await runner.checkProviders();
+        return modelRouter.updatePlan(p, cliStatuses) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.estimateCost": {
+        const p = params as DaemonMethodMap["models.estimateCost"]["params"];
+        const cliStatuses = await runner.checkProviders();
+        return modelRouter.estimateCost(
+          cliStatuses,
+          p.draftAssignments,
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "notes.getProject": {
+        const p = params as DaemonMethodMap["notes.getProject"]["params"];
+        return aiNotes.getProjectState(
+          p.projectId,
+          Boolean(p.rescan),
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "notes.regenerate": {
+        const p = params as DaemonMethodMap["notes.regenerate"]["params"];
+        const state = aiNotes.regenerateNotes(p.projectId);
+        broadcast({ event: "notes.updated", data: state });
+        return state as DaemonMethodMap[M]["result"];
+      }
+
+      case "notes.proposeChange": {
+        const p = params as DaemonMethodMap["notes.proposeChange"]["params"];
+        return aiNotes.proposeChange(
+          p.projectId,
+          p.requestText,
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "notes.applyChange": {
+        const p = params as DaemonMethodMap["notes.applyChange"]["params"];
+        const state = aiNotes.applyChange(p);
+        broadcast({ event: "notes.updated", data: state });
+        return state as DaemonMethodMap[M]["result"];
+      }
+
+      case "notes.toggleRule": {
+        const p = params as DaemonMethodMap["notes.toggleRule"]["params"];
+        const state = aiNotes.toggleRule(p.projectId, p.ruleId, p.active);
+        broadcast({ event: "notes.updated", data: state });
+        return state as DaemonMethodMap[M]["result"];
+      }
+
+      case "notes.removeRule": {
+        const p = params as DaemonMethodMap["notes.removeRule"]["params"];
+        const state = aiNotes.removeRule(p.projectId, p.ruleId);
+        broadcast({ event: "notes.updated", data: state });
+        return state as DaemonMethodMap[M]["result"];
+      }
+
+      case "audio.transcribe": {
+        const p = params as DaemonMethodMap["audio.transcribe"]["params"];
+        const res = await transcribeAudioBuffer({
+          audioBase64: p.audioBase64,
+          mimeType: p.mimeType,
+          tmpDir: path.join(paths.homeDir, "tmp"),
+          openAiApiKey: store.getSetting("openai_api_key"),
+        });
+        if (res.text) {
+          const audioModel = modelRouter.getModelForTask("task:audio_transcription");
+          store.recordUsage({
+            taskId: "task:audio_transcription",
+            provider: audioModel?.provider ?? "codex",
+            modelId: audioModel?.id ?? "local:whisper",
+            tokensUsed: Math.max(10, Math.round(res.text.length / 4)),
+            costUsd: 0,
+          });
+        }
+        return res as DaemonMethodMap[M]["result"];
+      }
+
+      case "self.getRepoInfo": {
+        const existing = store.getSelfProject();
+        return {
+          repoPath: existing?.rootPath ?? detectSelfRepoPath(),
+          project: existing,
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "self.ensureProject": {
+        const p = params as DaemonMethodMap["self.ensureProject"]["params"];
+        const proj = await ensureSelfProject(store, p.customPath);
+        try {
+          toolPolicies.scanProjectTools(proj.id, proj.rootPath, true);
+        } catch {
+          // Non-fatal
+        }
+        try {
+          aiNotes.getProjectState(proj.id, true);
+        } catch {
+          // Non-fatal
+        }
+        return proj as DaemonMethodMap[M]["result"];
+      }
+
+      case "fs.listDir": {
+        const p = params as DaemonMethodMap["fs.listDir"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const root = path.resolve(project.rootPath);
+        const rel = (p.relativePath ?? "").replace(/^[\\/]+/, "");
+        const target = rel ? path.resolve(root, rel) : root;
+        const rootLower = root.toLowerCase();
+        const targetLower = target.toLowerCase();
+        if (
+          targetLower !== rootLower &&
+          !targetLower.startsWith(rootLower + path.sep)
+        ) {
+          throw new Error("Path escapes project root");
+        }
+        const dirents = await fs.promises.readdir(target, {
+          withFileTypes: true,
+        });
+        const entries = dirents.map((d) => {
+          const full = path.join(target, d.name);
+          const relPath = path.relative(root, full).replaceAll("\\", "/");
+          return {
+            name: d.name,
+            relativePath: relPath,
+            kind: d.isDirectory() ? ("directory" as const) : ("file" as const),
+          };
+        });
+        entries.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+          return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+        });
+        return {
+          rootPath: root,
+          relativePath: rel.replaceAll("\\", "/"),
+          entries,
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "fs.readFile": {
+        const p = params as DaemonMethodMap["fs.readFile"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const root = path.resolve(project.rootPath);
+        const rel = p.relativePath.replace(/^[\\/]+/, "");
+        const target = path.resolve(root, rel);
+        const rootLower = root.toLowerCase();
+        const targetLower = target.toLowerCase();
+        if (
+          targetLower !== rootLower &&
+          !targetLower.startsWith(rootLower + path.sep)
+        ) {
+          throw new Error("Path escapes project root");
+        }
+        const st = await fs.promises.stat(target);
+        if (!st.isFile()) {
+          throw new Error("Target is not a file");
+        }
+        const MAX_BYTES = 512 * 1024;
+        const truncated = st.size > MAX_BYTES;
+        const fd = await fs.promises.open(target, "r");
+        try {
+          const readLen = Math.min(st.size, MAX_BYTES);
+          const buf = Buffer.alloc(readLen);
+          if (readLen > 0) {
+            await fd.read(buf, 0, readLen, 0);
+          }
+          const probeLen = Math.min(buf.length, 4096);
+          let isBinary = false;
+          for (let i = 0; i < probeLen; i++) {
+            if (buf[i] === 0) {
+              isBinary = true;
+              break;
+            }
+          }
+          return {
+            projectId: project.id,
+            relativePath: path.relative(root, target).replaceAll("\\", "/"),
+            absolutePath: target,
+            content: isBinary ? "" : buf.toString("utf8"),
+            size: st.size,
+            isBinary,
+            truncated,
+          } as DaemonMethodMap[M]["result"];
+        } finally {
+          await fd.close();
+        }
+      }
+
+      case "fs.writeFile": {
+        const p = params as DaemonMethodMap["fs.writeFile"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const root = path.resolve(project.rootPath);
+        const rel = p.relativePath.replace(/^[\\/]+/, "");
+        const target = path.resolve(root, rel);
+        const rootLower = root.toLowerCase();
+        const targetLower = target.toLowerCase();
+        if (
+          targetLower !== rootLower &&
+          !targetLower.startsWith(rootLower + path.sep)
+        ) {
+          throw new Error("Path escapes project root");
+        }
+        await fs.promises.writeFile(target, p.content, "utf8");
+        const st = await fs.promises.stat(target);
+        return { ok: true, size: st.size } as DaemonMethodMap[M]["result"];
+      }
+    }
+  };
+
+  const listenOnPort = (portToTry: number): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        server.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        const addr = server.address();
+        resolve(addr && typeof addr === "object" ? addr.port : portToTry);
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(portToTry, "127.0.0.1");
+    });
+
+  try {
+    boundPort = await listenOnPort(boundPort);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EADDRINUSE" && boundPort !== 0) {
+      boundPort = await listenOnPort(0);
+    } else {
+      throw err;
+    }
+  }
+
+  const wss = new WebSocketServer({ server });
+
+  wss.on("connection", (ws, req) => {
+    if (!isAllowedWsOrigin(req.headers.origin)) {
+      ws.close(4003, "Forbidden origin");
+      return;
+    }
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const reqToken = reqUrl.searchParams.get("token");
+    if (!timingSafeTokenEqual(reqToken, token)) {
+      ws.close(4001, "Unauthorized");
+      return;
+    }
+
+    clients.add(ws);
+    ws.send(
+      JSON.stringify({
+        event: "daemon.status",
+        data: getStatus(boundPort),
+      } satisfies DaemonBroadcast),
+    );
+
+    ws.on("message", async (raw) => {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(raw.toString("utf8"));
+      } catch {
+        return;
+      }
+
+      const validated = RpcEnvelopeSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        const fallbackId =
+          parsedJson && typeof parsedJson === "object" && "id" in parsedJson
+            ? String((parsedJson as { id: unknown }).id)
+            : "unknown";
+        const errMsg: RpcErrorEnvelope = {
+          id: fallbackId,
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message: validated.error.issues[0]?.message ?? "Invalid RPC envelope",
+          },
+        };
+        ws.send(JSON.stringify(errMsg));
+        return;
+      }
+
+      const reqMsg = validated.data as RpcRequestEnvelope;
+
+      try {
+        const result = await handleMethod(reqMsg.method, reqMsg.params);
+        const resMsg: RpcResponseEnvelope = {
+          id: reqMsg.id,
+          ok: true,
+          result,
+        };
+        ws.send(JSON.stringify(resMsg));
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        const errMsg: RpcErrorEnvelope = {
+          id: reqMsg.id,
+          ok: false,
+          error: { code: "RPC_ERROR", message },
+        };
+        ws.send(JSON.stringify(errMsg));
+      }
+    });
+
+    ws.on("close", () => {
+      clients.delete(ws);
+    });
+  });
+
+  const statePayload: DaemonStateFile = {
+    pid: process.pid,
+    port: boundPort,
+    token,
+    startedAt,
+    version: DAEMON_VERSION,
+  };
+  fs.writeFileSync(
+    paths.daemonStatePath,
+    JSON.stringify(statePayload, null, 2),
+    { mode: 0o600 },
+  );
+
+  // Defer background housekeeping & file watchers until after initial UI RPCs
+  // (projects.list, sessions.list, fs.listDir) have completed so startup stays instant.
+  setTimeout(() => {
+    try {
+      store.pruneNoiseSessions();
+    } catch {
+      // Non-fatal
+    }
+    void toolPolicies.getCatalog(true);
+    if (options?.enableCollector !== false) {
+      collector.start();
+      setTimeout(() => {
+        void collector.scanAllProjects().catch(() => {
+          // Non-fatal
+        });
+      }, 2500);
+    }
+  }, 1200);
+
+  if (getAutoResume() && runner.getPausedCount() > 0) {
+    void runner.resumePaused();
+  }
+
+  const close = async (): Promise<void> => {
+    await collector.stop();
+    await processManager.stopAll();
+    ptyManager.killAll();
+    for (const ws of clients) {
+      ws.terminate();
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      const raw = fs.readFileSync(paths.daemonStatePath, "utf8");
+      const current = JSON.parse(raw) as DaemonStateFile;
+      if (current.pid === process.pid) {
+        fs.unlinkSync(paths.daemonStatePath);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+    database.close();
+  };
+
+  return {
+    port: boundPort,
+    token,
+    paths,
+    close,
+  };
+}

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+.vite/
+.turbo/
+*.tsbuildinfo
+*.db
+*.db-wal
+*.db-shm
+.super-mega-pump/
+.env
+.env.*
+SuperMegaPump.exe
+SuperMegaPump.command
