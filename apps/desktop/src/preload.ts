@@ -67,6 +67,11 @@ const desktopApi = {
       ok: boolean;
     }>;
   },
+  readImageDataUrl(filePath: string): Promise<string | null> {
+    return ipcRenderer.invoke("pump:readImageDataUrl", filePath) as Promise<
+      string | null
+    >;
+  },
   startNativeSpeech(): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke("pump:speechStart") as Promise<{
       ok: boolean;

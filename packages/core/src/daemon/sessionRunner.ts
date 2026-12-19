@@ -209,14 +209,21 @@ export class SessionRunner {
         const savedPath = path.join(attachDir, fileName);
         const buf = Buffer.from(img.base64, "base64");
         fs.writeFileSync(savedPath, buf);
+        const thumb =
+          typeof img.thumbnailDataUrl === "string" &&
+          img.thumbnailDataUrl.startsWith("data:image/") &&
+          img.thumbnailDataUrl.length <= 512 * 1024
+            ? img.thumbnailDataUrl
+            : "";
         savedImages.push({
           name: img.name || fileName,
           mimeType: mime,
           savedPath,
           dataUrl:
-            buf.length <= 2 * 1024 * 1024
+            thumb ||
+            (buf.length <= 2 * 1024 * 1024
               ? `data:${mime};base64,${img.base64}`
-              : "",
+              : ""),
         });
       });
     }

@@ -813,6 +813,28 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
     writeUiPrefKey(key, value);
     return { ok: true };
   });
+  ipcMain.handle("pump:readImageDataUrl", async (_event, filePath: string) => {
+    try {
+      if (typeof filePath !== "string" || !filePath.trim()) return null;
+      const ext = path.extname(filePath).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+      };
+      const mime = mimeMap[ext];
+      if (!mime) return null;
+      const stat = await fs.promises.stat(filePath);
+      if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return null;
+      const buf = await fs.promises.readFile(filePath);
+      return `data:${mime};base64,${buf.toString("base64")}`;
+    } catch {
+      return null;
+    }
+  });
 
   ipcMain.handle("pump:getRelaunchStatus", () => getRelaunchStatus());
   ipcMain.handle("pump:relaunch", () => relaunchDesktopApp());

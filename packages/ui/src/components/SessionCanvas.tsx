@@ -48,8 +48,112 @@ interface AttachedImageDraft {
   name: string;
   mimeType: string;
   dataUrl: string;
+  thumbnailDataUrl: string;
   base64: string;
 }
+
+const imagePreviewCache = new Map<string, string>();
+
+function createImageThumbnail(
+  dataUrl: string,
+  maxDim = 560,
+): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          resolve(dataUrl);
+          return;
+        }
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, tw, th);
+        const thumb = canvas.toDataURL("image/jpeg", 0.82);
+        resolve(thumb.length < dataUrl.length ? thumb : dataUrl);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+const MessageImagePreview: React.FC<{ img: MessageImageView }> = memo(({ img }) => {
+  const cached = img.savedPath ? imagePreviewCache.get(img.savedPath) : undefined;
+  const [resolvedSrc, setResolvedSrc] = useState<string>(
+    img.dataUrl || cached || "",
+  );
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (img.dataUrl) {
+      setResolvedSrc(img.dataUrl);
+      setFailed(false);
+      return;
+    }
+    if (!img.savedPath) return;
+    const hit = imagePreviewCache.get(img.savedPath);
+    if (hit) {
+      setResolvedSrc(hit);
+      setFailed(false);
+      return;
+    }
+    const desktop = (
+      window as unknown as {
+        pumpDesktop?: {
+          readImageDataUrl?: (p: string) => Promise<string | null>;
+        };
+      }
+    ).pumpDesktop;
+    if (!desktop?.readImageDataUrl) return;
+    let cancelled = false;
+    void desktop
+      .readImageDataUrl(img.savedPath)
+      .then((url) => {
+        if (cancelled || !url) return;
+        imagePreviewCache.set(img.savedPath!, url);
+        setResolvedSrc(url);
+        setFailed(false);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [img.dataUrl, img.savedPath]);
+
+  return (
+    <div
+      className="self-start overflow-hidden rounded-lg border border-cyan-500/30 bg-[#090b10]"
+      title={img.savedPath || img.name}
+    >
+      {resolvedSrc && !failed ? (
+        <img
+          src={resolvedSrc}
+          alt={img.name}
+          onError={() => setFailed(true)}
+          className="block max-h-48 max-w-[260px] object-contain"
+        />
+      ) : (
+        <div className="px-2.5 py-1.5 font-mono text-[11px] text-cyan-200">
+          {img.name}
+        </div>
+      )}
+    </div>
+  );
+});
 
 interface MessageImageView {
   name: string;
@@ -729,25 +833,9 @@ const MessageItemRow: React.FC<{
           <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
           <div className="min-w-0 space-y-2">
             {item.images && item.images.length > 0 && (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-start gap-2">
                 {item.images.map((img, idx) => (
-                  <div
-                    key={`${img.name}-${idx}`}
-                    className="overflow-hidden rounded-lg border border-cyan-500/30 bg-[#090b10]"
-                    title={img.savedPath || img.name}
-                  >
-                    {img.dataUrl ? (
-                      <img
-                        src={img.dataUrl}
-                        alt={img.name}
-                        className="max-h-48 max-w-[260px] object-contain"
-                      />
-                    ) : (
-                      <div className="px-2.5 py-1.5 font-mono text-[11px] text-cyan-200">
-                        {img.name}
-                      </div>
-                    )}
-                  </div>
+                  <MessageImagePreview key={`${img.savedPath || img.name}-${idx}`} img={img} />
                 ))}
               </div>
             )}
@@ -838,9 +926,7 @@ const MessageItemRow: React.FC<{
   }
 
   if (item.kind === "tool_group") {
-    const isWorking =
-      Boolean(sessionRunning) &&
-      (Boolean(isLastItem) || item.tools.some((t) => t.result === undefined));
+    const isWorking = Boolean(sessionRunning) && Boolean(isLastItem);
     return <ToolGroupCard tools={item.tools} isWorking={isWorking} />;
   }
 
@@ -1134,16 +1220,19 @@ export const SessionCanvas: React.FC = memo(() => {
         const commaIdx = dataUrl.indexOf(",");
         if (!dataUrl || commaIdx < 0) return;
         const base64 = dataUrl.slice(commaIdx + 1);
-        setAttachedImages((prev) => [
-          ...prev,
-          {
-            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            name: file.name || `pasted-image.${file.type.split("/")[1] || "png"}`,
-            mimeType: file.type || "image/png",
-            dataUrl,
-            base64,
-          },
-        ]);
+        void createImageThumbnail(dataUrl).then((thumbnailDataUrl) => {
+          setAttachedImages((prev) => [
+            ...prev,
+            {
+              id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name || `pasted-image.${file.type.split("/")[1] || "png"}`,
+              mimeType: file.type || "image/png",
+              dataUrl,
+              thumbnailDataUrl,
+              base64,
+            },
+          ]);
+        });
       };
       reader.readAsDataURL(file);
     }
@@ -1179,6 +1268,7 @@ export const SessionCanvas: React.FC = memo(() => {
       name: img.name,
       mimeType: img.mimeType,
       base64: img.base64,
+      thumbnailDataUrl: img.thumbnailDataUrl,
     }));
     if (!text && imagesToSend.length === 0) return;
     setDraft("");

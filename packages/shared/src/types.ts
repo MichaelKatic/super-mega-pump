@@ -406,6 +406,7 @@ export interface ChatImageAttachment {
   name: string;
   mimeType: string;
   base64: string;
+  thumbnailDataUrl?: string;
   savedPath?: string;
 }
 
