@@ -227,6 +227,7 @@ interface PumpState {
   sendPrompt: (
     prompt: string,
     permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
+    modelId?: string,
   ) => Promise<void>;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   pauseSession: (sessionId: string) => Promise<void>;
@@ -1046,14 +1047,20 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     set({ discoveredProjects });
   },
 
-  async sendPrompt(prompt, permissionMode) {
+  async sendPrompt(prompt, permissionMode, modelId) {
     const t = get().transport;
     if (!t) return;
     let sessionId = get().activeSessionId;
     if (!sessionId) {
-      const defaultClaudeAccount =
-        get().accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
-      const created = await get().createSession("claude", defaultClaudeAccount);
+      const overrideEntry =
+        modelId && modelId !== "auto"
+          ? get().modelCatalog.find((m) => m.id === modelId)
+          : undefined;
+      const provider: ProviderId = overrideEntry?.provider ?? "claude";
+      const defaultAccount =
+        get().accounts.find((a) => a.provider === provider && a.isDefault)?.id ??
+        null;
+      const created = await get().createSession(provider, defaultAccount);
       if (!created) return;
       sessionId = created.id;
     }
@@ -1063,6 +1070,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       sessionId,
       prompt,
       permissionMode,
+      ...(modelId && modelId !== "auto" ? { modelId } : {}),
     });
     set((state) => ({
       sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),

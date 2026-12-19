@@ -1,56 +1,145 @@
 import React from "react";
-import type { OriginTool } from "@pump/shared";
+import type { OriginTool, ProviderId } from "@pump/shared";
+import claudeIcon from "../assets/icons/claude.svg";
+import geminiIcon from "../assets/icons/gemini.svg";
+import ollamaIcon from "../assets/icons/ollama.svg";
+import openaiIcon from "../assets/icons/openai.svg";
+import smpPIcon from "../assets/logo-p.png";
 
-const ORIGIN_META: Record<
-  OriginTool,
-  { short: string; label: string; style: string }
+export type AiBrandKey = "claude" | "gemini" | "openai" | "ollama" | "pump";
+
+const BRAND_META: Record<
+  AiBrandKey,
+  { src: string; label: string; badgeBg: string }
 > = {
+  claude: {
+    src: claudeIcon,
+    label: "Claude (Anthropic)",
+    badgeBg: "bg-orange-500/15 ring-orange-500/30",
+  },
+  gemini: {
+    src: geminiIcon,
+    label: "Google Gemini",
+    badgeBg: "bg-sky-500/15 ring-sky-500/30",
+  },
+  openai: {
+    src: openaiIcon,
+    label: "OpenAI",
+    badgeBg: "bg-emerald-500/15 ring-emerald-500/30",
+  },
+  ollama: {
+    src: ollamaIcon,
+    label: "Ollama (Local)",
+    badgeBg: "bg-slate-500/15 ring-slate-500/30",
+  },
   pump: {
-    short: "SM",
+    src: smpPIcon,
     label: "Super Mega Pump",
-    style: "bg-gradient-to-br from-violet-500/30 to-cyan-500/30 text-cyan-200 border-cyan-500/40",
+    badgeBg: "bg-violet-500/15 ring-violet-500/30",
   },
-  claude_code: {
-    short: "C",
-    label: "Claude Code",
-    style: "bg-orange-500/20 text-orange-300 border-orange-500/40",
-  },
-  antigravity: {
-    short: "AG",
-    label: "Antigravity",
-    style: "bg-sky-500/20 text-sky-300 border-sky-500/40",
-  },
-  codex: {
-    short: "CX",
-    label: "OpenAI Codex",
-    style: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
-  },
-  gemini_cli: {
-    short: "GM",
-    label: "Gemini CLI",
-    style: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
-  },
+};
+
+export function resolveAiBrand(opts: {
+  origin?: OriginTool | null;
+  provider?: ProviderId | string | null;
+  model?: string | null;
+}): AiBrandKey {
+  const modelLower = (opts.model ?? "").toLowerCase();
+  if (modelLower.includes("claude") || modelLower.includes("sonnet") || modelLower.includes("opus") || modelLower.includes("haiku") || modelLower.includes("fable")) {
+    return "claude";
+  }
+  if (modelLower.includes("gemini") || modelLower.includes("antigravity")) {
+    return "gemini";
+  }
+  if (modelLower.includes("gpt") || modelLower.includes("o1") || modelLower.includes("o3") || modelLower.includes("codex") || modelLower.includes("openai")) {
+    return "openai";
+  }
+  if (modelLower.includes("ollama") || modelLower.includes("llama") || modelLower.includes("qwen") || modelLower.includes("deepseek") || modelLower.includes("local:")) {
+    return "ollama";
+  }
+
+  const prov = (opts.provider ?? "").toLowerCase();
+  if (prov === "claude") return "claude";
+  if (prov === "agy" || prov === "gemini") return "gemini";
+  if (prov === "codex" || prov === "openai") return "openai";
+  if (prov === "ollama") return "ollama";
+
+  switch (opts.origin) {
+    case "claude_code":
+      return "claude";
+    case "antigravity":
+    case "gemini_cli":
+      return "gemini";
+    case "codex":
+      return "openai";
+    default:
+      return "pump";
+  }
+}
+
+export const ProviderBrandIcon: React.FC<{
+  origin?: OriginTool | null;
+  provider?: ProviderId | string | null;
+  model?: string | null;
+  size?: "xs" | "sm" | "md";
+  framed?: boolean;
+  title?: string;
+}> = ({ origin, provider, model, size = "sm", framed = false, title }) => {
+  const brand = resolveAiBrand({ origin, provider, model });
+  const meta = BRAND_META[brand];
+  const imgSize =
+    size === "xs" ? "h-3.5 w-3.5" : size === "md" ? "h-4 w-4" : "h-4 w-4";
+  const frameSize =
+    size === "md" ? "h-7 w-7 rounded-lg" : "h-5 w-5 rounded-md";
+
+  if (framed) {
+    return (
+      <span
+        title={title ?? meta.label}
+        className={`inline-flex shrink-0 items-center justify-center ring-1 ${frameSize} ${meta.badgeBg}`}
+      >
+        <img
+          src={meta.src}
+          alt={meta.label}
+          draggable={false}
+          className={`${imgSize} select-none object-contain`}
+        />
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={meta.src}
+      alt={meta.label}
+      title={title ?? meta.label}
+      draggable={false}
+      className={`${imgSize} shrink-0 select-none object-contain`}
+    />
+  );
+};
+
+const ORIGIN_LABELS: Record<OriginTool, string> = {
+  pump: "Super Mega Pump",
+  claude_code: "Claude Code",
+  antigravity: "Antigravity (Google Gemini)",
+  codex: "OpenAI Codex",
+  gemini_cli: "Google Gemini CLI",
 };
 
 export const OriginIcon: React.FC<{
   origin: OriginTool;
   showLabel?: boolean;
 }> = ({ origin, showLabel = false }) => {
-  const meta = ORIGIN_META[origin] ?? ORIGIN_META.pump;
+  const label = ORIGIN_LABELS[origin] ?? "Super Mega Pump";
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1"
-      title={`Originated in ${meta.label}`}
+      className="inline-flex shrink-0 items-center gap-1.5"
+      title={`Originated in ${label}`}
     >
-      <span
-        className={`inline-flex h-4 min-w-4 items-center justify-center rounded border px-1 font-mono text-[9px] font-bold leading-none ${meta.style}`}
-      >
-        {meta.short}
-      </span>
+      <ProviderBrandIcon origin={origin} size="xs" title={`Originated in ${label}`} />
       {showLabel && (
-        <span className="text-[11px] font-medium text-slate-300">
-          {meta.label}
-        </span>
+        <span className="text-[11px] font-medium text-slate-300">{label}</span>
       )}
     </span>
   );

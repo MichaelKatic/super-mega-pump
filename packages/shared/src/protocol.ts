@@ -188,6 +188,7 @@ export type DaemonMethodMap = {
       sessionId: string;
       prompt: string;
       permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions";
+      modelId?: string;
     };
     result: Session;
   };

@@ -83,6 +83,7 @@ export class SessionRunner {
     sessionId: string,
     prompt: string,
     permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
+    modelOverrideId?: string,
   ): Promise<Session> {
     if (this.draining) {
       throw new Error("Daemon is draining for update. Resume after restart.");
@@ -102,7 +103,16 @@ export class SessionRunner {
 
     // Cross-tool continuation: if session originated in Antigravity/Codex/Gemini,
     // run via Claude adapter while keeping originTool & externalSessionId intact.
-    let effectiveProvider = session.provider;
+    const overrideEntry =
+      modelOverrideId && modelOverrideId !== "auto"
+        ? this.modelRouter
+            .getCatalog()
+            .find((m) => m.id === modelOverrideId || m.modelName === modelOverrideId)
+        : undefined;
+    const routingModel =
+      overrideEntry ?? this.modelRouter.getModelForTask("task:pump_routing");
+
+    let effectiveProvider = overrideEntry?.provider ?? session.provider;
     let adapter = this.adapters.get(effectiveProvider);
     if (!adapter || !(adapter.supported ?? adapter.supportedInMilestone1)) {
       effectiveProvider = "claude";
@@ -117,11 +127,14 @@ export class SessionRunner {
       : null;
     const env = this.accounts.resolveEnv(effectiveProvider, account);
     const toolPolicy = await this.toolPolicies.buildClaudeToolArgs(sessionId);
-    const routingModel = this.modelRouter.getModelForTask("task:pump_routing");
     const modelForTurn =
       routingModel && routingModel.provider === effectiveProvider
         ? routingModel.modelName
         : undefined;
+    const turnModelDisplay =
+      routingModel && routingModel.provider === effectiveProvider
+        ? routingModel.displayName
+        : modelForTurn;
 
     const isCrossToolImported =
       session.originTool !== "pump" && session.originTool !== "claude_code";
@@ -214,7 +227,17 @@ export class SessionRunner {
           }
         },
         onEvent: (type, payload) => {
-          const ev = this.store.appendEvent(sessionId, type, payload);
+          const enrichedPayload =
+            type === "assistant_message" || type === "text_delta"
+              ? {
+                  ...payload,
+                  provider: payload.provider ?? effectiveProvider,
+                  ...(payload.model || turnModelDisplay
+                    ? { model: payload.model ?? turnModelDisplay }
+                    : {}),
+                }
+              : payload;
+          const ev = this.store.appendEvent(sessionId, type, enrichedPayload);
           this.emitEvent(ev);
 
           if (type === "question_prompt" || type === "approval_request") {

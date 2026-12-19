@@ -21,20 +21,34 @@ import {
   Paperclip,
   Pencil,
   Send,
+  Sparkles,
   User,
   Wrench,
   X,
 } from "lucide-react";
-import type { JournalEvent, ProviderId } from "@pump/shared";
+import type {
+  JournalEvent,
+  ModelCatalogEntry,
+  OriginTool,
+  ProviderId,
+} from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
-import { OriginIcon } from "./OriginIcon.js";
+import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
 
 const EMPTY_EVENTS: JournalEvent[] = [];
 const INITIAL_VISIBLE_MESSAGES = 60;
 
 type DisplayItem =
   | { kind: "user"; key: string; seq?: number; text: string }
-  | { kind: "assistant"; key: string; seq?: number; text: string; thinking?: string }
+  | {
+      kind: "assistant";
+      key: string;
+      seq?: number;
+      text: string;
+      thinking?: string;
+      model?: string;
+      provider?: string;
+    }
   | { kind: "tool"; key: string; toolName: string; input: unknown; result?: string; isError?: boolean }
   | { kind: "question"; key: string; promptId: string; question: string; options: Array<{ label: string; description?: string }> }
   | { kind: "approval"; key: string; requestId: string; toolName: string; description: string; input: unknown }
@@ -44,6 +58,8 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
   const items: DisplayItem[] = [];
   let streamingText = "";
   let streamingThinking = "";
+  let streamingModel: string | undefined;
+  let streamingProvider: string | undefined;
 
   const flushStream = (keySuffix: string) => {
     if (streamingText || streamingThinking) {
@@ -52,9 +68,13 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
         key: `stream-${keySuffix}`,
         text: streamingText,
         thinking: streamingThinking || undefined,
+        model: streamingModel,
+        provider: streamingProvider,
       });
       streamingText = "";
       streamingThinking = "";
+      streamingModel = undefined;
+      streamingProvider = undefined;
     }
   };
 
@@ -73,6 +93,8 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
 
       case "text_delta":
         streamingText += String(p.text ?? "");
+        if (typeof p.model === "string" && p.model) streamingModel = p.model;
+        if (typeof p.provider === "string" && p.provider) streamingProvider = p.provider;
         break;
 
       case "thinking_delta":
@@ -88,8 +110,18 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
           seq: ev.seq,
           text: String(p.text ?? ""),
           thinking: streamingThinking || undefined,
+          model:
+            (typeof p.model === "string" && p.model) ||
+            streamingModel ||
+            undefined,
+          provider:
+            (typeof p.provider === "string" && p.provider) ||
+            streamingProvider ||
+            undefined,
         });
         streamingThinking = "";
+        streamingModel = undefined;
+        streamingProvider = undefined;
         break;
 
       case "tool_call":
@@ -296,15 +328,170 @@ const ToolCard: React.FC<{
   );
 });
 
+const ComposerModelOverridePicker: React.FC<{
+  value: string; // "auto" or ModelCatalogEntry.id
+  catalog: ModelCatalogEntry[];
+  autoModelLabel?: string;
+  onChange: (modelId: string) => void;
+}> = memo(({ value, catalog, autoModelLabel, onChange }) => {
+  const [open, setOpen] = useState(false);
+  const [expandedProvider, setExpandedProvider] = useState<ProviderId | null>(
+    "claude",
+  );
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const selected = value === "auto" ? null : catalog.find((m) => m.id === value) ?? null;
+
+  const grouped = useMemo(() => {
+    const map = new Map<
+      ProviderId,
+      { label: string; models: ModelCatalogEntry[] }
+    >();
+    for (const m of catalog) {
+      const existing = map.get(m.provider);
+      if (existing) existing.models.push(m);
+      else map.set(m.provider, { label: m.providerLabel, models: [m] });
+    }
+    return Array.from(map.entries());
+  }, [catalog]);
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        onClick={() => {
+          setOpen((v) => !v);
+          setExpandedProvider(selected?.provider ?? "claude");
+        }}
+        title={
+          selected
+            ? `Model override: ${selected.displayName} (${selected.relativeCostMultiplier}x)`
+            : autoModelLabel
+              ? `Auto model routing (currently ${autoModelLabel})`
+              : "Auto model routing"
+        }
+        className="inline-flex items-center gap-1.5 rounded border border-slate-700/80 bg-[#131922] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-white"
+      >
+        {selected ? (
+          <ProviderBrandIcon provider={selected.provider} size="xs" />
+        ) : (
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+        )}
+        <span className="max-w-[160px] truncate">
+          {selected ? selected.displayName : "Auto"}
+        </span>
+        <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+      </button>
+
+      {open && (
+        <div className="absolute bottom-full left-0 z-50 mb-1.5 w-64 rounded-lg border border-slate-700/90 bg-[#0d1117] p-1.5 shadow-2xl">
+          {/* Auto (default model routing) */}
+          <button
+            type="button"
+            onClick={() => {
+              onChange("auto");
+              setOpen(false);
+            }}
+            className={`mb-1 flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition ${
+              value === "auto"
+                ? "bg-cyan-500/20 font-medium text-cyan-200"
+                : "text-slate-200 hover:bg-slate-800"
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Auto</span>
+            </span>
+            <span className="truncate pl-2 text-[10px] text-slate-400">
+              {autoModelLabel ?? "Model Routing"}
+            </span>
+          </button>
+
+          <div className="my-1 border-t border-slate-800/80" />
+
+          {grouped.map(([provId, group]) => {
+            const isExpanded = expandedProvider === provId;
+            return (
+              <div key={provId} className="mb-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedProvider(isExpanded ? null : provId)
+                  }
+                  className="flex w-full items-center justify-between rounded px-2 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <ProviderBrandIcon provider={provId} size="xs" />
+                    <span>{group.label}</span>
+                  </span>
+                  {isExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                  )}
+                </button>
+                {isExpanded && (
+                  <div className="ml-2 space-y-0.5 border-l border-slate-800 pl-2">
+                    {group.models.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          onChange(m.id);
+                          setOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11px] ${
+                          m.id === value
+                            ? "bg-cyan-500/20 text-cyan-200"
+                            : "text-slate-300 hover:bg-slate-800/70"
+                        }`}
+                      >
+                        <span className="truncate">{m.displayName}</span>
+                        <span className="ml-2 text-[10px] text-slate-500">
+                          {m.relativeCostMultiplier}x
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
+
 const MessageItemRow: React.FC<{
   item: DisplayItem;
+  sessionOrigin?: OriginTool;
+  sessionProvider?: ProviderId;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   onStartSideChat?: (
     seq: number | null,
     role: "user" | "assistant",
     text: string,
   ) => void;
-}> = memo(({ item, respondInput, onStartSideChat }) => {
+}> = memo(({ item, sessionOrigin, sessionProvider, respondInput, onStartSideChat }) => {
   const [customAnswer, setCustomAnswer] = useState("");
 
   if (item.kind === "user") {
@@ -330,10 +517,32 @@ const MessageItemRow: React.FC<{
   }
 
   if (item.kind === "assistant") {
+    const fallbackModelLabel =
+      item.model ??
+      (sessionOrigin === "antigravity"
+        ? "Google Gemini (Antigravity)"
+        : sessionOrigin === "codex"
+          ? "OpenAI Codex"
+          : sessionOrigin === "claude_code"
+            ? "Claude"
+            : sessionProvider === "agy"
+              ? "Google Gemini"
+              : sessionProvider === "codex"
+                ? "OpenAI"
+                : sessionProvider === "ollama"
+                  ? "Ollama (Local)"
+                  : "Claude");
     return (
       <div className="group flex items-start gap-3">
-        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-300 ring-1 ring-violet-500/30">
-          <Bot className="h-4 w-4" />
+        <div className="mt-0.5 shrink-0">
+          <ProviderBrandIcon
+            origin={sessionOrigin}
+            provider={item.provider ?? sessionProvider}
+            model={item.model}
+            size="md"
+            framed
+            title={`Model: ${fallbackModelLabel}`}
+          />
         </div>
         <div className="min-w-0 flex-1 space-y-2">
           {item.thinking && (
@@ -467,6 +676,8 @@ export const SessionCanvas: React.FC = memo(() => {
     projects,
     sessions,
     accounts,
+    modelCatalog,
+    taskRules,
     activeProjectId,
     activeSessionId,
     sendPrompt,
@@ -482,6 +693,8 @@ export const SessionCanvas: React.FC = memo(() => {
       projects: s.projects,
       sessions: s.sessions,
       accounts: s.accounts,
+      modelCatalog: s.modelCatalog,
+      taskRules: s.taskRules,
       activeProjectId: s.activeProjectId,
       activeSessionId: s.activeSessionId,
       sendPrompt: s.sendPrompt,
@@ -508,8 +721,7 @@ export const SessionCanvas: React.FC = memo(() => {
   );
 
   const [draft, setDraft] = useState("");
-  const [selectedProvider, setSelectedProvider] = useState<ProviderId>("claude");
-  const [selectedAccountId, setSelectedAccountId] = useState<string>("");
+  const [selectedModelId, setSelectedModelId] = useState<string>("auto");
   const [permissionMode, setPermissionMode] = useState<
     "acceptEdits" | "auto" | "manual" | "plan"
   >("acceptEdits");
@@ -623,9 +835,11 @@ export const SessionCanvas: React.FC = memo(() => {
     }
   }, [activeSessionId, items.length]);
 
-  const providerAccounts = accounts.filter(
-    (a) => a.provider === (activeSession?.provider ?? selectedProvider),
-  );
+  const autoModelLabel = useMemo(() => {
+    const rule = taskRules.find((r) => r.taskKey === "task:pump_routing" && r.enabled);
+    const entry = rule ? modelCatalog.find((m) => m.id === rule.modelId) : undefined;
+    return entry?.displayName;
+  }, [taskRules, modelCatalog]);
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -634,14 +848,21 @@ export const SessionCanvas: React.FC = memo(() => {
     setDraft("");
 
     if (!activeSession && activeProject) {
+      const overrideEntry =
+        selectedModelId !== "auto"
+          ? modelCatalog.find((m) => m.id === selectedModelId)
+          : undefined;
+      const provider: ProviderId = overrideEntry?.provider ?? "claude";
       const accId =
-        selectedAccountId ||
-        providerAccounts.find((a) => a.isDefault)?.id ||
-        null;
-      await createSession(selectedProvider, accId);
+        accounts.find((a) => a.provider === provider && a.isDefault)?.id ?? null;
+      await createSession(provider, accId);
     }
 
-    await sendPrompt(text, permissionMode);
+    await sendPrompt(
+      text,
+      permissionMode,
+      selectedModelId === "auto" ? undefined : selectedModelId,
+    );
     setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
   };
 
@@ -889,6 +1110,8 @@ export const SessionCanvas: React.FC = memo(() => {
           <MessageItemRow
             key={item.key}
             item={item}
+            sessionOrigin={activeSession?.originTool}
+            sessionProvider={activeSession?.provider}
             respondInput={respondInput}
             onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
           />
@@ -922,38 +1145,12 @@ export const SessionCanvas: React.FC = memo(() => {
             />
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <select
-                  value={activeSession?.provider ?? selectedProvider}
-                  disabled={Boolean(activeSession)}
-                  onChange={(e) =>
-                    setSelectedProvider(e.target.value as ProviderId)
-                  }
-                  className="rounded border bg-[#131922] px-2 py-1 text-[11px] text-slate-200 disabled:opacity-60"
-                >
-                  <option value="claude">Claude Code</option>
-                  <option value="codex" disabled>
-                    Codex (M2)
-                  </option>
-                  <option value="agy" disabled>
-                    Antigravity CLI (M2)
-                  </option>
-                </select>
-
-                <select
-                  value={
-                    activeSession?.accountId ?? selectedAccountId
-                  }
-                  disabled={Boolean(activeSession)}
-                  onChange={(e) => setSelectedAccountId(e.target.value)}
-                  className="rounded border bg-[#131922] px-2 py-1 text-[11px] text-slate-200 disabled:opacity-60"
-                >
-                  <option value="">System Default Login</option>
-                  {providerAccounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.label}
-                    </option>
-                  ))}
-                </select>
+                <ComposerModelOverridePicker
+                  value={selectedModelId}
+                  catalog={modelCatalog}
+                  autoModelLabel={autoModelLabel}
+                  onChange={setSelectedModelId}
+                />
 
                 <select
                   value={permissionMode}

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { ModelCatalogEntry, ProviderId } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { ProviderBrandIcon } from "./OriginIcon.js";
 
 const COMMON_TASK_PRESETS = [
   { label: "Deep Architecture & Debugging", presetType: "debugging" },
@@ -81,7 +82,10 @@ const ModelCascadeDropdown: React.FC<{
                   }
                   className="flex w-full items-center justify-between rounded px-2 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
                 >
-                  <span>{group.label}</span>
+                  <span className="flex items-center gap-1.5">
+                    <ProviderBrandIcon provider={provId} size="xs" />
+                    <span>{group.label}</span>
+                  </span>
                   {isExpanded ? (
                     <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
                   ) : (
