@@ -101,6 +101,8 @@ export const ProviderBrandIcon: React.FC<{
   const frameSize =
     size === "md" ? "h-7 w-7 rounded-lg" : "h-5 w-5 rounded-md";
 
+  const safeMaskUrl = `url("${meta.src.replace(/"/g, '\\"')}")`;
+
   const iconVisual = working ? (
     <span
       className={`smp-working-icon-jump relative inline-flex shrink-0 items-center justify-center ${imgSize}`}
@@ -109,20 +111,22 @@ export const ProviderBrandIcon: React.FC<{
         src={meta.src}
         alt={meta.label}
         draggable={false}
-        className={`${imgSize} select-none object-contain opacity-30`}
+        className={`${imgSize} select-none object-contain`}
       />
       <span
         aria-hidden
         className="smp-working-icon-wipe pointer-events-none absolute inset-0"
         style={{
-          WebkitMaskImage: `url(${meta.src})`,
-          maskImage: `url(${meta.src})`,
+          WebkitMaskImage: safeMaskUrl,
+          maskImage: safeMaskUrl,
+          maskMode: "alpha",
           WebkitMaskSize: "contain",
           maskSize: "contain",
           WebkitMaskRepeat: "no-repeat",
           maskRepeat: "no-repeat",
           WebkitMaskPosition: "center",
           maskPosition: "center",
+          opacity: 0.85,
         }}
       />
     </span>
