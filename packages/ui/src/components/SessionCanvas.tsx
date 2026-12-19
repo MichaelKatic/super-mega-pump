@@ -58,6 +58,15 @@ interface MessageImageView {
   savedPath?: string;
 }
 
+type ToolDisplayItem = {
+  kind: "tool";
+  key: string;
+  toolName: string;
+  input: unknown;
+  result?: string;
+  isError?: boolean;
+};
+
 type DisplayItem =
   | {
       kind: "user";
@@ -75,10 +84,37 @@ type DisplayItem =
       model?: string;
       provider?: string;
     }
-  | { kind: "tool"; key: string; toolName: string; input: unknown; result?: string; isError?: boolean }
+  | ToolDisplayItem
+  | { kind: "tool_group"; key: string; tools: ToolDisplayItem[] }
   | { kind: "question"; key: string; promptId: string; question: string; options: Array<{ label: string; description?: string }> }
   | { kind: "approval"; key: string; requestId: string; toolName: string; description: string; input: unknown }
   | { kind: "error"; key: string; message: string };
+
+function groupConsecutiveTools(items: DisplayItem[]): DisplayItem[] {
+  const out: DisplayItem[] = [];
+  let currentTools: ToolDisplayItem[] = [];
+
+  const flushTools = () => {
+    if (currentTools.length === 0) return;
+    out.push({
+      kind: "tool_group",
+      key: `tool-group-${currentTools[0]!.key}`,
+      tools: currentTools,
+    });
+    currentTools = [];
+  };
+
+  for (const item of items) {
+    if (item.kind === "tool") {
+      currentTools.push(item);
+    } else {
+      flushTools();
+      out.push(item);
+    }
+  }
+  flushTools();
+  return out;
+}
 
 export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
   const items: DisplayItem[] = [];
@@ -616,8 +652,65 @@ const PermissionModePicker: React.FC<{
   );
 });
 
+const ToolGroupCard: React.FC<{
+  tools: ToolDisplayItem[];
+  isWorking: boolean;
+}> = memo(({ tools, isWorking }) => {
+  const [open, setOpen] = useState(false);
+  const errorCount = tools.filter((t) => t.isError).length;
+
+  return (
+    <div className="rounded-lg border border-slate-800/80 bg-[#0d1117]/80 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-slate-800/40"
+      >
+        <span className="flex items-center gap-2">
+          {isWorking ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-400" />
+          ) : (
+            <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          )}
+          <span
+            className={`font-medium ${
+              isWorking ? "text-cyan-200" : "text-slate-200"
+            }`}
+          >
+            {isWorking ? "Working" : "Work done"}
+          </span>
+          <span className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+            {tools.length} {tools.length === 1 ? "step" : "steps"}
+          </span>
+          {errorCount > 0 && (
+            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+              {errorCount} {errorCount === 1 ? "error" : "errors"}
+            </span>
+          )}
+        </span>
+        <span className="text-slate-400">
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" />
+          )}
+        </span>
+      </button>
+      {open && (
+        <div className="space-y-1.5 border-t border-slate-800/80 bg-[#090b10]/60 p-2">
+          {tools.map((t) => (
+            <ToolCard key={t.key} item={t} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
 const MessageItemRow: React.FC<{
   item: DisplayItem;
+  isLastItem?: boolean;
+  sessionRunning?: boolean;
   sessionOrigin?: OriginTool;
   sessionProvider?: ProviderId;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
@@ -626,7 +719,7 @@ const MessageItemRow: React.FC<{
     role: "user" | "assistant",
     text: string,
   ) => void;
-}> = memo(({ item, sessionOrigin, sessionProvider, respondInput, onStartSideChat }) => {
+}> = memo(({ item, isLastItem, sessionRunning, sessionOrigin, sessionProvider, respondInput, onStartSideChat }) => {
   const [customAnswer, setCustomAnswer] = useState("");
 
   if (item.kind === "user") {
@@ -742,6 +835,13 @@ const MessageItemRow: React.FC<{
 
   if (item.kind === "tool") {
     return <ToolCard item={item} />;
+  }
+
+  if (item.kind === "tool_group") {
+    const isWorking =
+      Boolean(sessionRunning) &&
+      (Boolean(isLastItem) || item.tools.some((t) => t.result === undefined));
+    return <ToolGroupCard tools={item.tools} isWorking={isWorking} />;
   }
 
   if (item.kind === "question") {
@@ -934,7 +1034,10 @@ export const SessionCanvas: React.FC = memo(() => {
     },
     [activeSessionId, createSideChat],
   );
-  const items = useMemo(() => buildDisplayItems(events), [events]);
+  const items = useMemo(
+    () => groupConsecutiveTools(buildDisplayItems(events)),
+    [events],
+  );
 
   // Auto-resize the composer textarea from 1 line tall up to max 160px as lines are added
   useLayoutEffect(() => {
@@ -1618,10 +1721,12 @@ export const SessionCanvas: React.FC = memo(() => {
           </div>
         )}
 
-        {visibleItems.map((item) => (
+        {visibleItems.map((item, idx) => (
           <MessageItemRow
             key={item.key}
             item={item}
+            isLastItem={idx === visibleItems.length - 1}
+            sessionRunning={activeSession?.status === "running"}
             sessionOrigin={activeSession?.originTool}
             sessionProvider={activeSession?.provider}
             respondInput={respondInput}
