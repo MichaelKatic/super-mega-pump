@@ -1,9 +1,10 @@
-import React, { memo, useState } from "react";
+import React, { memo, useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   ExternalLink,
   Pause,
   Play,
+  RotateCw,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -60,6 +61,55 @@ export const TopToolbar: React.FC = memo(() => {
     ok: boolean;
     text: string;
   } | null>(null);
+  const [relaunchStatus, setRelaunchStatus] = useState<{
+    needed: boolean;
+    reason: string | null;
+  }>({ needed: false, reason: null });
+  const [relaunching, setRelaunching] = useState(false);
+
+  useEffect(() => {
+    const desktop = (
+      window as unknown as {
+        pumpDesktop?: {
+          getRelaunchStatus?: () => Promise<{
+            needed: boolean;
+            reason: string | null;
+          }>;
+          onRelaunchStatus?: (
+            cb: (status: { needed: boolean; reason: string | null }) => void,
+          ) => () => void;
+          relaunchApp?: () => Promise<{ ok: boolean }>;
+        };
+      }
+    ).pumpDesktop;
+    if (!desktop?.getRelaunchStatus) return;
+    let cancelled = false;
+    void desktop.getRelaunchStatus().then((status) => {
+      if (!cancelled) setRelaunchStatus(status);
+    });
+    const unsub = desktop.onRelaunchStatus?.((status) => {
+      if (!cancelled) setRelaunchStatus(status);
+    });
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, []);
+
+  const handleRelaunch = async () => {
+    const desktop = (
+      window as unknown as {
+        pumpDesktop?: { relaunchApp?: () => Promise<{ ok: boolean }> };
+      }
+    ).pumpDesktop;
+    if (!desktop?.relaunchApp || relaunching) return;
+    setRelaunching(true);
+    try {
+      await desktop.relaunchApp();
+    } catch {
+      setRelaunching(false);
+    }
+  };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const activePolicy = activeSession ? sessionToolPolicy : globalToolPolicy;
@@ -91,6 +141,24 @@ export const TopToolbar: React.FC = memo(() => {
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
             Offline Ready
           </span>
+        )}
+        {relaunchStatus.needed && (
+          <button
+            type="button"
+            disabled={relaunching}
+            onClick={() => void handleRelaunch()}
+            title={
+              relaunchStatus.reason
+                ? `SMP files changed (${relaunchStatus.reason}) — click to relaunch`
+                : "SMP files changed — click to relaunch"
+            }
+            className="app-no-drag inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-70"
+          >
+            <RotateCw
+              className={`h-3 w-3 shrink-0 text-amber-300 ${relaunching ? "animate-spin" : ""}`}
+            />
+            <span>{relaunching ? "Relaunching…" : "Relaunch"}</span>
+          </button>
         )}
       </div>
 

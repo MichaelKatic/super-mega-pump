@@ -34,4 +34,31 @@ const desktopTransport: PumpTransport = {
   },
 };
 
-contextBridge.exposeInMainWorld("pumpDesktop", desktopTransport);
+const desktopApi = {
+  ...desktopTransport,
+  getRelaunchStatus(): Promise<{ needed: boolean; reason: string | null }> {
+    return ipcRenderer.invoke("pump:getRelaunchStatus") as Promise<{
+      needed: boolean;
+      reason: string | null;
+    }>;
+  },
+  onRelaunchStatus(
+    listener: (status: { needed: boolean; reason: string | null }) => void,
+  ): () => void {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      status: { needed: boolean; reason: string | null },
+    ) => {
+      listener(status);
+    };
+    ipcRenderer.on("pump:relaunchStatus", handler);
+    return () => {
+      ipcRenderer.removeListener("pump:relaunchStatus", handler);
+    };
+  },
+  relaunchApp(): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("pump:relaunch") as Promise<{ ok: boolean }>;
+  },
+};
+
+contextBridge.exposeInMainWorld("pumpDesktop", desktopApi);

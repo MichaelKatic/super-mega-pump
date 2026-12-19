@@ -25,6 +25,7 @@ const PUMP_HOME =
   process.env.PUMP_HOME_DIR ?? path.join(os.homedir(), ".super-mega-pump");
 const DAEMON_STATE_PATH = path.join(PUMP_HOME, "daemon.json");
 const DAEMON_LOG_PATH = path.join(PUMP_HOME, "daemon.log");
+const DESKTOP_BOOTED_AT = Date.now();
 
 let mainWindow: BrowserWindow | null = null;
 let daemonWs: WebSocket | null = null;
@@ -521,6 +522,137 @@ app.whenReady().then(async () => {
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0] ?? null;
   });
+
+function resolveRepoRoot(): string | null {
+  const candidates = [
+    path.resolve(app.getAppPath(), "../.."),
+    process.cwd(),
+  ];
+  for (const c of candidates) {
+    if (
+      fs.existsSync(path.join(c, "package.json")) &&
+      fs.existsSync(path.join(c, "apps", "desktop", "package.json"))
+    ) {
+      return c;
+    }
+  }
+  return null;
+}
+
+function getRelaunchStatus(): { needed: boolean; reason: string | null } {
+  const repoRoot = resolveRepoRoot();
+  if (!repoRoot) return { needed: false, reason: null };
+
+  const statMtime = (rel: string): number => {
+    try {
+      return fs.statSync(path.join(repoRoot, rel)).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+
+  const daemonState = readDaemonState();
+  const daemonStartedAt = daemonState?.startedAt ?? DESKTOP_BOOTED_AT;
+  const daemonFiles = [
+    "packages/core/dist/daemon/cli.js",
+    "packages/core/dist/daemon/server.js",
+    "packages/core/dist/collector/multiToolCollector.js",
+    "packages/shared/dist/index.js",
+  ];
+  for (const f of daemonFiles) {
+    const mtime = statMtime(f);
+    if (mtime > daemonStartedAt + 1000) {
+      return { needed: true, reason: `Daemon rebuilt (${path.basename(f)})` };
+    }
+  }
+
+  const desktopFiles = [
+    "apps/desktop/src/main.ts",
+    "apps/desktop/src/preload.ts",
+    "packages/core/src/daemon/server.ts",
+    "packages/core/src/collector/multiToolCollector.ts",
+  ];
+  for (const f of desktopFiles) {
+    const mtime = statMtime(f);
+    if (mtime > DESKTOP_BOOTED_AT + 1000) {
+      return { needed: true, reason: `SMP updated (${path.basename(f)})` };
+    }
+  }
+
+  return { needed: false, reason: null };
+}
+
+async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
+  // Gracefully stop the detached daemon so the relaunched app boots the fresh build
+  const existing = readDaemonState();
+  if (existing) {
+    const stopped = await requestDaemonShutdown(existing.port, existing.token);
+    if (!stopped) {
+      try {
+        process.kill(existing.pid, "SIGTERM");
+      } catch {
+        // ignore if already exited
+      }
+    }
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && (await getHealth(existing.port))?.ok) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  const repoRoot = resolveRepoRoot();
+  if (app.isPackaged) {
+    app.relaunch();
+  } else if (repoRoot) {
+    const winExe = path.join(repoRoot, "SuperMegaPump.exe");
+    if (process.platform === "win32" && fs.existsSync(winExe)) {
+      spawn(winExe, [], {
+        cwd: repoRoot,
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      }).unref();
+    } else if (process.platform === "win32") {
+      spawn(
+        process.env.ComSpec ?? "cmd.exe",
+        ["/c", "pnpm --filter @pump/desktop start"],
+        {
+          cwd: repoRoot,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        },
+      ).unref();
+    } else {
+      spawn("pnpm", ["--filter", "@pump/desktop", "start"], {
+        cwd: repoRoot,
+        detached: true,
+        stdio: "ignore",
+      }).unref();
+    }
+  } else {
+    app.relaunch();
+  }
+
+  setTimeout(() => {
+    app.exit(0);
+  }, 150);
+  return { ok: true };
+}
+
+  ipcMain.handle("pump:getRelaunchStatus", () => getRelaunchStatus());
+  ipcMain.handle("pump:relaunch", () => relaunchDesktopApp());
+
+  let lastRelaunchSig = "";
+  setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const status = getRelaunchStatus();
+    const sig = `${status.needed}:${status.reason ?? ""}`;
+    if (sig !== lastRelaunchSig) {
+      lastRelaunchSig = sig;
+      mainWindow.webContents.send("pump:relaunchStatus", status);
+    }
+  }, 4000);
 
   // Connect to or spawn detached daemon in background
   void getDaemonSocket().catch((err) => {
