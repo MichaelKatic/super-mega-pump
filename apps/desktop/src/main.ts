@@ -649,6 +649,7 @@ function getRelaunchStatus(): { needed: boolean; reason: string | null } {
   const daemonFiles = [
     "packages/core/dist/daemon/cli.js",
     "packages/core/dist/daemon/server.js",
+    "packages/core/dist/daemon/sessionRunner.js",
     "packages/core/dist/collector/multiToolCollector.js",
     "packages/shared/dist/index.js",
   ];
@@ -663,7 +664,10 @@ function getRelaunchStatus(): { needed: boolean; reason: string | null } {
     "apps/desktop/src/main.ts",
     "apps/desktop/src/preload.ts",
     "packages/core/src/daemon/server.ts",
+    "packages/core/src/daemon/sessionRunner.ts",
     "packages/core/src/collector/multiToolCollector.ts",
+    "packages/shared/src/protocol.ts",
+    "packages/shared/src/types.ts",
   ];
   for (const f of desktopFiles) {
     const mtime = statMtime(f);

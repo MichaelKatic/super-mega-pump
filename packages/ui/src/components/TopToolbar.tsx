@@ -82,7 +82,16 @@ export const TopToolbar: React.FC = memo(() => {
         };
       }
     ).pumpDesktop;
-    if (!desktop?.getRelaunchStatus) return;
+    if (!desktop) return;
+    // If running inside an older Electron shell launched before preload added getRelaunchStatus,
+    // immediately flag that a manual close & reopen is needed to load the updated main/preload process.
+    if (!desktop.getRelaunchStatus) {
+      setRelaunchStatus({
+        needed: true,
+        reason: "Desktop shell updated — close and reopen Super Mega Pump once",
+      });
+      return;
+    }
     let cancelled = false;
     void desktop.getRelaunchStatus().then((status) => {
       if (!cancelled) setRelaunchStatus(status);
@@ -102,7 +111,15 @@ export const TopToolbar: React.FC = memo(() => {
         pumpDesktop?: { relaunchApp?: () => Promise<{ ok: boolean }> };
       }
     ).pumpDesktop;
-    if (!desktop?.relaunchApp || relaunching) return;
+    if (relaunching) return;
+    if (!desktop?.relaunchApp) {
+      setOriginToast({
+        ok: false,
+        text: "Close & reopen Super Mega Pump once to load the updated desktop shell",
+      });
+      setTimeout(() => setOriginToast(null), 6000);
+      return;
+    }
     setRelaunching(true);
     try {
       await desktop.relaunchApp();
