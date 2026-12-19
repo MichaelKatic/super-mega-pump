@@ -49,6 +49,7 @@ export const sessions = sqliteTable("sessions", {
     onDelete: "set null",
   }),
   title: text("title").notNull(),
+  titleCustom: integer("title_custom", { mode: "boolean" }).notNull().default(false),
   cwd: text("cwd").notNull(),
   externalSessionId: text("external_session_id"),
   source: text("source").notNull().default("pump"),

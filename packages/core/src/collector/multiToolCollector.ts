@@ -785,6 +785,7 @@ async function parseCodexFile(
 export class MultiToolCollector {
   private watchers: FSWatcher[] = [];
   private fileStatCache = new Map<string, string>();
+  private metaSyncTimer: ReturnType<typeof setInterval> | null = null;
 
   private async isFileUnchanged(filePath: string): Promise<string | null> {
     try {
@@ -842,11 +843,87 @@ export class MultiToolCollector {
         if (parsed) void this.ingestParsed(parsed);
       });
     });
+
+    // Periodically sync authoritative titles & timestamps from Antigravity/Codex SQLite DBs (<5ms)
+    if (!this.metaSyncTimer) {
+      this.metaSyncTimer = setInterval(() => {
+        try {
+          this.syncClientMetadata();
+        } catch {
+          // Non-fatal
+        }
+      }, 15_000);
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.metaSyncTimer) {
+      clearInterval(this.metaSyncTimer);
+      this.metaSyncTimer = null;
+    }
     await Promise.all(this.watchers.map((w) => w.close()));
     this.watchers = [];
+  }
+
+  /**
+   * Fast (<5ms) metadata pass that syncs authoritative conversation titles and
+   * timestamps from Antigravity's conversation_summaries.db and Codex's SQLite
+   * catalog onto existing imported sessions (never overwriting SMP-renamed titles).
+   */
+  syncClientMetadata(projectId?: string): number {
+    const agMeta = loadAntigravityMeta(this.roots.antigravityBrainDir);
+    const cxTitles = loadCodexTitles(this.roots.codexSessionsDir);
+    const sessions = this.store.listSessions(projectId);
+    let updatedCount = 0;
+
+    for (const s of sessions) {
+      if (s.source === "pump" || !s.externalSessionId) continue;
+      if (s.externalSessionId.includes("#branch-")) continue;
+
+      if (s.originTool === "antigravity") {
+        const meta = agMeta.get(s.externalSessionId);
+        if (!meta) continue;
+        const patch: Partial<{ title: string; updatedAt: number }> = {};
+        if (!s.titleCustom && meta.title && s.title !== meta.title) {
+          patch.title = meta.title.slice(0, 96);
+        }
+        if (
+          meta.lastModifiedAt &&
+          Math.abs(meta.lastModifiedAt - s.updatedAt) > 1000
+        ) {
+          const events = this.store.getEvents(s.id);
+          const hasNativeSmp = events.some(
+            (ev) =>
+              (ev.type === "user_message" || ev.type === "assistant_message") &&
+              !ev.payload.importedFrom,
+          );
+          if (!hasNativeSmp) {
+            patch.updatedAt = meta.lastModifiedAt;
+          } else if (meta.lastModifiedAt > s.updatedAt) {
+            patch.updatedAt = meta.lastModifiedAt;
+          }
+        }
+        if (patch.title !== undefined || patch.updatedAt !== undefined) {
+          const updated = this.store.updateSession(s.id, {
+            ...patch,
+            updatedAt: patch.updatedAt ?? s.updatedAt,
+          });
+          this.onSessionUpdated(updated);
+          updatedCount++;
+        }
+      } else if (s.originTool === "codex") {
+        const title = cxTitles.get(s.externalSessionId);
+        if (!s.titleCustom && title && s.title !== title) {
+          const updated = this.store.updateSession(s.id, {
+            title: title.slice(0, 96),
+            updatedAt: s.updatedAt,
+          });
+          this.onSessionUpdated(updated);
+          updatedCount++;
+        }
+      }
+    }
+    return updatedCount;
   }
 
   private async ingestParsed(
@@ -901,6 +978,7 @@ export class MultiToolCollector {
     } else if (session.source === "pump") {
       return "skipped";
     } else if (
+      !session.titleCustom &&
       parsed.title &&
       session.title !== parsed.title &&
       (parsed.hasExplicitTitle ||
@@ -1086,7 +1164,7 @@ export class MultiToolCollector {
   ): Promise<{ importedCount: number; updatedCount: number }> {
     this.store.pruneNoiseSessions();
     let importedCount = 0;
-    let updatedCount = 0;
+    let updatedCount = this.syncClientMetadata(project.id);
     const roots = [project.rootPath];
 
     const record = (res: "imported" | "updated" | "skipped") => {

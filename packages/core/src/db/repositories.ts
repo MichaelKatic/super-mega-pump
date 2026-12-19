@@ -50,6 +50,7 @@ function mapSessionRow(row: typeof sessions.$inferSelect): Session {
     provider: row.provider as ProviderId,
     accountId: row.accountId,
     title: row.title,
+    titleCustom: Boolean(row.titleCustom),
     cwd: row.cwd,
     externalSessionId: row.externalSessionId,
     source: row.source as SessionSource,
@@ -383,6 +384,7 @@ export class PumpStore {
     sessionId: string,
     patch: Partial<{
       title: string;
+      titleCustom: boolean;
       status: SessionStatus;
       externalSessionId: string | null;
       queuedPrompt: string | null;
@@ -409,6 +411,9 @@ export class PumpStore {
       .update(sessions)
       .set({
         ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.titleCustom !== undefined
+          ? { titleCustom: patch.titleCustom }
+          : {}),
         ...(patch.status !== undefined ? { status: patch.status } : {}),
         ...(patch.externalSessionId !== undefined
           ? { externalSessionId: patch.externalSessionId }

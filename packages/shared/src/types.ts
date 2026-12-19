@@ -89,6 +89,7 @@ export interface Session {
   provider: ProviderId;
   accountId: string | null;
   title: string;
+  titleCustom?: boolean;
   cwd: string;
   externalSessionId: string | null;
   source: SessionSource;

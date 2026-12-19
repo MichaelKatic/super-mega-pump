@@ -56,6 +56,7 @@ export function openPumpDatabase(dbPath: string): PumpDatabase {
       provider TEXT NOT NULL,
       account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
       title TEXT NOT NULL,
+      title_custom INTEGER NOT NULL DEFAULT 0,
       cwd TEXT NOT NULL,
       external_session_id TEXT,
       source TEXT NOT NULL DEFAULT 'pump',
@@ -202,6 +203,9 @@ export function openPumpDatabase(dbPath: string): PumpDatabase {
   }
   if (!existingSessionCols.has("branched_from_seq")) {
     sqlite.exec("ALTER TABLE sessions ADD COLUMN branched_from_seq INTEGER;");
+  }
+  if (!existingSessionCols.has("title_custom")) {
+    sqlite.exec("ALTER TABLE sessions ADD COLUMN title_custom INTEGER NOT NULL DEFAULT 0;");
   }
 
   sqlite.exec(`

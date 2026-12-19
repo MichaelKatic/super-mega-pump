@@ -387,6 +387,18 @@ export async function startPumpDaemon(options?: {
         return updated as DaemonMethodMap[M]["result"];
       }
 
+      case "sessions.rename": {
+        const p = params as DaemonMethodMap["sessions.rename"]["params"];
+        const trimmed = p.title.trim();
+        if (!trimmed) throw new Error("Conversation title cannot be empty");
+        const updated = store.updateSession(p.sessionId, {
+          title: trimmed.slice(0, 120),
+          titleCustom: true,
+        });
+        broadcast({ event: "session.updated", data: updated });
+        return updated as DaemonMethodMap[M]["result"];
+      }
+
       case "sessions.move": {
         const p = params as DaemonMethodMap["sessions.move"]["params"];
         const updatedList = store.moveAndReorderSessions(
@@ -1139,6 +1151,12 @@ export async function startPumpDaemon(options?: {
     }
     void toolPolicies.getCatalog(true);
     if (options?.enableCollector !== false) {
+      // Sync authoritative Antigravity/Codex titles & timestamps immediately (<5ms)
+      try {
+        collector.syncClientMetadata();
+      } catch {
+        // Non-fatal
+      }
       collector.start();
       setTimeout(() => {
         void collector.scanAllProjects().catch(() => {

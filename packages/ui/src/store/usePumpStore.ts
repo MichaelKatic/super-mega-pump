@@ -208,6 +208,7 @@ interface PumpState {
     title?: string,
   ) => Promise<Session | null>;
   toggleStarSession: (sessionId: string, starred: boolean) => Promise<void>;
+  renameSession: (sessionId: string, title: string) => Promise<void>;
   moveAndReorderSession: (
     sessionId: string,
     folderId: string | null,
@@ -855,6 +856,31 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     }));
     try {
       const updated = await t.call("sessions.star", { sessionId, starred });
+      set((state) => ({
+        sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+      }));
+    } catch {
+      set({ sessions: prevSessions });
+    }
+  },
+
+  async renameSession(sessionId, title) {
+    const t = get().transport;
+    const trimmed = title.trim();
+    if (!t || !trimmed) return;
+    const prevSessions = get().sessions;
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId
+          ? { ...s, title: trimmed.slice(0, 120), titleCustom: true }
+          : s,
+      ),
+    }));
+    try {
+      const updated = await t.call("sessions.rename", {
+        sessionId,
+        title: trimmed,
+      });
       set((state) => ({
         sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
       }));

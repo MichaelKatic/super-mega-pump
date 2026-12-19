@@ -118,6 +118,10 @@ export type DaemonMethodMap = {
     params: { sessionId: string; starred: boolean };
     result: Session;
   };
+  "sessions.rename": {
+    params: { sessionId: string; title: string };
+    result: Session;
+  };
   "sessions.delete": {
     params: { sessionId: string };
     result: { ok: true };

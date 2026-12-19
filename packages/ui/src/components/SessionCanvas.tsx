@@ -19,6 +19,7 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  Pencil,
   Send,
   User,
   Wrench,
@@ -473,6 +474,7 @@ export const SessionCanvas: React.FC = memo(() => {
     createSession,
     createSideChat,
     selectSession,
+    renameSession,
     transcribeAudio,
     loadOlderEvents,
   } = usePumpStore(
@@ -487,6 +489,7 @@ export const SessionCanvas: React.FC = memo(() => {
       createSession: s.createSession,
       createSideChat: s.createSideChat,
       selectSession: s.selectSession,
+      renameSession: s.renameSession,
       transcribeAudio: s.transcribeAudio,
       loadOlderEvents: s.loadOlderEvents,
     })),
@@ -513,6 +516,8 @@ export const SessionCanvas: React.FC = memo(() => {
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [audioHint, setAudioHint] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -549,6 +554,7 @@ export const SessionCanvas: React.FC = memo(() => {
   // Reset message window when switching conversations
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_MESSAGES);
+    setEditingTitle(false);
     prependScrollHeightRef.current = null;
   }, [activeSessionId]);
 
@@ -742,13 +748,65 @@ export const SessionCanvas: React.FC = memo(() => {
                 <OriginIcon origin={activeSession.originTool} />
               </span>
             )}
-            <h1 className="truncate text-sm font-semibold text-slate-100">
-              {activeSession
-                ? activeSession.title
-                : activeProject
-                  ? `${activeProject.name} — New Session`
-                  : "Welcome to Super Mega Pump"}
-            </h1>
+            {activeSession && editingTitle ? (
+              <input
+                autoFocus
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => {
+                  const trimmed = titleDraft.trim();
+                  setEditingTitle(false);
+                  if (trimmed && trimmed !== activeSession.title) {
+                    void renameSession(activeSession.id, trimmed);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    const trimmed = titleDraft.trim();
+                    setEditingTitle(false);
+                    if (trimmed && trimmed !== activeSession.title) {
+                      void renameSession(activeSession.id, trimmed);
+                    }
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setEditingTitle(false);
+                  }
+                }}
+                className="min-w-0 flex-1 rounded border border-cyan-500/60 bg-[#090b10] px-2 py-0.5 text-sm font-semibold text-white outline-none"
+              />
+            ) : (
+              <>
+                <h1
+                  onDoubleClick={() => {
+                    if (!activeSession) return;
+                    setTitleDraft(activeSession.title);
+                    setEditingTitle(true);
+                  }}
+                  title={activeSession ? "Double-click to rename conversation" : undefined}
+                  className="truncate text-sm font-semibold text-slate-100"
+                >
+                  {activeSession
+                    ? activeSession.title
+                    : activeProject
+                      ? `${activeProject.name} — New Session`
+                      : "Welcome to Super Mega Pump"}
+                </h1>
+                {activeSession && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTitleDraft(activeSession.title);
+                      setEditingTitle(true);
+                    }}
+                    title="Rename conversation"
+                    className="shrink-0 rounded p-0.5 text-slate-500 transition hover:bg-slate-800 hover:text-cyan-300"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                )}
+              </>
+            )}
           </div>
           {activeProject && (
             <div className="flex items-center gap-2 truncate text-[11px] text-slate-500">

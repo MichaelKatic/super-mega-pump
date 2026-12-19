@@ -15,6 +15,7 @@ import {
   Layers,
   Loader2,
   PauseCircle,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -100,6 +101,7 @@ export const Sidebar: React.FC = memo(() => {
     addProject,
     createSession,
     toggleStarSession,
+    renameSession,
     deleteSession,
     moveAndReorderSession,
     createFolder,
@@ -131,6 +133,7 @@ export const Sidebar: React.FC = memo(() => {
       addProject: s.addProject,
       createSession: s.createSession,
       toggleStarSession: s.toggleStarSession,
+      renameSession: s.renameSession,
       deleteSession: s.deleteSession,
       moveAndReorderSession: s.moveAndReorderSession,
       createFolder: s.createFolder,
@@ -209,6 +212,8 @@ export const Sidebar: React.FC = memo(() => {
   // Explicit expand state per project; falls back to "is active" when unset.
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [dragSessionId, setDragSessionId] = useState<string | null>(null);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renamingSessionTitle, setRenamingSessionTitle] = useState("");
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
 
   const handleSearch = async (q: string) => {
@@ -433,10 +438,19 @@ export const Sidebar: React.FC = memo(() => {
         ? sideChatsByParentId.get(session.id) ?? []
         : [];
 
+    const isRenaming = renamingSessionId === session.id;
+    const commitRename = () => {
+      const trimmed = renamingSessionTitle.trim();
+      setRenamingSessionId(null);
+      if (trimmed && trimmed !== session.title) {
+        void renameSession(session.id, trimmed);
+      }
+    };
+
     const row = (
       <div
         key={session.id}
-        draggable
+        draggable={!isRenaming}
         onDragStart={() => setDragSessionId(session.id)}
         onDragEnd={() => {
           setDragSessionId(null);
@@ -452,20 +466,22 @@ export const Sidebar: React.FC = memo(() => {
           e.stopPropagation();
           void handleDropOnSession(session, siblingList);
         }}
-        onClick={() =>
+        onClick={() => {
+          if (isRenaming) return;
           void (async () => {
             markSessionRead(session.id);
             await ensureProjectActive(session.projectId);
             await selectSession(session.id, { pin: false });
-          })()
-        }
-        onDoubleClick={() =>
+          })();
+        }}
+        onDoubleClick={() => {
+          if (isRenaming) return;
           void (async () => {
             markSessionRead(session.id);
             await ensureProjectActive(session.projectId);
             await selectSession(session.id, { pin: true });
-          })()
-        }
+          })();
+        }}
         className={`group flex cursor-pointer items-start justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
           isDropTarget
             ? "border-t-2 border-cyan-400 bg-slate-800/60"
@@ -480,7 +496,28 @@ export const Sidebar: React.FC = memo(() => {
               <GitBranch className="h-3 w-3 shrink-0 text-violet-400" />
             )}
             <OriginIcon origin={session.originTool} />
-            <span className="truncate text-xs font-medium">{session.title}</span>
+            {isRenaming ? (
+              <input
+                autoFocus
+                value={renamingSessionTitle}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setRenamingSessionTitle(e.target.value)}
+                onBlur={commitRename}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitRename();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setRenamingSessionId(null);
+                  }
+                }}
+                className="min-w-0 flex-1 rounded border border-cyan-500/60 bg-[#090b10] px-1.5 py-0.5 text-xs font-medium text-white outline-none"
+              />
+            ) : (
+              <span className="truncate text-xs font-medium">{session.title}</span>
+            )}
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
             <StatusBadge status={session.status} />
@@ -489,6 +526,18 @@ export const Sidebar: React.FC = memo(() => {
         </div>
 
         <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setRenamingSessionId(session.id);
+              setRenamingSessionTitle(session.title);
+            }}
+            title="Rename conversation"
+            className="rounded p-0.5 text-slate-600 opacity-0 transition hover:text-cyan-300 group-hover:opacity-100"
+          >
+            <Pencil className="h-3 w-3" />
+          </button>
           <button
             type="button"
             onClick={(e) => {
