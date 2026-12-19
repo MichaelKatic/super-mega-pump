@@ -44,12 +44,29 @@ internal static class SuperMegaPumpLauncher
                 ".super-mega-pump"
             );
             Directory.CreateDirectory(pumpHome);
-            string logPath = Path.Combine(pumpHome, "launcher.log");
+
+            // Use a per-launch log file so a handle held by a previous instance
+            // can never block cmd.exe redirection from starting Super Mega Pump.
+            try
+            {
+                string[] oldLogs = Directory.GetFiles(pumpHome, "launcher-*.log");
+                Array.Sort(oldLogs, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < oldLogs.Length - 4; i++)
+                {
+                    try { File.Delete(oldLogs[i]); } catch { }
+                }
+            }
+            catch { }
+
+            string logPath = Path.Combine(
+                pumpHome,
+                "launcher-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log"
+            );
 
             var psi = new ProcessStartInfo
             {
                 FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
-                Arguments = "/c \"\"" + pnpmCmd + "\" --filter @pump/desktop start >> \"" + logPath + "\" 2>&1\"",
+                Arguments = "/c \"\"" + pnpmCmd + "\" --filter @pump/desktop start > \"" + logPath + "\" 2>&1\"",
                 WorkingDirectory = projectRoot,
                 UseShellExecute = false,
                 CreateNoWindow = true,

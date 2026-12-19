@@ -93,9 +93,19 @@ export const TopToolbar: React.FC = memo(() => {
       return;
     }
     let cancelled = false;
-    void desktop.getRelaunchStatus().then((status) => {
-      if (!cancelled) setRelaunchStatus(status);
-    });
+    void desktop
+      .getRelaunchStatus()
+      .then((status) => {
+        if (!cancelled) setRelaunchStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRelaunchStatus({
+            needed: true,
+            reason: "Desktop main process updated — relaunch required",
+          });
+        }
+      });
     const unsub = desktop.onRelaunchStatus?.((status) => {
       if (!cancelled) setRelaunchStatus(status);
     });
