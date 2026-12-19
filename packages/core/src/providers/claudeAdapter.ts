@@ -243,13 +243,17 @@ export function parseClaudeStreamLine(
         },
       });
     } else {
+      const descParts = [
+        typeof req.description === "string" ? req.description.trim() : "",
+        typeof req.decision_reason === "string" ? req.decision_reason.trim() : "",
+      ].filter(Boolean);
       out.push({
         type: "event",
         eventType: "approval_request",
         payload: {
           requestId,
           toolName,
-          description: `Approve ${toolName}?`,
+          description: descParts.length > 0 ? descParts.join(" — ") : `Approve ${toolName}?`,
           input,
         },
       });
@@ -402,8 +406,8 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       "stream-json",
       "--include-partial-messages",
       "--verbose",
-      "--permission-prompts",
-      "host",
+      "--permission-prompt-tool",
+      "stdio",
     ];
 
     if (options.permissionMode) {
@@ -466,6 +470,10 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
 
     let interrupted = false;
     let exited = false;
+    const pendingControlInputs = new Map<
+      string,
+      { toolName: string; input: Record<string, unknown>; question?: string }
+    >();
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on("line", (line) => {
@@ -477,6 +485,30 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
             options.callbacks.onExternalSessionId(sid);
           }
         } else if (item.eventType) {
+          if (item.eventType === "approval_request") {
+            const reqId = String(item.payload.requestId ?? "");
+            if (reqId) {
+              pendingControlInputs.set(reqId, {
+                toolName: String(item.payload.toolName ?? "tool"),
+                input:
+                  item.payload.input && typeof item.payload.input === "object"
+                    ? (item.payload.input as Record<string, unknown>)
+                    : {},
+              });
+            }
+          } else if (item.eventType === "question_prompt") {
+            const promptId = String(item.payload.promptId ?? "");
+            if (promptId) {
+              pendingControlInputs.set(promptId, {
+                toolName: "AskUserQuestion",
+                input: {},
+                question:
+                  typeof item.payload.question === "string"
+                    ? item.payload.question
+                    : undefined,
+              });
+            }
+          }
           options.callbacks.onEvent(item.eventType, item.payload);
           if (item.eventType === "session_completed" && !child.stdin.destroyed) {
             child.stdin.end();
@@ -523,6 +555,21 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     return {
       respondControlRequest(requestId, payload) {
         if (child.killed || child.stdin.destroyed) return;
+        const pending = pendingControlInputs.get(requestId);
+        pendingControlInputs.delete(requestId);
+
+        let updatedInput: Record<string, unknown>;
+        if (payload.updatedInput) {
+          updatedInput = payload.updatedInput;
+        } else if (pending?.toolName === "AskUserQuestion") {
+          const answerText = payload.responseText ?? "";
+          updatedInput = pending.question
+            ? { ...pending.input, answers: { [pending.question]: answerText } }
+            : { ...pending.input, answer: answerText };
+        } else {
+          updatedInput = pending?.input ?? {};
+        }
+
         const responseMsg = payload.approved
           ? {
               type: "control_response",
@@ -531,11 +578,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
                 request_id: requestId,
                 response: {
                   behavior: "allow",
-                  updatedInput:
-                    payload.updatedInput ??
-                    (payload.responseText
-                      ? { answer: payload.responseText }
-                      : {}),
+                  updatedInput,
                 },
               },
             }

@@ -740,46 +740,59 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   } else if (repoRoot) {
     const winExe = path.join(repoRoot, "SuperMegaPump.exe");
     if (process.platform === "win32" && fs.existsSync(winExe)) {
-      // Wait briefly so this Electron + Forge Vite server release port 5197 & single-instance lock first
-      const escapedExe = winExe.replace(/'/g, "''");
-      const escapedRoot = repoRoot.replace(/'/g, "''");
-      spawn(
+      // Spawn via WMI Win32_Process.Create so the relaunched process runs under WmiPrvSE.exe,
+      // completely outside Electron / Electron Forge's process tree and Job Object.
+      const cmdLine = `"${winExe}" --delay 1800`;
+      const psScript = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}'; CurrentDirectory = '${repoRoot.replace(/'/g, "''")}' }; Write-Output $r.ReturnValue`;
+      const psExe = path.join(
+        process.env.SystemRoot || "C:\\Windows",
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
         "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-WindowStyle",
-          "Hidden",
-          "-Command",
-          `Start-Sleep -Milliseconds 1200; Start-Process -FilePath '${escapedExe}' -WorkingDirectory '${escapedRoot}'`,
-        ],
-        {
-          cwd: repoRoot,
-          env: cleanEnv,
-          detached: true,
-          stdio: "ignore",
-          windowsHide: true,
-        },
-      ).unref();
+      );
+      await new Promise<void>((resolve) => {
+        const proc = spawn(
+          psExe,
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+          { cwd: repoRoot, env: cleanEnv, stdio: "ignore", windowsHide: true },
+        );
+        const timer = setTimeout(resolve, 2500);
+        proc.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        proc.once("error", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     } else if (process.platform === "win32") {
-      spawn(
+      const cmdLine = `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Sleep -Milliseconds 1800; Set-Location '${repoRoot.replace(/'/g, "''")}'; pnpm --filter @pump/desktop start"`;
+      const psScript = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}'; CurrentDirectory = '${repoRoot.replace(/'/g, "''")}' }; Write-Output $r.ReturnValue`;
+      const psExe = path.join(
+        process.env.SystemRoot || "C:\\Windows",
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
         "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-WindowStyle",
-          "Hidden",
-          "-Command",
-          `Start-Sleep -Milliseconds 1200; Set-Location '${repoRoot.replace(/'/g, "''")}'; pnpm --filter @pump/desktop start`,
-        ],
-        {
-          cwd: repoRoot,
-          env: cleanEnv,
-          detached: true,
-          stdio: "ignore",
-          windowsHide: true,
-        },
-      ).unref();
+      );
+      await new Promise<void>((resolve) => {
+        const proc = spawn(
+          psExe,
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+          { cwd: repoRoot, env: cleanEnv, stdio: "ignore", windowsHide: true },
+        );
+        const timer = setTimeout(resolve, 2500);
+        proc.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        proc.once("error", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     } else {
       spawn(
         "sh",

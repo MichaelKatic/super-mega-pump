@@ -38,6 +38,7 @@ import type {
   ProviderId,
 } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { MarkdownMessage } from "./MarkdownMessage.js";
 import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
 
 const EMPTY_EVENTS: JournalEvent[] = [];
@@ -190,8 +191,23 @@ type DisplayItem =
     }
   | ToolDisplayItem
   | { kind: "tool_group"; key: string; tools: ToolDisplayItem[] }
-  | { kind: "question"; key: string; promptId: string; question: string; options: Array<{ label: string; description?: string }> }
-  | { kind: "approval"; key: string; requestId: string; toolName: string; description: string; input: unknown }
+  | {
+      kind: "question";
+      key: string;
+      promptId: string;
+      question: string;
+      options: Array<{ label: string; description?: string }>;
+      resolution?: { approved: boolean; text: string };
+    }
+  | {
+      kind: "approval";
+      key: string;
+      requestId: string;
+      toolName: string;
+      description: string;
+      input: unknown;
+      resolution?: { approved: boolean; text: string };
+    }
   | { kind: "error"; key: string; message: string };
 
 function groupConsecutiveTools(items: DisplayItem[]): DisplayItem[] {
@@ -247,8 +263,26 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
   for (const ev of events) {
     const p = ev.payload;
     switch (ev.type) {
-      case "user_message":
+      case "user_message": {
         flushStream(`u-${ev.seq}`);
+        const inResponseTo =
+          typeof p.inResponseTo === "string" && p.inResponseTo ? p.inResponseTo : null;
+        if (inResponseTo) {
+          const matched = [...items]
+            .reverse()
+            .find(
+              (x) =>
+                (x.kind === "approval" && x.requestId === inResponseTo) ||
+                (x.kind === "question" && x.promptId === inResponseTo),
+            );
+          if (matched && (matched.kind === "approval" || matched.kind === "question")) {
+            matched.resolution = {
+              approved: p.approved !== false,
+              text: String(p.text ?? ""),
+            };
+            break;
+          }
+        }
         items.push({
           kind: "user",
           key: `ev-${ev.seq}`,
@@ -259,6 +293,7 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
             : undefined,
         });
         break;
+      }
 
       case "text_delta":
         streamingText += String(p.text ?? "");
@@ -898,9 +933,7 @@ const MessageItemRow: React.FC<{
               </div>
             </details>
           )}
-          <div className="whitespace-pre-wrap text-sm leading-relaxed text-slate-200">
-            {item.text}
-          </div>
+          <MarkdownMessage text={item.text} />
           {onStartSideChat && item.text.trim() && (
             <div>
               <button
@@ -933,80 +966,124 @@ const MessageItemRow: React.FC<{
   if (item.kind === "question") {
     return (
       <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
-        <div className="text-xs font-semibold text-amber-300">
-          Agent Question
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-amber-300">
+            Agent Question
+          </div>
+          {item.resolution && (
+            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+              Answered: {item.resolution.text}
+            </span>
+          )}
         </div>
         <p className="mt-1 text-sm text-slate-100">{item.question}</p>
-        {item.options.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-2">
-            {item.options.map((opt) => (
+        {!item.resolution && (
+          <>
+            {item.options.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {item.options.map((opt) => (
+                  <button
+                    key={opt.label}
+                    onClick={() => void respondInput(item.promptId, opt.label, true)}
+                    className="rounded-md border border-amber-500/40 bg-[#0d1117] px-3 py-1.5 text-xs text-slate-100 hover:bg-amber-500/15"
+                  >
+                    <div className="font-medium">{opt.label}</div>
+                    {opt.description && (
+                      <div className="text-[10px] text-slate-400">
+                        {opt.description}
+                      </div>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="mt-3 flex gap-2">
+              <input
+                type="text"
+                value={customAnswer}
+                onChange={(e) => setCustomAnswer(e.target.value)}
+                placeholder="Or type a custom answer..."
+                className="flex-1 rounded-md border bg-[#090b10] px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
+              />
               <button
-                key={opt.label}
-                onClick={() => void respondInput(item.promptId, opt.label, true)}
-                className="rounded-md border border-amber-500/40 bg-[#0d1117] px-3 py-1.5 text-xs text-slate-100 hover:bg-amber-500/15"
+                onClick={async () => {
+                  if (!customAnswer.trim()) return;
+                  const ans = customAnswer.trim();
+                  setCustomAnswer("");
+                  await respondInput(item.promptId, ans, true);
+                }}
+                className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
               >
-                <div className="font-medium">{opt.label}</div>
-                {opt.description && (
-                  <div className="text-[10px] text-slate-400">
-                    {opt.description}
-                  </div>
-                )}
+                Reply
               </button>
-            ))}
-          </div>
+            </div>
+          </>
         )}
-        <div className="mt-3 flex gap-2">
-          <input
-            type="text"
-            value={customAnswer}
-            onChange={(e) => setCustomAnswer(e.target.value)}
-            placeholder="Or type a custom answer..."
-            className="flex-1 rounded-md border bg-[#090b10] px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
-          />
-          <button
-            onClick={async () => {
-              if (!customAnswer.trim()) return;
-              const ans = customAnswer.trim();
-              setCustomAnswer("");
-              await respondInput(item.promptId, ans, true);
-            }}
-            className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
-          >
-            Reply
-          </button>
-        </div>
       </div>
     );
   }
 
   if (item.kind === "approval") {
+    const inputObj =
+      item.input && typeof item.input === "object"
+        ? (item.input as Record<string, unknown>)
+        : null;
+    const commandStr =
+      typeof inputObj?.command === "string" ? inputObj.command : null;
     return (
-      <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4">
-        <div className="flex items-center justify-between">
+      <div
+        className={`rounded-xl border p-4 ${
+          item.resolution
+            ? item.resolution.approved
+              ? "border-emerald-500/25 bg-emerald-500/5"
+              : "border-rose-500/25 bg-rose-500/5"
+            : "border-cyan-500/30 bg-cyan-500/5"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-cyan-300">
             Permission Request · {item.toolName}
           </span>
+          {item.resolution && (
+            <span
+              className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                item.resolution.approved
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "bg-rose-500/15 text-rose-300"
+              }`}
+            >
+              {item.resolution.approved ? "Approved" : "Denied"}
+            </span>
+          )}
         </div>
         <p className="mt-1 text-xs text-slate-200">{item.description}</p>
-        <pre className="mt-2 max-h-32 overflow-auto rounded border bg-[#090b10] p-2 font-mono text-[11px] text-slate-300">
-          {JSON.stringify(item.input, null, 2)}
-        </pre>
-        <div className="mt-3 flex gap-2">
-          <button
-            onClick={() => void respondInput(item.requestId, "Approved", true)}
-            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
-          >
-            <Check className="h-3.5 w-3.5" />
-            Approve
-          </button>
-          <button
-            onClick={() => void respondInput(item.requestId, "Denied by user", false)}
-            className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
-          >
-            <X className="h-3.5 w-3.5" />
-            Deny
-          </button>
-        </div>
+        {commandStr ? (
+          <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap rounded border border-slate-800 bg-[#090b10] px-2.5 py-2 font-mono text-xs text-cyan-200">
+            $ {commandStr}
+          </pre>
+        ) : (
+          <pre className="mt-2 max-h-32 overflow-auto rounded border border-slate-800 bg-[#090b10] p-2 font-mono text-[11px] text-slate-300">
+            {JSON.stringify(item.input, null, 2)}
+          </pre>
+        )}
+        {!item.resolution && (
+          <div className="mt-3 flex gap-2">
+            <button
+              onClick={() => void respondInput(item.requestId, "Approved", true)}
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Approve
+            </button>
+            <button
+              onClick={() => void respondInput(item.requestId, "Denied by user", false)}
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+              Deny
+            </button>
+          </div>
+        )}
       </div>
     );
   }

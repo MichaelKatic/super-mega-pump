@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Windows.Forms;
 
 internal static class SuperMegaPumpLauncher
@@ -10,6 +11,21 @@ internal static class SuperMegaPumpLauncher
     {
         try
         {
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (string.Equals(args[i], "--delay", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int delayMs;
+                        if (int.TryParse(args[i + 1], out delayMs) && delayMs > 0 && delayMs <= 15000)
+                        {
+                            Thread.Sleep(delayMs);
+                        }
+                        break;
+                    }
+                }
+            }
             string exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(
                 Path.DirectorySeparatorChar,
                 Path.AltDirectorySeparatorChar
