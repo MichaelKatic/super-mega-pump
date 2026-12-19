@@ -30,28 +30,14 @@ const TAB_PREFS_KEY = "smp-workspace-tab-prefs-v1";
 
 function loadTabPrefs(): WorkspaceTabPrefs {
   try {
-    if (typeof window === "undefined") {
+    if (typeof window === "undefined" || !window.localStorage) {
       return { layout: "stacked", size: "small", activeProjectOnly: false };
     }
-    let parsed: Partial<WorkspaceTabPrefs> | null = null;
-    const bridge = (
-      window as unknown as {
-        pumpDesktop?: { readUiPrefSync?: (key: string) => unknown };
-      }
-    ).pumpDesktop;
-    if (bridge?.readUiPrefSync) {
-      const fromFile = bridge.readUiPrefSync(TAB_PREFS_KEY);
-      if (fromFile && typeof fromFile === "object") {
-        parsed = fromFile as Partial<WorkspaceTabPrefs>;
-      }
-    }
-    if (!parsed && window.localStorage) {
-      const raw = window.localStorage.getItem(TAB_PREFS_KEY);
-      if (raw) parsed = JSON.parse(raw) as Partial<WorkspaceTabPrefs>;
-    }
-    if (!parsed) {
+    const raw = window.localStorage.getItem(TAB_PREFS_KEY);
+    if (!raw) {
       return { layout: "stacked", size: "small", activeProjectOnly: false };
     }
+    const parsed = JSON.parse(raw) as Partial<WorkspaceTabPrefs>;
     return {
       layout: parsed.layout === "scrolled" ? "scrolled" : "stacked",
       size: parsed.size === "big" ? "big" : "small",
@@ -67,10 +53,14 @@ function saveTabPrefs(prefs: WorkspaceTabPrefs): void {
     if (typeof window === "undefined") return;
     const bridge = (
       window as unknown as {
-        pumpDesktop?: { writeUiPref?: (key: string, value: unknown) => void };
+        pumpDesktop?: {
+          writeUiPref?: (key: string, value: unknown) => Promise<unknown> | void;
+        };
       }
     ).pumpDesktop;
-    bridge?.writeUiPref?.(TAB_PREFS_KEY, prefs);
+    void Promise.resolve(bridge?.writeUiPref?.(TAB_PREFS_KEY, prefs)).catch(
+      () => {},
+    );
     window.localStorage?.setItem(TAB_PREFS_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage errors
@@ -108,6 +98,31 @@ export const WorkspaceTabs: React.FC = memo(() => {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const bridge = (
+      window as unknown as {
+        pumpDesktop?: { readUiPref?: (key: string) => Promise<unknown> };
+      }
+    ).pumpDesktop;
+    if (!bridge?.readUiPref) return;
+    let cancelled = false;
+    void bridge
+      .readUiPref(TAB_PREFS_KEY)
+      .then((fromFile) => {
+        if (cancelled || !fromFile || typeof fromFile !== "object") return;
+        const parsed = fromFile as Partial<WorkspaceTabPrefs>;
+        setPrefs({
+          layout: parsed.layout === "scrolled" ? "scrolled" : "stacked",
+          size: parsed.size === "big" ? "big" : "small",
+          activeProjectOnly: Boolean(parsed.activeProjectOnly),
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const updatePrefs = (patch: Partial<WorkspaceTabPrefs>) => {
     setPrefs((prev) => {

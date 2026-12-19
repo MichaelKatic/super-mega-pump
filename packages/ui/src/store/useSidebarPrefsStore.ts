@@ -19,56 +19,51 @@ interface PersistedSidebarPrefs {
 const STORAGE_KEY = "smp-sidebar-prefs-v1";
 
 function getDesktopPrefsBridge(): {
-  readUiPrefSync?: (key: string) => unknown;
-  writeUiPref?: (key: string, value: unknown) => void;
+  readUiPref?: (key: string) => Promise<unknown>;
+  writeUiPref?: (key: string, value: unknown) => Promise<unknown> | void;
 } | null {
   if (typeof window === "undefined") return null;
   return (
     (window as unknown as {
       pumpDesktop?: {
-        readUiPrefSync?: (key: string) => unknown;
-        writeUiPref?: (key: string, value: unknown) => void;
+        readUiPref?: (key: string) => Promise<unknown>;
+        writeUiPref?: (key: string, value: unknown) => Promise<unknown> | void;
       };
     }).pumpDesktop ?? null
   );
 }
 
+function normalizePrefs(
+  parsed: Partial<PersistedSidebarPrefs>,
+): PersistedSidebarPrefs {
+  return {
+    sidebarTab: parsed.sidebarTab === "activity" ? "activity" : "projects",
+    projectGroups: Array.isArray(parsed.projectGroups)
+      ? parsed.projectGroups
+      : [],
+    projectGroupByProjectId:
+      parsed.projectGroupByProjectId &&
+      typeof parsed.projectGroupByProjectId === "object"
+        ? parsed.projectGroupByProjectId
+        : {},
+    unreadSessionIds:
+      parsed.unreadSessionIds && typeof parsed.unreadSessionIds === "object"
+        ? parsed.unreadSessionIds
+        : {},
+    activityCategoryLimit:
+      typeof parsed.activityCategoryLimit === "number" &&
+      parsed.activityCategoryLimit >= 1
+        ? parsed.activityCategoryLimit
+        : 5,
+  };
+}
+
 function loadPrefs(): PersistedSidebarPrefs | null {
   try {
-    if (typeof window === "undefined") return null;
-    let parsed: Partial<PersistedSidebarPrefs> | null = null;
-    const bridge = getDesktopPrefsBridge();
-    if (bridge?.readUiPrefSync) {
-      const fromFile = bridge.readUiPrefSync(STORAGE_KEY);
-      if (fromFile && typeof fromFile === "object") {
-        parsed = fromFile as Partial<PersistedSidebarPrefs>;
-      }
-    }
-    if (!parsed && window.localStorage) {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) parsed = JSON.parse(raw) as Partial<PersistedSidebarPrefs>;
-    }
-    if (!parsed) return null;
-    return {
-      sidebarTab: parsed.sidebarTab === "activity" ? "activity" : "projects",
-      projectGroups: Array.isArray(parsed.projectGroups)
-        ? parsed.projectGroups
-        : [],
-      projectGroupByProjectId:
-        parsed.projectGroupByProjectId &&
-        typeof parsed.projectGroupByProjectId === "object"
-          ? parsed.projectGroupByProjectId
-          : {},
-      unreadSessionIds:
-        parsed.unreadSessionIds && typeof parsed.unreadSessionIds === "object"
-          ? parsed.unreadSessionIds
-          : {},
-      activityCategoryLimit:
-        typeof parsed.activityCategoryLimit === "number" &&
-        parsed.activityCategoryLimit >= 1
-          ? parsed.activityCategoryLimit
-          : 5,
-    };
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    return normalizePrefs(JSON.parse(raw) as Partial<PersistedSidebarPrefs>);
   } catch {
     return null;
   }
@@ -82,7 +77,9 @@ function savePrefs(prefs: PersistedSidebarPrefs): void {
   pendingPrefsTimer = setTimeout(() => {
     pendingPrefsTimer = null;
     try {
-      getDesktopPrefsBridge()?.writeUiPref?.(STORAGE_KEY, prefs);
+      void Promise.resolve(
+        getDesktopPrefsBridge()?.writeUiPref?.(STORAGE_KEY, prefs),
+      ).catch(() => {});
     } catch {
       // ignore desktop bridge errors
     }
@@ -212,3 +209,28 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
     },
   };
 });
+
+// Asynchronously hydrate from disk-backed ~/.super-mega-pump/ui-prefs.json (never blocks renderer)
+if (typeof window !== "undefined") {
+  const bridge = getDesktopPrefsBridge();
+  if (bridge?.readUiPref) {
+    void bridge
+      .readUiPref(STORAGE_KEY)
+      .then((fromFile) => {
+        if (fromFile && typeof fromFile === "object") {
+          const normalized = normalizePrefs(
+            fromFile as Partial<PersistedSidebarPrefs>,
+          );
+          useSidebarPrefsStore.setState(normalized);
+          try {
+            window.localStorage?.setItem(STORAGE_KEY, JSON.stringify(normalized));
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {
+        // Older Electron main process without pump:readUiPref handler — fall back safely to localStorage
+      });
+  }
+}

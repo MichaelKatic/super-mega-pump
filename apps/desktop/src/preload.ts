@@ -59,11 +59,13 @@ const desktopApi = {
   relaunchApp(): Promise<{ ok: boolean }> {
     return ipcRenderer.invoke("pump:relaunch") as Promise<{ ok: boolean }>;
   },
-  readUiPrefSync(key: string): unknown {
-    return ipcRenderer.sendSync("pump:readUiPrefSync", key);
+  readUiPref(key: string): Promise<unknown> {
+    return ipcRenderer.invoke("pump:readUiPref", key);
   },
-  writeUiPref(key: string, value: unknown): void {
-    ipcRenderer.send("pump:writeUiPref", key, value);
+  writeUiPref(key: string, value: unknown): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("pump:writeUiPref", key, value) as Promise<{
+      ok: boolean;
+    }>;
   },
   startNativeSpeech(): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke("pump:speechStart") as Promise<{

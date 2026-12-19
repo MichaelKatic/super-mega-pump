@@ -761,14 +761,13 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   return { ok: true };
 }
 
-  ipcMain.on("pump:readUiPrefSync", (event, key: string) => {
+  ipcMain.handle("pump:readUiPref", (_event, key: string) => {
     const all = readAllUiPrefs();
-    event.returnValue = Object.prototype.hasOwnProperty.call(all, key)
-      ? all[key]
-      : null;
+    return Object.prototype.hasOwnProperty.call(all, key) ? all[key] : null;
   });
-  ipcMain.on("pump:writeUiPref", (_event, key: string, value: unknown) => {
+  ipcMain.handle("pump:writeUiPref", (_event, key: string, value: unknown) => {
     writeUiPrefKey(key, value);
+    return { ok: true };
   });
 
   ipcMain.handle("pump:getRelaunchStatus", () => getRelaunchStatus());
