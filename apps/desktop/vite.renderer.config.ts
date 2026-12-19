@@ -15,6 +15,8 @@ export default defineConfig({
     },
   },
   server: {
+    port: 5197,
+    strictPort: true,
     fs: {
       allow: [path.resolve(__dirname, "../..")],
     },
