@@ -507,6 +507,7 @@ export async function startPumpDaemon(options?: {
           p.prompt,
           p.permissionMode,
           p.modelId,
+          p.images,
         )) as DaemonMethodMap[M]["result"];
       }
 

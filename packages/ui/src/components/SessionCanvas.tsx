@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ChatImageAttachment,
   JournalEvent,
   ModelCatalogEntry,
   OriginTool,
@@ -38,8 +39,29 @@ import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
 const EMPTY_EVENTS: JournalEvent[] = [];
 const INITIAL_VISIBLE_MESSAGES = 60;
 
+interface AttachedImageDraft {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  base64: string;
+}
+
+interface MessageImageView {
+  name: string;
+  mimeType?: string;
+  dataUrl?: string;
+  savedPath?: string;
+}
+
 type DisplayItem =
-  | { kind: "user"; key: string; seq?: number; text: string }
+  | {
+      kind: "user";
+      key: string;
+      seq?: number;
+      text: string;
+      images?: MessageImageView[];
+    }
   | {
       kind: "assistant";
       key: string;
@@ -88,6 +110,9 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
           key: `ev-${ev.seq}`,
           seq: ev.seq,
           text: String(p.text ?? ""),
+          images: Array.isArray(p.images)
+            ? (p.images as MessageImageView[])
+            : undefined,
         });
         break;
 
@@ -499,7 +524,34 @@ const MessageItemRow: React.FC<{
       <div className="group flex flex-col items-end gap-1">
         <div className="flex max-w-2xl items-start gap-2.5 rounded-xl bg-cyan-600/20 px-4 py-2.5 text-sm text-slate-100 ring-1 ring-cyan-500/30">
           <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
-          <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+          <div className="min-w-0 space-y-2">
+            {item.images && item.images.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {item.images.map((img, idx) => (
+                  <div
+                    key={`${img.name}-${idx}`}
+                    className="overflow-hidden rounded-lg border border-cyan-500/30 bg-[#090b10]"
+                    title={img.savedPath || img.name}
+                  >
+                    {img.dataUrl ? (
+                      <img
+                        src={img.dataUrl}
+                        alt={img.name}
+                        className="max-h-48 max-w-[260px] object-contain"
+                      />
+                    ) : (
+                      <div className="px-2.5 py-1.5 font-mono text-[11px] text-cyan-200">
+                        {img.name}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {item.text && (
+              <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+            )}
+          </div>
         </div>
         {onStartSideChat && (
           <button
@@ -721,6 +773,7 @@ export const SessionCanvas: React.FC = memo(() => {
   );
 
   const [draft, setDraft] = useState("");
+  const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>("auto");
   const [permissionMode, setPermissionMode] = useState<
     "acceptEdits" | "auto" | "manual" | "plan"
@@ -841,11 +894,58 @@ export const SessionCanvas: React.FC = memo(() => {
     return entry?.displayName;
   }, [taskRules, modelCatalog]);
 
+  const addImageFiles = useCallback((files: File[]) => {
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) continue;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === "string" ? reader.result : "";
+        const commaIdx = dataUrl.indexOf(",");
+        if (!dataUrl || commaIdx < 0) return;
+        const base64 = dataUrl.slice(commaIdx + 1);
+        setAttachedImages((prev) => [
+          ...prev,
+          {
+            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name || `pasted-image.${file.type.split("/")[1] || "png"}`,
+            mimeType: file.type || "image/png",
+            dataUrl,
+            base64,
+          },
+        ]);
+      };
+      reader.readAsDataURL(file);
+    }
+  }, []);
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const imageFiles = items
+        .filter((it) => it.type.startsWith("image/"))
+        .map((it) => it.getAsFile())
+        .filter((f): f is File => f !== null);
+      if (imageFiles.length === 0) return;
+      const hasPlainText = Boolean(e.clipboardData?.getData("text/plain"));
+      if (!hasPlainText) {
+        e.preventDefault();
+      }
+      addImageFiles(imageFiles);
+    },
+    [addImageFiles],
+  );
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = draft.trim();
-    if (!text) return;
+    const imagesToSend: ChatImageAttachment[] = attachedImages.map((img) => ({
+      name: img.name,
+      mimeType: img.mimeType,
+      base64: img.base64,
+    }));
+    if (!text && imagesToSend.length === 0) return;
     setDraft("");
+    setAttachedImages([]);
 
     if (!activeSession && activeProject) {
       const overrideEntry =
@@ -862,6 +962,7 @@ export const SessionCanvas: React.FC = memo(() => {
       text,
       permissionMode,
       selectedModelId === "auto" ? undefined : selectedModelId,
+      imagesToSend.length > 0 ? imagesToSend : undefined,
     );
     setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
   };
@@ -1125,11 +1226,57 @@ export const SessionCanvas: React.FC = memo(() => {
           onSubmit={(e) => void handleSend(e)}
           className="shrink-0 border-t bg-[#0d1117] p-3"
         >
-          <div className="rounded-xl border bg-[#090b10] p-2.5 focus-within:border-cyan-500/60">
+          <div
+            onDragOver={(e) => {
+              if (Array.from(e.dataTransfer.types).includes("Files")) {
+                e.preventDefault();
+              }
+            }}
+            onDrop={(e) => {
+              const files = Array.from(e.dataTransfer.files ?? []).filter((f) =>
+                f.type.startsWith("image/"),
+              );
+              if (files.length > 0) {
+                e.preventDefault();
+                addImageFiles(files);
+              }
+            }}
+            className="rounded-xl border bg-[#090b10] p-2.5 focus-within:border-cyan-500/60"
+          >
+            {attachedImages.length > 0 && (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {attachedImages.map((img) => (
+                  <div
+                    key={img.id}
+                    className="group relative overflow-hidden rounded-lg border border-slate-700/80 bg-[#0d1117]"
+                    title={img.name}
+                  >
+                    <img
+                      src={img.dataUrl}
+                      alt={img.name}
+                      className="h-16 w-16 object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachedImages((prev) =>
+                          prev.filter((x) => x.id !== img.id),
+                        )
+                      }
+                      title="Remove image"
+                      className="absolute right-1 top-1 rounded-full bg-black/75 p-0.5 text-slate-200 opacity-0 transition hover:bg-rose-600 hover:text-white group-hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <textarea
               rows={3}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
+              onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
@@ -1139,7 +1286,7 @@ export const SessionCanvas: React.FC = memo(() => {
               placeholder={
                 activeSession?.status === "running"
                   ? "Queue a follow-up message..."
-                  : "Ask Claude Code to build, refactor, or review..."
+                  : "Ask anything..."
               }
               className="w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
@@ -1218,7 +1365,7 @@ export const SessionCanvas: React.FC = memo(() => {
                 </button>
                 <button
                   type="submit"
-                  disabled={!draft.trim()}
+                  disabled={!draft.trim() && attachedImages.length === 0}
                   className="inline-flex items-center gap-1.5 rounded-md bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-cyan-500 disabled:opacity-40"
                 >
                   <Send className="h-3.5 w-3.5" />

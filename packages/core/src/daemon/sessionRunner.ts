@@ -1,4 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
+  ChatImageAttachment,
   JournalEvent,
   ProjectAiNotesState,
   ProviderCliStatus,
@@ -84,6 +88,7 @@ export class SessionRunner {
     prompt: string,
     permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
     modelOverrideId?: string,
+    images?: ChatImageAttachment[],
   ): Promise<Session> {
     if (this.draining) {
       throw new Error("Daemon is draining for update. Resume after restart.");
@@ -178,15 +183,68 @@ export class SessionRunner {
       }
     }
 
+    // Save pasted images to disk so AI CLIs can inspect them and UI can render thumbnails
+    const savedImages: Array<{
+      name: string;
+      mimeType: string;
+      savedPath: string;
+      dataUrl: string;
+    }> = [];
+    if (images && images.length > 0) {
+      const pumpHome =
+        process.env.PUMP_HOME_DIR ?? path.join(os.homedir(), ".super-mega-pump");
+      const attachDir = path.join(pumpHome, "attachments", sessionId);
+      fs.mkdirSync(attachDir, { recursive: true });
+      const ts = Date.now();
+      images.forEach((img, idx) => {
+        if (!img.base64) return;
+        const mime = img.mimeType || "image/png";
+        const ext = mime.includes("jpeg") || mime.includes("jpg")
+          ? "jpg"
+          : mime.includes("webp")
+            ? "webp"
+            : mime.includes("gif")
+              ? "gif"
+              : "png";
+        const fileName = `paste-${ts}-${idx + 1}.${ext}`;
+        const savedPath = path.join(attachDir, fileName);
+        const buf = Buffer.from(img.base64, "base64");
+        fs.writeFileSync(savedPath, buf);
+        savedImages.push({
+          name: img.name || fileName,
+          mimeType: mime,
+          savedPath,
+          dataUrl:
+            buf.length <= 2 * 1024 * 1024
+              ? `data:${mime};base64,${img.base64}`
+              : "",
+        });
+      });
+    }
+
+    const effectivePrompt =
+      savedImages.length > 0
+        ? [
+            prompt.trim(),
+            ...savedImages.map((img) => `[Attached image: ${img.savedPath}]`),
+          ]
+            .filter(Boolean)
+            .join("\n\n")
+        : prompt;
+
     // Update title on first real prompt if still default
     const isDefaultTitle =
       session.title === "New Session" || session.title.startsWith("External ");
     const nextTitle = isDefaultTitle
-      ? prompt.slice(0, 72).replace(/\s+/g, " ").trim() || session.title
+      ? (prompt.trim() || (savedImages[0]?.name ? `Image: ${savedImages[0].name}` : session.title))
+          .slice(0, 72)
+          .replace(/\s+/g, " ")
+          .trim() || session.title
       : session.title;
 
     const userEvent = this.store.appendEvent(sessionId, "user_message", {
       text: prompt,
+      ...(savedImages.length > 0 ? { images: savedImages } : {}),
     });
     this.emitEvent(userEvent);
 
@@ -205,7 +263,7 @@ export class SessionRunner {
 
     const handle = adapter.startTurn({
       cwd: runningSession.cwd,
-      prompt,
+      prompt: effectivePrompt,
       externalSessionId: resumeId,
       account,
       env,

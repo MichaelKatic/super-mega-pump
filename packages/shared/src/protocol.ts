@@ -2,6 +2,7 @@ import type {
   AccountProfile,
   AiNotesChangeProposal,
   AudioTranscriptionResult,
+  ChatImageAttachment,
   CostEstimateSummary,
   DaemonStatus,
   DiscoveredExternalProject,
@@ -189,6 +190,7 @@ export type DaemonMethodMap = {
       prompt: string;
       permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions";
       modelId?: string;
+      images?: ChatImageAttachment[];
     };
     result: Session;
   };

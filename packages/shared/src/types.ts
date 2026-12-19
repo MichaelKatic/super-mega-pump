@@ -402,6 +402,13 @@ export interface AudioTranscriptionResult {
   warning?: string;
 }
 
+export interface ChatImageAttachment {
+  name: string;
+  mimeType: string;
+  base64: string;
+  savedPath?: string;
+}
+
 export interface FsDirEntry {
   name: string;
   relativePath: string;

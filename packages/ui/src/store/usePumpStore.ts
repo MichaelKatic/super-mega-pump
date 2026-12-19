@@ -6,6 +6,7 @@ import type {
   AccountProfile,
   AiNotesChangeProposal,
   AudioTranscriptionResult,
+  ChatImageAttachment,
   CommandShortcut,
   CostEstimateSummary,
   DaemonBroadcast,
@@ -228,6 +229,7 @@ interface PumpState {
     prompt: string,
     permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
     modelId?: string,
+    images?: ChatImageAttachment[],
   ) => Promise<void>;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   pauseSession: (sessionId: string) => Promise<void>;
@@ -1047,7 +1049,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     set({ discoveredProjects });
   },
 
-  async sendPrompt(prompt, permissionMode, modelId) {
+  async sendPrompt(prompt, permissionMode, modelId, images) {
     const t = get().transport;
     if (!t) return;
     let sessionId = get().activeSessionId;
@@ -1071,6 +1073,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       prompt,
       permissionMode,
       ...(modelId && modelId !== "auto" ? { modelId } : {}),
+      ...(images && images.length > 0 ? { images } : {}),
     });
     set((state) => ({
       sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
