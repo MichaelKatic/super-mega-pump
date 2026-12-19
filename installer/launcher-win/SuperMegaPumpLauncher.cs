@@ -73,6 +73,23 @@ internal static class SuperMegaPumpLauncher
                 WindowStyle = ProcessWindowStyle.Hidden,
             };
 
+            // Strip inherited npm/pnpm lifecycle vars so pnpm always resolves the workspace root
+            var keysToRemove = new System.Collections.Generic.List<string>();
+            foreach (System.Collections.DictionaryEntry entry in psi.EnvironmentVariables)
+            {
+                string k = entry.Key as string;
+                if (k != null && (k.Equals("INIT_CWD", StringComparison.OrdinalIgnoreCase) ||
+                                  k.StartsWith("npm_", StringComparison.OrdinalIgnoreCase) ||
+                                  k.StartsWith("PNPM_", StringComparison.OrdinalIgnoreCase)))
+                {
+                    keysToRemove.Add(k);
+                }
+            }
+            foreach (string k in keysToRemove)
+            {
+                psi.EnvironmentVariables.Remove(k);
+            }
+
             Process.Start(psi);
             return 0;
         }

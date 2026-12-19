@@ -722,34 +722,78 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   }
 
   const repoRoot = resolveRepoRoot();
+  // Strip inherited pnpm/npm lifecycle env vars so the relaunched process starts cleanly from repoRoot
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (
+      k === "INIT_CWD" ||
+      k.startsWith("npm_") ||
+      k.startsWith("PNPM_")
+    ) {
+      continue;
+    }
+    cleanEnv[k] = v;
+  }
+
   if (app.isPackaged) {
     app.relaunch();
   } else if (repoRoot) {
     const winExe = path.join(repoRoot, "SuperMegaPump.exe");
     if (process.platform === "win32" && fs.existsSync(winExe)) {
-      spawn(winExe, [], {
-        cwd: repoRoot,
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      }).unref();
-    } else if (process.platform === "win32") {
+      // Wait briefly so this Electron + Forge Vite server release port 5197 & single-instance lock first
+      const escapedExe = winExe.replace(/'/g, "''");
+      const escapedRoot = repoRoot.replace(/'/g, "''");
       spawn(
-        process.env.ComSpec ?? "cmd.exe",
-        ["/c", "pnpm --filter @pump/desktop start"],
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-WindowStyle",
+          "Hidden",
+          "-Command",
+          `Start-Sleep -Milliseconds 1200; Start-Process -FilePath '${escapedExe}' -WorkingDirectory '${escapedRoot}'`,
+        ],
         {
           cwd: repoRoot,
+          env: cleanEnv,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        },
+      ).unref();
+    } else if (process.platform === "win32") {
+      spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-WindowStyle",
+          "Hidden",
+          "-Command",
+          `Start-Sleep -Milliseconds 1200; Set-Location '${repoRoot.replace(/'/g, "''")}'; pnpm --filter @pump/desktop start`,
+        ],
+        {
+          cwd: repoRoot,
+          env: cleanEnv,
           detached: true,
           stdio: "ignore",
           windowsHide: true,
         },
       ).unref();
     } else {
-      spawn("pnpm", ["--filter", "@pump/desktop", "start"], {
-        cwd: repoRoot,
-        detached: true,
-        stdio: "ignore",
-      }).unref();
+      spawn(
+        "sh",
+        [
+          "-c",
+          `sleep 1.2 && cd "${repoRoot}" && pnpm --filter @pump/desktop start`,
+        ],
+        {
+          cwd: repoRoot,
+          env: cleanEnv,
+          detached: true,
+          stdio: "ignore",
+        },
+      ).unref();
     }
   } else {
     app.relaunch();
