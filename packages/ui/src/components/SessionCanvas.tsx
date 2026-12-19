@@ -789,6 +789,7 @@ export const SessionCanvas: React.FC = memo(() => {
   const interimRangeRef = useRef<{ start: number; length: number } | null>(null);
   const programmaticSelectionRef = useRef(false);
   const recordingActiveRef = useRef(false);
+  const nativeSpeechUnsubRef = useRef<(() => void) | null>(null);
   const recognitionRef = useRef<{
     stop: () => void;
     abort: () => void;
@@ -1054,6 +1055,14 @@ export const SessionCanvas: React.FC = memo(() => {
   useEffect(() => {
     return () => {
       recordingActiveRef.current = false;
+      nativeSpeechUnsubRef.current?.();
+      nativeSpeechUnsubRef.current = null;
+      const desktop = (
+        window as unknown as {
+          pumpDesktop?: { stopNativeSpeech?: () => Promise<{ ok: boolean }> };
+        }
+      ).pumpDesktop;
+      void desktop?.stopNativeSpeech?.().catch(() => {});
       try {
         recognitionRef.current?.abort();
       } catch {
@@ -1152,10 +1161,29 @@ export const SessionCanvas: React.FC = memo(() => {
   };
 
   const toggleRecording = async () => {
+    const desktop = (
+      window as unknown as {
+        pumpDesktop?: {
+          startNativeSpeech?: () => Promise<{ ok: boolean; error?: string }>;
+          stopNativeSpeech?: () => Promise<{ ok: boolean }>;
+          onNativeSpeechEvent?: (
+            cb: (ev: {
+              type: "ready" | "interim" | "final" | "stopped" | "error";
+              text?: string;
+              message?: string;
+            }) => void,
+          ) => () => void;
+        };
+      }
+    ).pumpDesktop;
+
     if (recording) {
       recordingActiveRef.current = false;
       interimRangeRef.current = null;
       setRecording(false);
+      nativeSpeechUnsubRef.current?.();
+      nativeSpeechUnsubRef.current = null;
+      void desktop?.stopNativeSpeech?.().catch(() => {});
       if (recognitionRef.current) {
         const rec = recognitionRef.current;
         recognitionRef.current = null;
@@ -1180,6 +1208,37 @@ export const SessionCanvas: React.FC = memo(() => {
 
     setAudioHint(null);
     interimRangeRef.current = null;
+
+    // 1. Prefer native offline Windows speech recognition in Electron main process
+    // (100% offline, zero API key, live cursor streaming while allowing concurrent edits)
+    if (desktop?.startNativeSpeech && desktop?.onNativeSpeechEvent) {
+      nativeSpeechUnsubRef.current?.();
+      nativeSpeechUnsubRef.current = desktop.onNativeSpeechEvent((ev) => {
+        if (ev.type === "interim" && ev.text) {
+          insertDictatedText(ev.text, "interim");
+        } else if (ev.type === "final" && ev.text) {
+          insertDictatedText(ev.text, "final");
+        } else if (ev.type === "error") {
+          recordingActiveRef.current = false;
+          setRecording(false);
+          interimRangeRef.current = null;
+          setAudioHint(ev.message ?? "Native speech recognition failed.");
+        } else if (ev.type === "stopped") {
+          recordingActiveRef.current = false;
+          setRecording(false);
+          interimRangeRef.current = null;
+        }
+      });
+      const res = await desktop.startNativeSpeech();
+      if (res.ok) {
+        recordingActiveRef.current = true;
+        setRecording(true);
+        composerRef.current?.focus();
+        return;
+      }
+      nativeSpeechUnsubRef.current?.();
+      nativeSpeechUnsubRef.current = null;
+    }
 
     // Prefer live browser SpeechRecognition so words stream directly into the cursor
     // while allowing full concurrent editing in the textarea.

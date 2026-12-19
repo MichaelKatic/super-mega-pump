@@ -59,6 +59,37 @@ const desktopApi = {
   relaunchApp(): Promise<{ ok: boolean }> {
     return ipcRenderer.invoke("pump:relaunch") as Promise<{ ok: boolean }>;
   },
+  startNativeSpeech(): Promise<{ ok: boolean; error?: string }> {
+    return ipcRenderer.invoke("pump:speechStart") as Promise<{
+      ok: boolean;
+      error?: string;
+    }>;
+  },
+  stopNativeSpeech(): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("pump:speechStop") as Promise<{ ok: boolean }>;
+  },
+  onNativeSpeechEvent(
+    listener: (ev: {
+      type: "ready" | "interim" | "final" | "stopped" | "error";
+      text?: string;
+      message?: string;
+    }) => void,
+  ): () => void {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      ev: {
+        type: "ready" | "interim" | "final" | "stopped" | "error";
+        text?: string;
+        message?: string;
+      },
+    ) => {
+      listener(ev);
+    };
+    ipcRenderer.on("pump:speechEvent", handler);
+    return () => {
+      ipcRenderer.removeListener("pump:speechEvent", handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld("pumpDesktop", desktopApi);

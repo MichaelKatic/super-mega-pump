@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -30,6 +30,99 @@ const DESKTOP_BOOTED_AT = Date.now();
 let mainWindow: BrowserWindow | null = null;
 let daemonWs: WebSocket | null = null;
 let connectingPromise: Promise<WebSocket> | null = null;
+let speechProc: ChildProcess | null = null;
+
+function stopNativeSpeechProc(): void {
+  if (speechProc) {
+    try {
+      speechProc.kill();
+    } catch {
+      // ignore
+    }
+    speechProc = null;
+  }
+}
+
+function startNativeSpeechProc(): { ok: boolean; error?: string } {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Native speech helper is Windows-only" };
+  }
+  stopNativeSpeechProc();
+
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "Add-Type -AssemblyName System.Speech",
+    "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine",
+    "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))",
+    "$rec.SetInputToDefaultAudioDevice()",
+    "$null = Register-ObjectEvent -InputObject $rec -EventName SpeechHypothesized -Action { $t = $Event.SourceEventArgs.Result.Text; if ($t) { [Console]::Out.WriteLine('INTERIM:' + $t); [Console]::Out.Flush() } }",
+    "$null = Register-ObjectEvent -InputObject $rec -EventName SpeechRecognized -Action { $t = $Event.SourceEventArgs.Result.Text; if ($t) { [Console]::Out.WriteLine('FINAL:' + $t); [Console]::Out.Flush() } }",
+    "$rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)",
+    "[Console]::Out.WriteLine('READY')",
+    "[Console]::Out.Flush()",
+    "while ($true) { Start-Sleep -Milliseconds 150 }",
+  ].join("; ");
+
+  try {
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    speechProc = child;
+
+    let stdoutBuf = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line === "READY") {
+          mainWindow?.webContents.send("pump:speechEvent", { type: "ready" });
+        } else if (line.startsWith("INTERIM:")) {
+          mainWindow?.webContents.send("pump:speechEvent", {
+            type: "interim",
+            text: line.slice("INTERIM:".length),
+          });
+        } else if (line.startsWith("FINAL:")) {
+          mainWindow?.webContents.send("pump:speechEvent", {
+            type: "final",
+            text: line.slice("FINAL:".length),
+          });
+        }
+      }
+    });
+
+    let stderrBuf = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+
+    child.on("exit", (code) => {
+      if (speechProc === child) {
+        speechProc = null;
+        if (code && code !== 0 && stderrBuf.trim()) {
+          mainWindow?.webContents.send("pump:speechEvent", {
+            type: "error",
+            message: stderrBuf.trim().split(/\r?\n/)[0] ?? "Speech engine exited",
+          });
+        } else {
+          mainWindow?.webContents.send("pump:speechEvent", { type: "stopped" });
+        }
+      }
+    });
+
+    return { ok: true };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 const pendingRpc = new Map<
   string,
@@ -642,6 +735,11 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
 
   ipcMain.handle("pump:getRelaunchStatus", () => getRelaunchStatus());
   ipcMain.handle("pump:relaunch", () => relaunchDesktopApp());
+  ipcMain.handle("pump:speechStart", () => startNativeSpeechProc());
+  ipcMain.handle("pump:speechStop", () => {
+    stopNativeSpeechProc();
+    return { ok: true };
+  });
 
   let lastRelaunchSig = "";
   setInterval(() => {
@@ -672,7 +770,12 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
 
 // Intentionally keep detached pump-daemon running when Electron closes so
 // active AI sessions are never disturbed during desktop restarts/updates.
+app.on("before-quit", () => {
+  stopNativeSpeechProc();
+});
+
 app.on("window-all-closed", () => {
+  stopNativeSpeechProc();
   if (process.platform !== "darwin") {
     app.quit();
   }
