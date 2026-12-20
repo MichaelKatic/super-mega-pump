@@ -46,6 +46,51 @@ function pathBelongsToProject(candidatePath: string, projectRoot: string): boole
   return cand.startsWith(root + sep);
 }
 
+async function capRecentFilesPerDir(
+  files: string[],
+  maxPerDir = 150,
+): Promise<string[]> {
+  if (files.length <= maxPerDir) return files;
+  const byDir = new Map<string, string[]>();
+  for (const f of files) {
+    const dir = path.dirname(f);
+    let arr = byDir.get(dir);
+    if (!arr) {
+      arr = [];
+      byDir.set(dir, arr);
+    }
+    arr.push(f);
+  }
+  const out: string[] = [];
+  for (const dirFiles of byDir.values()) {
+    if (dirFiles.length <= maxPerDir) {
+      out.push(...dirFiles);
+      continue;
+    }
+    const withMtime: Array<{ file: string; mtimeMs: number }> = [];
+    const CHUNK = 64;
+    for (let i = 0; i < dirFiles.length; i += CHUNK) {
+      const slice = dirFiles.slice(i, i + CHUNK);
+      const stats = await Promise.all(
+        slice.map(async (file) => {
+          try {
+            const st = await fs.promises.stat(file);
+            return { file, mtimeMs: st.mtimeMs };
+          } catch {
+            return { file, mtimeMs: 0 };
+          }
+        }),
+      );
+      withMtime.push(...stats);
+    }
+    withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = 0; i < Math.min(maxPerDir, withMtime.length); i++) {
+      out.push(withMtime[i]!.file);
+    }
+  }
+  return out;
+}
+
 async function walkFiles(
   dir: string,
   predicate: (file: string) => boolean,
@@ -1178,9 +1223,10 @@ export class MultiToolCollector {
       encodeClaudeProjectDirName(project.rootPath),
     );
     const hasEncodedDir = fs.existsSync(encodedDir);
-    const claudeFiles = hasEncodedDir
+    const rawClaudeFiles = hasEncodedDir
       ? await walkFiles(encodedDir, (f) => f.endsWith(".jsonl"), 2)
       : await walkFiles(this.roots.claudeProjectsDir, (f) => f.endsWith(".jsonl"), 3);
+    const claudeFiles = await capRecentFilesPerDir(rawClaudeFiles, 150);
     for (const file of claudeFiles) {
       const parsed = await parseClaudeFile(
         file,
@@ -1236,12 +1282,16 @@ export class MultiToolCollector {
       else if (res === "updated") updatedCount++;
     };
 
-    // 1. Claude Code (walk once)
-    for (const file of await walkFiles(
-      this.roots.claudeProjectsDir,
-      (f) => f.endsWith(".jsonl"),
-      3,
-    )) {
+    // 1. Claude Code (walk once, capped per project folder so batch-job folders never bloat pump.db)
+    const allClaudeFiles = await capRecentFilesPerDir(
+      await walkFiles(
+        this.roots.claudeProjectsDir,
+        (f) => f.endsWith(".jsonl"),
+        3,
+      ),
+      150,
+    );
+    for (const file of allClaudeFiles) {
       const sig = await this.isFileUnchanged(file);
       if (sig) {
         const parsed = await parseClaudeFile(file);
@@ -1316,7 +1366,11 @@ export class MultiToolCollector {
       rawHits.set(key, entry);
     };
 
-    for (const file of await walkFiles(this.roots.claudeProjectsDir, (f) => f.endsWith(".jsonl"), 3)) {
+    const discoverClaudeFiles = await capRecentFilesPerDir(
+      await walkFiles(this.roots.claudeProjectsDir, (f) => f.endsWith(".jsonl"), 3),
+      150,
+    );
+    for (const file of discoverClaudeFiles) {
       const parsed = await parseClaudeFile(file);
       if (parsed) recordRawHit(parsed.cwd, "claude_code");
       await yieldToEventLoop();

@@ -486,6 +486,22 @@ async function getDaemonSocket(): Promise<WebSocket> {
   }
 }
 
+function resolveRepoRoot(): string | null {
+  const candidates = [
+    path.resolve(app.getAppPath(), "../.."),
+    process.cwd(),
+  ];
+  for (const c of candidates) {
+    if (
+      fs.existsSync(path.join(c, "package.json")) &&
+      fs.existsSync(path.join(c, "apps", "desktop", "package.json"))
+    ) {
+      return c;
+    }
+  }
+  return null;
+}
+
 function resolveAppIcon(): string | undefined {
   const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
   const candidates = [
@@ -527,6 +543,18 @@ function createWindow(): void {
     },
   });
 
+  if (process.platform === "win32") {
+    const repoRoot = resolveRepoRoot();
+    const winExe = repoRoot ? path.join(repoRoot, "SuperMegaPump.exe") : undefined;
+    mainWindow.setAppDetails({
+      appId: "com.supermegapump.desktop",
+      ...(appIcon ? { appIconPath: appIcon, appIconIndex: 0 } : {}),
+      ...(winExe && fs.existsSync(winExe)
+        ? { relaunchCommand: `"${winExe}"`, relaunchDisplayName: "Super Mega Pump" }
+        : { relaunchDisplayName: "Super Mega Pump" }),
+    });
+  }
+
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
     void mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
   } else {
@@ -538,6 +566,10 @@ function createWindow(): void {
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
+}
+
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.supermegapump.desktop");
 }
 
 const gotSingleLock = app.requestSingleInstanceLock();
@@ -639,22 +671,6 @@ app.whenReady().then(async () => {
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0] ?? null;
   });
-
-function resolveRepoRoot(): string | null {
-  const candidates = [
-    path.resolve(app.getAppPath(), "../.."),
-    process.cwd(),
-  ];
-  for (const c of candidates) {
-    if (
-      fs.existsSync(path.join(c, "package.json")) &&
-      fs.existsSync(path.join(c, "apps", "desktop", "package.json"))
-    ) {
-      return c;
-    }
-  }
-  return null;
-}
 
 function getRelaunchStatus(): { needed: boolean; reason: string | null } {
   const repoRoot = resolveRepoRoot();

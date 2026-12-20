@@ -86,6 +86,9 @@ export function openPumpDatabase(dbPath: string): PumpDatabase {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_session_events_session_seq
       ON session_events(session_id, seq);
 
+    CREATE INDEX IF NOT EXISTS idx_session_events_session_type
+      ON session_events(session_id, type);
+
     CREATE INDEX IF NOT EXISTS idx_sessions_project_updated
       ON sessions(project_id, updated_at DESC);
 
