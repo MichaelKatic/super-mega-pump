@@ -193,15 +193,37 @@ export class SessionRunner {
     const routingModel =
       overrideEntry ?? this.modelRouter.getModelForTask("task:pump_routing");
 
-    let effectiveProvider = overrideEntry?.provider ?? session.provider;
+    const cliStatuses = await this.checkProviders();
+    const isProviderInstalled = (p: ProviderId): boolean =>
+      Boolean(cliStatuses.find((c) => c.provider === p)?.installed);
+
+    let effectiveProvider: ProviderId =
+      overrideEntry?.provider ??
+      (isProviderInstalled(session.provider)
+        ? session.provider
+        : routingModel && isProviderInstalled(routingModel.provider)
+          ? routingModel.provider
+          : (cliStatuses.find((c) => c.installed && c.supported)?.provider ??
+            "claude"));
     let adapter = this.adapters.get(effectiveProvider);
-    if (!adapter || !(adapter.supported ?? adapter.supportedInMilestone1)) {
-      effectiveProvider = "claude";
-      adapter = this.adapters.get("claude");
+    if (
+      !adapter ||
+      !(adapter.supported ?? adapter.supportedInMilestone1) ||
+      (!overrideEntry && !isProviderInstalled(effectiveProvider))
+    ) {
+      effectiveProvider =
+        cliStatuses.find((c) => c.installed && c.supported)?.provider ?? "claude";
+      adapter = this.adapters.get(effectiveProvider);
     }
     if (!adapter) {
       this.emitActivity?.({ sessionId, label: null });
       throw new Error(`Unsupported provider: ${session.provider}`);
+    }
+    if (overrideEntry && !isProviderInstalled(effectiveProvider)) {
+      this.emitActivity?.({ sessionId, label: null });
+      throw new Error(
+        `${adapter.displayName} CLI is not installed on this machine. Switch to Auto or pick an installed model.`,
+      );
     }
 
     const startingModelName =
