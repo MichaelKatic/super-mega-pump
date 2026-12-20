@@ -423,6 +423,32 @@ function encodeClaudeProjectDirName(projectRoot: string): string {
   return path.resolve(projectRoot).replace(/[:\\/]/g, "-");
 }
 
+const MAX_TRANSCRIPT_READ_BYTES = 12 * 1024 * 1024; // 12 MB cap so 150-260 MB transcripts never stall the daemon
+
+async function readBoundedTextFile(
+  filePath: string,
+  size: number,
+  maxBytes = MAX_TRANSCRIPT_READ_BYTES,
+): Promise<string> {
+  if (size <= maxBytes) {
+    return fs.promises.readFile(filePath, "utf8");
+  }
+  // For huge transcripts (>12 MB), read 64 KB head (for cwd/metadata) + 2 MB tail (for recent messages)
+  const headLen = Math.min(64 * 1024, size);
+  const tailLen = Math.min(2 * 1024 * 1024, Math.max(0, size - headLen));
+  const fd = await fs.promises.open(filePath, "r");
+  try {
+    const headBuf = Buffer.alloc(headLen);
+    await fd.read(headBuf, 0, headLen, 0);
+    if (tailLen <= 0) return headBuf.toString("utf8");
+    const tailBuf = Buffer.alloc(tailLen);
+    await fd.read(tailBuf, 0, tailLen, size - tailLen);
+    return headBuf.toString("utf8") + "\n" + tailBuf.toString("utf8");
+  } finally {
+    await fd.close();
+  }
+}
+
 async function parseClaudeFile(
   filePath: string,
   fallbackCwd?: string,
@@ -431,7 +457,7 @@ async function parseClaudeFile(
   let stat: fs.Stats;
   try {
     stat = await fs.promises.stat(filePath);
-    raw = await fs.promises.readFile(filePath, "utf8");
+    raw = await readBoundedTextFile(filePath, stat.size);
   } catch {
     return null;
   }
@@ -559,7 +585,8 @@ async function parseAntigravityTranscript(
   const fullByStep = new Map<number, string>();
   if (fs.existsSync(fullPath)) {
     try {
-      const fullRaw = await fs.promises.readFile(fullPath, "utf8");
+      const fullStat = await fs.promises.stat(fullPath);
+      const fullRaw = await readBoundedTextFile(fullPath, fullStat.size);
       for (const line of fullRaw.split(/\r?\n/)) {
         if (!line.trim()) continue;
         const entry = JSON.parse(line) as Record<string, unknown>;
@@ -751,7 +778,7 @@ async function parseCodexFile(
   let stat: fs.Stats;
   try {
     stat = await fs.promises.stat(filePath);
-    raw = await fs.promises.readFile(filePath, "utf8");
+    raw = await readBoundedTextFile(filePath, stat.size);
   } catch {
     return null;
   }
@@ -872,11 +899,36 @@ export class MultiToolCollector {
       this.watchers.push(w);
     };
 
-    watchIfExists(this.roots.claudeProjectsDir, ".jsonl", (f) => {
-      void parseClaudeFile(f).then((parsed) => {
-        if (parsed) void this.ingestParsed(parsed);
-      });
-    });
+    // Watch ONLY the encoded Claude folders of the user's actual projects (depth: 1),
+    // never the entire ~/.claude/projects tree (which can contain 20,000+ Temp batch-job files).
+    for (const proj of this.store.listProjects()) {
+      const encodedDir = path.join(
+        this.roots.claudeProjectsDir,
+        encodeClaudeProjectDirName(proj.rootPath),
+      );
+      if (fs.existsSync(encodedDir)) {
+        const w = chokidar.watch(encodedDir, {
+          ignoreInitial: true,
+          depth: 1,
+          awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 150 },
+        });
+        w.on("add", (f) => {
+          if (f.endsWith(".jsonl")) {
+            void parseClaudeFile(f, proj.rootPath).then((parsed) => {
+              if (parsed) void this.ingestParsed(parsed, proj);
+            });
+          }
+        });
+        w.on("change", (f) => {
+          if (f.endsWith(".jsonl")) {
+            void parseClaudeFile(f, proj.rootPath).then((parsed) => {
+              if (parsed) void this.ingestParsed(parsed, proj);
+            });
+          }
+        });
+        this.watchers.push(w);
+      }
+    }
     watchIfExists(this.roots.antigravityBrainDir, "transcript.jsonl", (f) => {
       const roots = this.store.listProjects().map((p) => p.rootPath);
       void parseAntigravityTranscript(f, roots).then((parsed) => {
@@ -1282,26 +1334,29 @@ export class MultiToolCollector {
       else if (res === "updated") updatedCount++;
     };
 
-    // 1. Claude Code (walk once, capped per project folder so batch-job folders never bloat pump.db)
-    const allClaudeFiles = await capRecentFilesPerDir(
-      await walkFiles(
+    // 1. Claude Code — walk ONLY the encoded folders belonging to tracked projects
+    // so unrelated Temp / batch-job folders with 20,000+ files are never touched.
+    for (const proj of projects) {
+      const encodedDir = path.join(
         this.roots.claudeProjectsDir,
-        (f) => f.endsWith(".jsonl"),
-        3,
-      ),
-      150,
-    );
-    for (const file of allClaudeFiles) {
-      const sig = await this.isFileUnchanged(file);
-      if (sig) {
-        const parsed = await parseClaudeFile(file);
-        this.fileStatCache.set(file, sig);
-        const proj = parsed ? matchProject(parsed.cwd) : undefined;
-        if (parsed && proj) {
-          record(await this.ingestParsed(parsed, proj));
+        encodeClaudeProjectDirName(proj.rootPath),
+      );
+      if (!fs.existsSync(encodedDir)) continue;
+      const projClaudeFiles = await capRecentFilesPerDir(
+        await walkFiles(encodedDir, (f) => f.endsWith(".jsonl"), 1),
+        150,
+      );
+      for (const file of projClaudeFiles) {
+        const sig = await this.isFileUnchanged(file);
+        if (sig) {
+          const parsed = await parseClaudeFile(file, proj.rootPath);
+          this.fileStatCache.set(file, sig);
+          if (parsed && pathBelongsToProject(parsed.cwd, proj.rootPath)) {
+            record(await this.ingestParsed(parsed, proj));
+          }
         }
+        await yieldToEventLoop();
       }
-      await yieldToEventLoop();
     }
 
     // 2. Antigravity (walk once)

@@ -53,6 +53,17 @@ function writeUiPrefKey(key: string, value: unknown): void {
 
 let mainWindow: BrowserWindow | null = null;
 let daemonWs: WebSocket | null = null;
+
+function safeSendToRenderer(channel: string, ...args: unknown[]): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const wc = mainWindow.webContents;
+  if (!wc || wc.isDestroyed() || wc.isCrashed()) return;
+  try {
+    wc.send(channel, ...args);
+  } catch {
+    // Ignore transient disposal during reload/navigation
+  }
+}
 let connectingPromise: Promise<WebSocket> | null = null;
 let speechProc: ChildProcess | null = null;
 
@@ -105,14 +116,14 @@ function startNativeSpeechProc(): { ok: boolean; error?: string } {
         const line = rawLine.trim();
         if (!line) continue;
         if (line === "READY") {
-          mainWindow?.webContents.send("pump:speechEvent", { type: "ready" });
+          safeSendToRenderer("pump:speechEvent", { type: "ready" });
         } else if (line.startsWith("INTERIM:")) {
-          mainWindow?.webContents.send("pump:speechEvent", {
+          safeSendToRenderer("pump:speechEvent", {
             type: "interim",
             text: line.slice("INTERIM:".length),
           });
         } else if (line.startsWith("FINAL:")) {
-          mainWindow?.webContents.send("pump:speechEvent", {
+          safeSendToRenderer("pump:speechEvent", {
             type: "final",
             text: line.slice("FINAL:".length),
           });
@@ -129,12 +140,12 @@ function startNativeSpeechProc(): { ok: boolean; error?: string } {
       if (speechProc === child) {
         speechProc = null;
         if (code && code !== 0 && stderrBuf.trim()) {
-          mainWindow?.webContents.send("pump:speechEvent", {
+          safeSendToRenderer("pump:speechEvent", {
             type: "error",
             message: stderrBuf.trim().split(/\r?\n/)[0] ?? "Speech engine exited",
           });
         } else {
-          mainWindow?.webContents.send("pump:speechEvent", { type: "stopped" });
+          safeSendToRenderer("pump:speechEvent", { type: "stopped" });
         }
       }
     });
@@ -461,7 +472,7 @@ async function getDaemonSocket(): Promise<WebSocket> {
         if (msg.ok) entry.resolve(msg.result);
         else entry.reject(new Error(msg.error.message));
       } else {
-        mainWindow?.webContents.send("pump:broadcast", msg);
+        safeSendToRenderer("pump:broadcast", msg);
       }
     });
 
@@ -544,16 +555,32 @@ function createWindow(): void {
   });
 
   if (process.platform === "win32") {
-    const repoRoot = resolveRepoRoot();
-    const winExe = repoRoot ? path.join(repoRoot, "SuperMegaPump.exe") : undefined;
-    mainWindow.setAppDetails({
-      appId: "com.supermegapump.desktop",
-      ...(appIcon ? { appIconPath: appIcon, appIconIndex: 0 } : {}),
-      ...(winExe && fs.existsSync(winExe)
-        ? { relaunchCommand: `"${winExe}"`, relaunchDisplayName: "Super Mega Pump" }
-        : { relaunchDisplayName: "Super Mega Pump" }),
-    });
+    try {
+      const repoRoot = resolveRepoRoot();
+      const winExe = repoRoot ? path.join(repoRoot, "SuperMegaPump.exe") : undefined;
+      mainWindow.setAppDetails({
+        appId: "com.supermegapump.desktop",
+        ...(appIcon ? { appIconPath: appIcon, appIconIndex: 0 } : {}),
+        ...(winExe && fs.existsSync(winExe)
+          ? { relaunchCommand: `"${winExe}"`, relaunchDisplayName: "Super Mega Pump" }
+          : { relaunchDisplayName: "Super Mega Pump" }),
+      });
+    } catch (err) {
+      console.error("[desktop] setAppDetails failed:", err);
+    }
   }
+
+  mainWindow.webContents.on("console-message", (_e, level, message, line, sourceId) => {
+    if (level >= 2) {
+      console.error(`[renderer:${level}] ${message} (${sourceId}:${line})`);
+    }
+  });
+  mainWindow.webContents.on("did-fail-load", (_e, errorCode, errorDescription, validatedURL) => {
+    console.error(`[renderer:did-fail-load] ${errorCode} ${errorDescription} (${validatedURL})`);
+  });
+  mainWindow.webContents.on("render-process-gone", (_e, details) => {
+    console.error("[renderer:gone]", details);
+  });
 
   if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
     void mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
@@ -880,7 +907,7 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
     const sig = `${status.needed}:${status.reason ?? ""}`;
     if (sig !== lastRelaunchSig) {
       lastRelaunchSig = sig;
-      mainWindow.webContents.send("pump:relaunchStatus", status);
+      safeSendToRenderer("pump:relaunchStatus", status);
     }
   }, 4000);
 
