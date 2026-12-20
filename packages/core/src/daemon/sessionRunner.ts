@@ -98,6 +98,27 @@ export class SessionRunner {
       .filter((s) => s.status === "paused_for_update").length;
   }
 
+  private resolveSavedPermissionMode(
+    sessionId: string,
+  ): "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions" {
+    const inMem = this.permissionModeBySession.get(sessionId);
+    if (inMem) return inMem;
+    const saved =
+      this.store.getSetting(`session_perm:${sessionId}`) ??
+      this.store.getSetting("default_permission_mode");
+    if (
+      saved === "acceptEdits" ||
+      saved === "auto" ||
+      saved === "manual" ||
+      saved === "plan" ||
+      saved === "bypassPermissions"
+    ) {
+      this.permissionModeBySession.set(sessionId, saved);
+      return saved;
+    }
+    return "acceptEdits";
+  }
+
   async sendPrompt(
     sessionId: string,
     prompt: string,
@@ -160,10 +181,10 @@ export class SessionRunner {
     };
 
     const effectivePermissionMode =
-      permissionMode ??
-      this.permissionModeBySession.get(sessionId) ??
-      "acceptEdits";
+      permissionMode ?? this.resolveSavedPermissionMode(sessionId);
     this.permissionModeBySession.set(sessionId, effectivePermissionMode);
+    this.store.setSetting(`session_perm:${sessionId}`, effectivePermissionMode);
+    this.store.setSetting("default_permission_mode", effectivePermissionMode);
 
     if (this.activeRuns.has(sessionId)) {
       const queuedImages = [
@@ -588,6 +609,8 @@ export class SessionRunner {
     mode: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
   ): void {
     this.permissionModeBySession.set(sessionId, mode);
+    this.store.setSetting(`session_perm:${sessionId}`, mode);
+    this.store.setSetting("default_permission_mode", mode);
     if (mode !== "bypassPermissions") return;
 
     // Switching to Brave mode mid-turn immediately auto-approves any pending approval prompts

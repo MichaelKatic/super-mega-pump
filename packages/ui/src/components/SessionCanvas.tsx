@@ -970,6 +970,37 @@ const PERMISSION_MODES: Array<{
   },
 ];
 
+const PERMISSION_MODE_STORAGE_KEY = "smp-permission-mode-v1";
+
+function loadSavedPermissionMode(): PermissionModeValue {
+  try {
+    if (typeof window === "undefined") return "acceptEdits";
+    const raw = window.localStorage.getItem(PERMISSION_MODE_STORAGE_KEY);
+    if (
+      raw === "acceptEdits" ||
+      raw === "auto" ||
+      raw === "bypassPermissions" ||
+      raw === "manual" ||
+      raw === "plan"
+    ) {
+      return raw;
+    }
+  } catch {
+    // ignore
+  }
+  return "acceptEdits";
+}
+
+function savePermissionMode(mode: PermissionModeValue): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(PERMISSION_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 const PermissionModePicker: React.FC<{
   value: PermissionModeValue;
   onChange: (next: PermissionModeValue) => void;
@@ -1505,7 +1536,7 @@ export const SessionCanvas: React.FC = memo(() => {
   const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>("auto");
   const [permissionMode, setPermissionMode] = useState<PermissionModeValue>(
-    "acceptEdits",
+    () => loadSavedPermissionMode(),
   );
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -2532,6 +2563,7 @@ export const SessionCanvas: React.FC = memo(() => {
                   value={permissionMode}
                   onChange={(nextMode) => {
                     setPermissionMode(nextMode);
+                    savePermissionMode(nextMode);
                     if (activeSessionId) {
                       void setSessionPermissionMode(activeSessionId, nextMode);
                     }
