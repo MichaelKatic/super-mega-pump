@@ -1439,6 +1439,7 @@ export const SessionCanvas: React.FC = memo(() => {
     activeSessionId,
     sendPrompt,
     updateQueuedPrompt,
+    setSessionPermissionMode,
     respondInput,
     createSession,
     createSideChat,
@@ -1457,6 +1458,7 @@ export const SessionCanvas: React.FC = memo(() => {
       activeSessionId: s.activeSessionId,
       sendPrompt: s.sendPrompt,
       updateQueuedPrompt: s.updateQueuedPrompt,
+      setSessionPermissionMode: s.setSessionPermissionMode,
       respondInput: s.respondInput,
       createSession: s.createSession,
       createSideChat: s.createSideChat,
@@ -2528,7 +2530,12 @@ export const SessionCanvas: React.FC = memo(() => {
 
                 <PermissionModePicker
                   value={permissionMode}
-                  onChange={setPermissionMode}
+                  onChange={(nextMode) => {
+                    setPermissionMode(nextMode);
+                    if (activeSessionId) {
+                      void setSessionPermissionMode(activeSessionId, nextMode);
+                    }
+                  }}
                 />
               </div>
 

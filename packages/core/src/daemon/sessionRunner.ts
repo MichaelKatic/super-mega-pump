@@ -34,6 +34,14 @@ interface ActiveRun {
 export class SessionRunner {
   private readonly adapters = new Map<ProviderId, ProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly permissionModeBySession = new Map<
+    string,
+    "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions"
+  >();
+  private readonly pendingApprovalsBySession = new Map<
+    string,
+    Array<{ requestId: string; input: Record<string, unknown> }>
+  >();
   public draining = false;
 
   constructor(
@@ -150,6 +158,12 @@ export class SessionRunner {
       });
       return out;
     };
+
+    const effectivePermissionMode =
+      permissionMode ??
+      this.permissionModeBySession.get(sessionId) ??
+      "acceptEdits";
+    this.permissionModeBySession.set(sessionId, effectivePermissionMode);
 
     if (this.activeRuns.has(sessionId)) {
       const queuedImages = [
@@ -347,7 +361,7 @@ export class SessionRunner {
       account,
       env,
       model: modelForTurn,
-      permissionMode,
+      permissionMode: effectivePermissionMode,
       toolPolicy,
       callbacks: {
         onExternalSessionId: (externalSessionId) => {
@@ -374,6 +388,30 @@ export class SessionRunner {
                     : {}),
                 }
               : payload;
+          if (type === "approval_request") {
+            const reqId = String(payload.requestId ?? "");
+            const reqInput =
+              payload.input && typeof payload.input === "object"
+                ? (payload.input as Record<string, unknown>)
+                : {};
+            const liveMode =
+              this.permissionModeBySession.get(sessionId) ??
+              effectivePermissionMode;
+            // If user switched to Brave mode mid-turn, auto-approve immediately without prompting
+            if (liveMode === "bypassPermissions" && reqId && runState.handle) {
+              runState.handle.respondControlRequest(reqId, {
+                approved: true,
+                updatedInput: reqInput,
+              });
+              return;
+            }
+            if (reqId) {
+              const list = this.pendingApprovalsBySession.get(sessionId) ?? [];
+              list.push({ requestId: reqId, input: reqInput });
+              this.pendingApprovalsBySession.set(sessionId, list);
+            }
+          }
+
           const ev = this.store.appendEvent(sessionId, type, enrichedPayload);
           this.emitEvent(ev);
 
@@ -465,6 +503,7 @@ export class SessionRunner {
         onExit: (code, interrupted) => {
           this.emitActivity?.({ sessionId, label: null });
           this.activeRuns.delete(sessionId);
+          this.pendingApprovalsBySession.delete(sessionId);
           this.processes.finishAllForSession(sessionId);
           const latest = this.store.getSession(sessionId);
           if (!latest) return;
@@ -495,10 +534,13 @@ export class SessionRunner {
             });
             this.emitSession(popped);
             if (nextItem) {
+              const latestMode =
+                this.permissionModeBySession.get(sessionId) ??
+                effectivePermissionMode;
               void this.sendPrompt(
                 sessionId,
                 nextItem.text,
-                permissionMode,
+                latestMode,
                 undefined,
                 undefined,
                 nextItem.images,
@@ -541,12 +583,52 @@ export class SessionRunner {
     return updated;
   }
 
+  setPermissionMode(
+    sessionId: string,
+    mode: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
+  ): void {
+    this.permissionModeBySession.set(sessionId, mode);
+    if (mode !== "bypassPermissions") return;
+
+    // Switching to Brave mode mid-turn immediately auto-approves any pending approval prompts
+    const active = this.activeRuns.get(sessionId);
+    const pending = this.pendingApprovalsBySession.get(sessionId);
+    if (active && pending && pending.length > 0) {
+      this.pendingApprovalsBySession.delete(sessionId);
+      for (const req of pending) {
+        active.handle.respondControlRequest(req.requestId, {
+          approved: true,
+          updatedInput: req.input,
+        });
+        const ev = this.store.appendEvent(sessionId, "user_message", {
+          text: "Auto-approved (Brave mode)",
+          inResponseTo: req.requestId,
+          approved: true,
+        });
+        this.emitEvent(ev);
+      }
+      const updated = this.store.updateSession(sessionId, {
+        status: "running",
+      });
+      this.emitSession(updated);
+    }
+  }
+
   respondInput(
     sessionId: string,
     promptId: string,
     response: string,
     approved = true,
   ): void {
+    const pending = this.pendingApprovalsBySession.get(sessionId);
+    if (pending) {
+      const remaining = pending.filter((p) => p.requestId !== promptId);
+      if (remaining.length > 0) {
+        this.pendingApprovalsBySession.set(sessionId, remaining);
+      } else {
+        this.pendingApprovalsBySession.delete(sessionId);
+      }
+    }
     const active = this.activeRuns.get(sessionId);
     if (active) {
       active.handle.respondControlRequest(promptId, {

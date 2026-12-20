@@ -529,6 +529,13 @@ export async function startPumpDaemon(options?: {
         ) as DaemonMethodMap[M]["result"];
       }
 
+      case "sessions.setPermissionMode": {
+        const p =
+          params as DaemonMethodMap["sessions.setPermissionMode"]["params"];
+        runner.setPermissionMode(p.sessionId, p.permissionMode);
+        return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
       case "sessions.respondInput": {
         const p = params as DaemonMethodMap["sessions.respondInput"]["params"];
         runner.respondInput(p.sessionId, p.promptId, p.response, p.approved);

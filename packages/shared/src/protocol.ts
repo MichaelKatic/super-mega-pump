@@ -203,6 +203,18 @@ export type DaemonMethodMap = {
     };
     result: Session;
   };
+  "sessions.setPermissionMode": {
+    params: {
+      sessionId: string;
+      permissionMode:
+        | "acceptEdits"
+        | "auto"
+        | "manual"
+        | "plan"
+        | "bypassPermissions";
+    };
+    result: { ok: true };
+  };
   "sessions.respondInput": {
     params: {
       sessionId: string;

@@ -282,6 +282,15 @@ interface PumpState {
     itemId: string,
     text?: string,
   ) => Promise<void>;
+  setSessionPermissionMode: (
+    sessionId: string,
+    permissionMode:
+      | "acceptEdits"
+      | "auto"
+      | "manual"
+      | "plan"
+      | "bypassPermissions",
+  ) => Promise<void>;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   pauseSession: (sessionId: string) => Promise<void>;
   resumeSession: (sessionId: string) => Promise<void>;
@@ -1496,6 +1505,16 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
           : state.sessions,
       }));
+    }
+  },
+
+  async setSessionPermissionMode(sessionId, permissionMode) {
+    const t = get().transport;
+    if (!t) return;
+    try {
+      await t.call("sessions.setPermissionMode", { sessionId, permissionMode });
+    } catch {
+      // Non-fatal if daemon hasn't been relaunched yet
     }
   },
 
