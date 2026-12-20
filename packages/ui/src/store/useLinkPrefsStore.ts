@@ -80,7 +80,9 @@ export function openLinkWithMode(url: string, overrideMode?: LinkOpenMode): void
   }
   const bridge = getBridge();
   if (bridge?.openLink) {
-    void bridge.openLink(url, mode).catch(() => {});
+    void bridge.openLink(url, mode).catch(() => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    });
     return;
   }
   window.open(url, "_blank", "noopener,noreferrer");

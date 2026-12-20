@@ -28,6 +28,7 @@ export const WebTabView: React.FC<{
   const [addressInput, setAddressInput] = useState(url);
   const [currentUrl, setCurrentUrl] = useState(url);
   const [loading, setLoading] = useState(false);
+  const [needsRelaunchForWebview, setNeedsRelaunchForWebview] = useState(false);
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
   const isElectron =
     typeof window !== "undefined" &&
@@ -41,6 +42,13 @@ export const WebTabView: React.FC<{
   useEffect(() => {
     const wv = webviewRef.current;
     if (!wv || !isElectron) return;
+    // When Electron hasn't been relaunched since enabling webviewTag: true,
+    // <webview> is an un-upgraded HTMLUnknownElement without .reload().
+    if (typeof wv.reload !== "function") {
+      setNeedsRelaunchForWebview(true);
+      return;
+    }
+    setNeedsRelaunchForWebview(false);
 
     const onStart = () => setLoading(true);
     const onStop = () => setLoading(false);
@@ -156,19 +164,65 @@ export const WebTabView: React.FC<{
         </button>
       </form>
 
-      <div className="relative min-h-0 flex-1 bg-white">
-        {isElectron ? (
+      <div className="relative min-h-0 flex-1 bg-[#090b10]">
+        {isElectron && needsRelaunchForWebview ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            <Globe className="h-8 w-8 text-cyan-400/80" />
+            <div className="text-sm font-medium text-slate-200">
+              Relaunch Super Mega Pump once to enable embedded Web Tabs
+            </div>
+            <p className="max-w-md text-xs text-slate-400">
+              Electron needs a one-time restart to activate the built-in{" "}
+              <code className="rounded bg-slate-800 px-1 py-0.5 text-cyan-200">
+                webview
+              </code>{" "}
+              engine. After relaunching, sites like Amazon will load directly in
+              this tab.
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const desktop = (
+                    window as unknown as {
+                      pumpDesktop?: { relaunchApp?: () => Promise<unknown> };
+                    }
+                  ).pumpDesktop;
+                  void desktop?.relaunchApp?.();
+                }}
+                className="rounded-md bg-amber-500/90 px-3 py-1.5 text-xs font-medium text-slate-950 transition hover:bg-amber-400"
+              >
+                Relaunch Now
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openLinkWithMode(addressInput || currentUrl, "external")
+                }
+                className="rounded-md border border-slate-700 bg-[#131922] px-3 py-1.5 text-xs text-slate-200 transition hover:border-cyan-500/60 hover:text-white"
+              >
+                Open in Default Browser
+              </button>
+            </div>
+          </div>
+        ) : isElectron ? (
           React.createElement("webview", {
             ref: webviewRef,
             src: currentUrl,
-            style: { width: "100%", height: "100%", display: "flex" },
+            partition: "persist:smp-web",
+            style: {
+              width: "100%",
+              height: "100%",
+              display: "flex",
+              backgroundColor: "#ffffff",
+            },
             allowpopups: "true",
           })
         ) : (
           <iframe
             src={currentUrl}
             title={currentUrl}
-            className="h-full w-full border-0"
+            className="h-full w-full border-0 bg-white"
             sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
           />
         )}

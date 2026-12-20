@@ -683,12 +683,31 @@ app.whenReady().then(async () => {
         }
       }
 
-      const ws = await getDaemonSocket();
-      const id = crypto.randomUUID();
-      const result = await new Promise<unknown>((resolve, reject) => {
-        pendingRpc.set(id, { resolve, reject });
-        ws.send(JSON.stringify({ id, method, params }));
-      });
+      const callDaemonOnce = async (): Promise<unknown> => {
+        const ws = await getDaemonSocket();
+        const id = crypto.randomUUID();
+        return new Promise<unknown>((resolve, reject) => {
+          pendingRpc.set(id, { resolve, reject });
+          try {
+            ws.send(JSON.stringify({ id, method, params }));
+          } catch (err) {
+            pendingRpc.delete(id);
+            reject(err);
+          }
+        });
+      };
+
+      let result: unknown;
+      try {
+        result = await callDaemonOnce();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("Daemon connection closed") || msg.includes("not open")) {
+          result = await callDaemonOnce();
+        } else {
+          throw err;
+        }
+      }
 
       // Keep projectRootById warm from daemon project responses
       if (method === "projects.list" && Array.isArray(result)) {
