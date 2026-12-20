@@ -16,6 +16,7 @@ import {
   ChevronRight,
   ClipboardList,
   FileCheck2,
+  Flame,
   GitBranch,
   Loader2,
   Mic,
@@ -924,7 +925,12 @@ const ComposerModelOverridePicker: React.FC<{
   );
 });
 
-type PermissionModeValue = "acceptEdits" | "auto" | "manual" | "plan";
+type PermissionModeValue =
+  | "acceptEdits"
+  | "auto"
+  | "bypassPermissions"
+  | "manual"
+  | "plan";
 
 const PERMISSION_MODES: Array<{
   value: PermissionModeValue;
@@ -943,6 +949,12 @@ const PERMISSION_MODES: Array<{
     label: "Auto",
     description: "Run tools and edits autonomously",
     icon: <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-400" />,
+  },
+  {
+    value: "bypassPermissions",
+    label: "Brave",
+    description: "Auto-accept all edits and risky commands without asking",
+    icon: <Flame className="h-3.5 w-3.5 shrink-0 text-rose-400" />,
   },
   {
     value: "manual",
@@ -992,7 +1004,11 @@ const PermissionModePicker: React.FC<{
         type="button"
         onClick={() => setOpen((v) => !v)}
         title={current.description}
-        className="inline-flex items-center gap-1.5 rounded border border-slate-700/80 bg-[#131922] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-white"
+        className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-medium transition ${
+          value === "bypassPermissions"
+            ? "border-rose-500/60 bg-rose-500/15 text-rose-200 hover:border-rose-400 hover:text-white"
+            : "border-slate-700/80 bg-[#131922] text-slate-200 hover:border-cyan-500/60 hover:text-white"
+        }`}
       >
         {current.icon}
         <span>{current.label}</span>
@@ -1486,9 +1502,9 @@ export const SessionCanvas: React.FC = memo(() => {
   );
   const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>("auto");
-  const [permissionMode, setPermissionMode] = useState<
-    "acceptEdits" | "auto" | "manual" | "plan"
-  >("acceptEdits");
+  const [permissionMode, setPermissionMode] = useState<PermissionModeValue>(
+    "acceptEdits",
+  );
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [audioHint, setAudioHint] = useState<string | null>(null);

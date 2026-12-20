@@ -410,7 +410,13 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       "stdio",
     ];
 
-    if (options.permissionMode) {
+    if (options.permissionMode === "bypassPermissions") {
+      args.push(
+        "--permission-mode",
+        "bypassPermissions",
+        "--dangerously-skip-permissions",
+      );
+    } else if (options.permissionMode) {
       args.push("--permission-mode", options.permissionMode);
     } else {
       args.push("--permission-mode", "acceptEdits");
@@ -487,13 +493,36 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
         } else if (item.eventType) {
           if (item.eventType === "approval_request") {
             const reqId = String(item.payload.requestId ?? "");
+            const reqInput =
+              item.payload.input && typeof item.payload.input === "object"
+                ? (item.payload.input as Record<string, unknown>)
+                : {};
+            // In Brave mode (bypassPermissions), auto-approve any residual control_request immediately
+            if (
+              options.permissionMode === "bypassPermissions" &&
+              reqId &&
+              !child.killed &&
+              !child.stdin.destroyed
+            ) {
+              child.stdin.write(
+                JSON.stringify({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {
+                      behavior: "allow",
+                      updatedInput: reqInput,
+                    },
+                  },
+                }) + "\n",
+              );
+              continue;
+            }
             if (reqId) {
               pendingControlInputs.set(reqId, {
                 toolName: String(item.payload.toolName ?? "tool"),
-                input:
-                  item.payload.input && typeof item.payload.input === "object"
-                    ? (item.payload.input as Record<string, unknown>)
-                    : {},
+                input: reqInput,
               });
             }
           } else if (item.eventType === "question_prompt") {
