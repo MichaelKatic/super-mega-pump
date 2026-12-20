@@ -466,4 +466,39 @@ describe("UI responsiveness & performance regression budgets", () => {
 
     await pending;
   });
+
+  it("createSession and respondInput update UI optimistically in <10ms even with a 200ms daemon", async () => {
+    const session = makeSession(1, "proj-1");
+    const { transport } = createMockTransport({ delayMs: 200 });
+
+    usePumpStore.setState({
+      transport,
+      sessions: [session],
+      activeProjectId: "proj-1",
+      activeSessionId: session.id,
+      eventsBySession: { [session.id]: [] },
+    });
+
+    // 1. Optimistic Approve (respondInput)
+    const tApprove = performance.now();
+    const approvePending = usePumpStore
+      .getState()
+      .respondInput("req-1", "Approved", true);
+    const approveMs = performance.now() - tApprove;
+    expect(approveMs).toBeLessThan(10);
+    const evsAfterApprove =
+      usePumpStore.getState().eventsBySession[session.id] ?? [];
+    expect(evsAfterApprove.some((e) => e.payload.inResponseTo === "req-1")).toBe(
+      true,
+    );
+
+    // 2. Optimistic New Conversation (createSession)
+    const tCreate = performance.now();
+    const createPending = usePumpStore.getState().createSession("claude", null);
+    const createMs = performance.now() - tCreate;
+    expect(createMs).toBeLessThan(10);
+    expect(usePumpStore.getState().activeSessionId).toMatch(/^opt-sess-/);
+
+    await Promise.all([approvePending, createPending]);
+  });
 });

@@ -82,9 +82,17 @@ export interface DiscoveredExternalProject {
   alreadyAdded: boolean;
 }
 
+export interface QueuedPromptImage {
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  savedPath?: string;
+}
+
 export interface QueuedPromptItem {
   id: string;
   text: string;
+  images?: QueuedPromptImage[];
   createdAt: number;
 }
 

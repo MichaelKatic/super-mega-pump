@@ -7,6 +7,7 @@ import type {
   ProjectAiNotesState,
   ProviderCliStatus,
   ProviderId,
+  QueuedPromptImage,
   Session,
 } from "@pump/shared";
 import type { AccountProfileManager } from "../accounts/profileManager.js";
@@ -89,6 +90,7 @@ export class SessionRunner {
     permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
     modelOverrideId?: string,
     images?: ChatImageAttachment[],
+    preSavedImages?: QueuedPromptImage[],
   ): Promise<Session> {
     if (this.draining) {
       throw new Error("Daemon is draining for update. Resume after restart.");
@@ -98,13 +100,62 @@ export class SessionRunner {
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
     }
+
+    const saveImagesToWorkspace = (
+      rawImages?: ChatImageAttachment[],
+    ): QueuedPromptImage[] => {
+      const out: QueuedPromptImage[] = [];
+      if (!rawImages || rawImages.length === 0) return out;
+      const attachDir = path.join(session.cwd, ".smp-attachments");
+      fs.mkdirSync(attachDir, { recursive: true });
+      const ts = Date.now();
+      rawImages.forEach((img, idx) => {
+        if (!img.base64) return;
+        const mime = img.mimeType || "image/png";
+        const ext =
+          mime.includes("jpeg") || mime.includes("jpg")
+            ? "jpg"
+            : mime.includes("webp")
+              ? "webp"
+              : mime.includes("gif")
+                ? "gif"
+                : "png";
+        const fileName = `paste-${ts}-${idx + 1}.${ext}`;
+        const savedPath = path.join(attachDir, fileName);
+        const buf = Buffer.from(img.base64, "base64");
+        fs.writeFileSync(savedPath, buf);
+        const thumb =
+          typeof img.thumbnailDataUrl === "string" &&
+          img.thumbnailDataUrl.startsWith("data:image/") &&
+          img.thumbnailDataUrl.length <= 512 * 1024
+            ? img.thumbnailDataUrl
+            : "";
+        out.push({
+          name: img.name || fileName,
+          mimeType: mime,
+          savedPath,
+          dataUrl:
+            thumb ||
+            (buf.length <= 2 * 1024 * 1024
+              ? `data:${mime};base64,${img.base64}`
+              : ""),
+        });
+      });
+      return out;
+    };
+
     if (this.activeRuns.has(sessionId)) {
+      const queuedImages = [
+        ...(preSavedImages ?? []),
+        ...saveImagesToWorkspace(images),
+      ];
       const existingQueue = session.queuedPrompts ?? [];
       const nextQueue = [
         ...existingQueue,
         {
           id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           text: prompt,
+          ...(queuedImages.length > 0 ? { images: queuedImages } : {}),
           createdAt: Date.now(),
         },
       ];
@@ -194,48 +245,10 @@ export class SessionRunner {
 
     // Save pasted images inside the project's .smp-attachments/ folder so AI CLIs
     // (Claude Code, Codex, Antigravity) can read them without outside-workspace sandbox blocks.
-    const savedImages: Array<{
-      name: string;
-      mimeType: string;
-      savedPath: string;
-      dataUrl: string;
-    }> = [];
-    if (images && images.length > 0) {
-      const attachDir = path.join(session.cwd, ".smp-attachments");
-      fs.mkdirSync(attachDir, { recursive: true });
-      const ts = Date.now();
-      images.forEach((img, idx) => {
-        if (!img.base64) return;
-        const mime = img.mimeType || "image/png";
-        const ext = mime.includes("jpeg") || mime.includes("jpg")
-          ? "jpg"
-          : mime.includes("webp")
-            ? "webp"
-            : mime.includes("gif")
-              ? "gif"
-              : "png";
-        const fileName = `paste-${ts}-${idx + 1}.${ext}`;
-        const savedPath = path.join(attachDir, fileName);
-        const buf = Buffer.from(img.base64, "base64");
-        fs.writeFileSync(savedPath, buf);
-        const thumb =
-          typeof img.thumbnailDataUrl === "string" &&
-          img.thumbnailDataUrl.startsWith("data:image/") &&
-          img.thumbnailDataUrl.length <= 512 * 1024
-            ? img.thumbnailDataUrl
-            : "";
-        savedImages.push({
-          name: img.name || fileName,
-          mimeType: mime,
-          savedPath,
-          dataUrl:
-            thumb ||
-            (buf.length <= 2 * 1024 * 1024
-              ? `data:${mime};base64,${img.base64}`
-              : ""),
-        });
-      });
-    }
+    const savedImages: QueuedPromptImage[] = [
+      ...(preSavedImages ?? []),
+      ...saveImagesToWorkspace(images),
+    ];
 
     const effectivePrompt =
       savedImages.length > 0
@@ -400,7 +413,14 @@ export class SessionRunner {
             });
             this.emitSession(popped);
             if (nextItem) {
-              void this.sendPrompt(sessionId, nextItem.text, permissionMode);
+              void this.sendPrompt(
+                sessionId,
+                nextItem.text,
+                permissionMode,
+                undefined,
+                undefined,
+                nextItem.images,
+              );
             }
           }
         },
@@ -425,11 +445,13 @@ export class SessionRunner {
     const nextQueue =
       action === "remove"
         ? existing.filter((i) => i.id !== itemId)
-        : existing.map((i) =>
-            i.id === itemId && typeof text === "string"
-              ? { ...i, text: text.trim() }
-              : i,
-          ).filter((i) => i.text.length > 0);
+        : existing
+            .map((i) =>
+              i.id === itemId && typeof text === "string"
+                ? { ...i, text: text.trim() }
+                : i,
+            )
+            .filter((i) => i.text.length > 0 || (i.images && i.images.length > 0));
     const updated = this.store.updateSession(sessionId, {
       queuedPrompts: nextQueue,
     });

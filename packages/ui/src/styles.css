@@ -93,15 +93,31 @@
   /* 34% - 42%: land back on bottom mount with slight compression */
   42% {
     transform: translateY(0) scaleX(1.07) scaleY(0.92);
-    animation-timing-function: ease-out;
+    animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
   }
-  /* 42% - 47%: subtle rubberband overshoot */
-  47% {
-    transform: translateY(0) scaleX(0.97) scaleY(1.03);
+  /* 42% - 60%: damped bobble rebound bounces (each hop smaller than the last) */
+  46% {
+    transform: translateY(-2.4px) scaleX(0.97) scaleY(1.03);
+    animation-timing-function: cubic-bezier(0.32, 0, 0.67, 0);
+  }
+  50% {
+    transform: translateY(0) scaleX(1.04) scaleY(0.96);
+    animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+  }
+  53% {
+    transform: translateY(-1.2px) scaleX(0.99) scaleY(1.015);
+    animation-timing-function: cubic-bezier(0.32, 0, 0.67, 0);
+  }
+  56% {
+    transform: translateY(0) scaleX(1.02) scaleY(0.985);
+    animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+  }
+  58.5% {
+    transform: translateY(-0.5px) scaleX(0.995) scaleY(1.005);
     animation-timing-function: ease-in-out;
   }
-  /* 47% - 50%: settle back to rest, then sit for ~1 second (50% - 100%) */
-  50%,
+  /* 60% - 100%: settled at rest until next cycle (keeps exact 2s frequency) */
+  60%,
   100% {
     transform: translateY(0) scaleX(1) scaleY(1);
   }

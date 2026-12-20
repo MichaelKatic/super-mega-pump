@@ -1,7 +1,10 @@
 import { create } from "zustand";
 import { useDockLayoutStore } from "../layout/useDockLayoutStore.js";
 import { loadUiCache, scheduleUiCacheSave } from "./uiCache.js";
+import { useChatDraftsStore } from "./useChatDraftsStore.js";
 import { useSidebarPrefsStore } from "./useSidebarPrefsStore.js";
+
+const pendingSessionCreations = new Map<string, Promise<Session | null>>();
 import type {
   AccountProfile,
   AiNotesChangeProposal,
@@ -478,12 +481,21 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           }
           // If this is a real user_message matching an optimistic placeholder, replace it in place
           if (msg.data.type === "user_message") {
-            const optIdx = list.findIndex(
-              (e) =>
-                e.type === "user_message" &&
-                e.payload?._optimistic === true &&
-                String(e.payload.text ?? "") === String(msg.data.payload?.text ?? ""),
-            );
+            const incomingResp =
+              typeof msg.data.payload?.inResponseTo === "string"
+                ? msg.data.payload.inResponseTo
+                : null;
+            const optIdx = list.findIndex((e) => {
+              if (e.type !== "user_message" || e.payload?._optimistic !== true) {
+                return false;
+              }
+              if (incomingResp) {
+                return e.payload.inResponseTo === incomingResp;
+              }
+              return (
+                String(e.payload.text ?? "") === String(msg.data.payload?.text ?? "")
+              );
+            });
             if (optIdx >= 0) {
               const replaced = list.slice();
               replaced[optIdx] = msg.data;
@@ -849,30 +861,120 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const t = get().transport;
     const projectId = get().activeProjectId;
     if (!t || !projectId) return null;
-    const session = await t.call("sessions.create", {
+    const project = get().projects.find((p) => p.id === projectId);
+    const now = Date.now();
+    const optId = `opt-sess-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const optSession: Session = {
+      id: optId,
       projectId,
+      folderId: folderId ?? null,
       provider,
       accountId: accountId ?? null,
-      folderId: folderId ?? null,
-    });
-    const tid = chatTabId(session.id);
+      title: "New Session",
+      cwd: project?.rootPath ?? "",
+      externalSessionId: null,
+      source: "pump",
+      originTool: "pump",
+      originMetadataPath: null,
+      starred: false,
+      sortOrder: 0,
+      status: "idle",
+      lastEventSeq: 0,
+      queuedPrompt: null,
+      queuedPrompts: [],
+      touchedFiles: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const optTid = chatTabId(optId);
+    // Optimistic 0ms UI update: open new chat tab immediately without waiting for daemon round-trip
     set((state) => ({
-      sessions: [session, ...state.sessions.filter((s) => s.id !== session.id)],
-      activeSessionId: session.id,
+      sessions: [optSession, ...state.sessions],
+      activeSessionId: optId,
+      eventsBySession: { ...state.eventsBySession, [optId]: [] },
       openTabs: upsertWorkspaceTab(
         state.openTabs,
         {
-          id: tid,
+          id: optTid,
           kind: "chat",
-          sessionId: session.id,
-          projectId: session.projectId,
+          sessionId: optId,
+          projectId,
           pinned: true,
         },
         true,
       ),
-      activeTabId: tid,
+      activeTabId: optTid,
     }));
-    return session;
+
+    const creationPromise = t
+      .call("sessions.create", {
+        projectId,
+        provider,
+        accountId: accountId ?? null,
+        folderId: folderId ?? null,
+      })
+      .then((session) => {
+        const realTid = chatTabId(session.id);
+        // Migrate any draft typed while the session was being created
+        const draftsStore = useChatDraftsStore.getState();
+        const optDraft = draftsStore.drafts[`session:${optId}`];
+        if (optDraft) {
+          draftsStore.setDraft(`session:${session.id}`, optDraft);
+          draftsStore.clearDraft(`session:${optId}`);
+        }
+        set((state) => {
+          const optEvents = state.eventsBySession[optId];
+          const nextEventsBySession = { ...state.eventsBySession };
+          delete nextEventsBySession[optId];
+          if (optEvents && !nextEventsBySession[session.id]) {
+            nextEventsBySession[session.id] = optEvents.map((e) => ({
+              ...e,
+              sessionId: session.id,
+            }));
+          }
+          const nextTabs = state.openTabs.map((tab) =>
+            tab.id === optTid
+              ? { ...tab, id: realTid, sessionId: session.id }
+              : tab,
+          );
+          return {
+            sessions: [
+              session,
+              ...state.sessions.filter(
+                (s) => s.id !== optId && s.id !== session.id,
+              ),
+            ],
+            activeSessionId:
+              state.activeSessionId === optId
+                ? session.id
+                : state.activeSessionId,
+            activeTabId:
+              state.activeTabId === optTid ? realTid : state.activeTabId,
+            openTabs: nextTabs,
+            eventsBySession: nextEventsBySession,
+          };
+        });
+        return session;
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        set((state) => ({
+          lastError: message,
+          sessions: state.sessions.filter((s) => s.id !== optId),
+          openTabs: state.openTabs.filter((tab) => tab.id !== optTid),
+          activeSessionId:
+            state.activeSessionId === optId ? null : state.activeSessionId,
+          activeTabId:
+            state.activeTabId === optTid ? null : state.activeTabId,
+        }));
+        return null;
+      })
+      .finally(() => {
+        pendingSessionCreations.delete(optId);
+      });
+
+    pendingSessionCreations.set(optId, creationPromise);
+    return creationPromise;
   },
 
   async toggleStarSession(sessionId, starred) {
@@ -1094,6 +1196,10 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       if (!created) return;
       sessionId = created.id;
     }
+    // If the active session is still being created optimistically, wait for its real ID
+    // after showing the optimistic message in 0ms
+    const pendingCreate = sessionId ? pendingSessionCreations.get(sessionId) : undefined;
+
     // Sending a prompt pins the conversation tab
     get().pinTab(chatTabId(sessionId));
 
@@ -1103,10 +1209,22 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const now = Date.now();
     const optimisticId = -now;
 
+    const optimisticImages =
+      images && images.length > 0
+        ? images.map((img) => ({
+            name: img.name,
+            mimeType: img.mimeType,
+            dataUrl:
+              img.thumbnailDataUrl ||
+              `data:${img.mimeType || "image/png"};base64,${img.base64}`,
+          }))
+        : undefined;
+
     if (isQueuedFollowUp) {
       const optQueueItem = {
         id: `opt-q-${now}-${Math.random().toString(36).slice(2, 6)}`,
         text: prompt,
+        ...(optimisticImages ? { images: optimisticImages } : {}),
         createdAt: now,
       };
       set((state) => ({
@@ -1124,16 +1242,6 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       const existingEvents = get().eventsBySession[sessionId] ?? [];
       const nextSeq =
         existingEvents.reduce((m, e) => (e.seq > m ? e.seq : m), 0) + 1;
-      const optimisticImages =
-        images && images.length > 0
-          ? images.map((img) => ({
-              name: img.name,
-              mimeType: img.mimeType,
-              dataUrl:
-                img.thumbnailDataUrl ||
-                `data:${img.mimeType || "image/png"};base64,${img.base64}`,
-            }))
-          : undefined;
       const optimisticEvent: JournalEvent = {
         id: optimisticId,
         sessionId,
@@ -1159,9 +1267,16 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       }));
     }
 
+    let resolvedSessionId = sessionId;
+    if (pendingCreate) {
+      const real = await pendingCreate;
+      if (!real) return;
+      resolvedSessionId = real.id;
+    }
+
     try {
       const updated = await t.call("sessions.sendPrompt", {
-        sessionId,
+        sessionId: resolvedSessionId,
         prompt,
         permissionMode,
         ...(modelId && modelId !== "auto" ? { modelId } : {}),
@@ -1176,12 +1291,12 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         lastError: message,
         eventsBySession: {
           ...state.eventsBySession,
-          [sessionId]: (state.eventsBySession[sessionId] ?? []).filter(
+          [resolvedSessionId]: (state.eventsBySession[resolvedSessionId] ?? []).filter(
             (e) => e.id !== optimisticId,
           ),
         },
         sessions: prevSession
-          ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
+          ? state.sessions.map((s) => (s.id === resolvedSessionId ? prevSession : s))
           : state.sessions,
       }));
     }
@@ -1204,7 +1319,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
                     ? { ...i, text: text.trim() }
                     : i,
                 )
-                .filter((i) => i.text.length > 0);
+                .filter((i) => i.text.length > 0 || (i.images && i.images.length > 0));
         return {
           ...s,
           queuedPrompt: nextQueue[0]?.text ?? null,
@@ -1238,12 +1353,60 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const sessionId = get().activeSessionId;
     if (!t || !sessionId) return;
     get().pinTab(chatTabId(sessionId));
-    await t.call("sessions.respondInput", {
+
+    // Optimistic 0ms UI update: flip approval/question card immediately and set session running
+    const prevSession = get().sessions.find((s) => s.id === sessionId);
+    const now = Date.now();
+    const optimisticId = -now;
+    const existingEvents = get().eventsBySession[sessionId] ?? [];
+    const nextSeq =
+      existingEvents.reduce((m, e) => (e.seq > m ? e.seq : m), 0) + 1;
+    const optimisticEvent: JournalEvent = {
+      id: optimisticId,
       sessionId,
-      promptId,
-      response,
-      approved,
-    });
+      seq: nextSeq,
+      type: "user_message",
+      payload: {
+        text: response,
+        inResponseTo: promptId,
+        approved,
+        _optimistic: true,
+      },
+      createdAt: now,
+    };
+
+    set((state) => ({
+      eventsBySession: {
+        ...state.eventsBySession,
+        [sessionId]: [...(state.eventsBySession[sessionId] ?? []), optimisticEvent],
+      },
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, status: "running", updatedAt: now } : s,
+      ),
+    }));
+
+    try {
+      await t.call("sessions.respondInput", {
+        sessionId,
+        promptId,
+        response,
+        approved,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      set((state) => ({
+        lastError: message,
+        eventsBySession: {
+          ...state.eventsBySession,
+          [sessionId]: (state.eventsBySession[sessionId] ?? []).filter(
+            (e) => e.id !== optimisticId,
+          ),
+        },
+        sessions: prevSession
+          ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
+          : state.sessions,
+      }));
+    }
   },
 
   async pauseSession(sessionId) {

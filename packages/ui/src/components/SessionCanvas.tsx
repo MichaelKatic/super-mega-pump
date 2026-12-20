@@ -2253,9 +2253,36 @@ export const SessionCanvas: React.FC = memo(() => {
                       <span className="mt-0.5 shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
                         #{qIdx + 1}
                       </span>
-                      <span className="line-clamp-2 whitespace-pre-wrap break-words leading-relaxed">
-                        {qItem.text}
-                      </span>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        {qItem.images && qItem.images.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {qItem.images.map((img, imgIdx) => (
+                              <div
+                                key={`${img.savedPath || img.name}-${imgIdx}`}
+                                className="overflow-hidden rounded border border-cyan-500/30 bg-[#0d1117]"
+                                title={img.name}
+                              >
+                                {img.dataUrl ? (
+                                  <img
+                                    src={img.dataUrl}
+                                    alt={img.name}
+                                    className="block h-10 w-10 object-cover"
+                                  />
+                                ) : (
+                                  <span className="block px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
+                                    {img.name}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {qItem.text && (
+                          <span className="block line-clamp-2 whitespace-pre-wrap break-words leading-relaxed">
+                            {qItem.text}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <button

@@ -328,11 +328,6 @@ export async function startPumpDaemon(options?: {
         const p = params as DaemonMethodMap["sessions.create"]["params"];
         const project = store.getProject(p.projectId);
         if (!project) throw new Error(`Project not found: ${p.projectId}`);
-        try {
-          toolPolicies.scanProjectTools(project.id, project.rootPath, true);
-        } catch {
-          // Non-fatal
-        }
         const created = store.createSession({
           projectId: project.id,
           folderId: p.folderId ?? null,
@@ -342,6 +337,14 @@ export async function startPumpDaemon(options?: {
           cwd: project.rootPath,
         });
         broadcast({ event: "session.updated", data: created });
+        // Refresh project tool metadata asynchronously so New Chat returns in <1ms
+        setImmediate(() => {
+          try {
+            toolPolicies.scanProjectTools(project.id, project.rootPath, false);
+          } catch {
+            // Non-fatal
+          }
+        });
         return created as DaemonMethodMap[M]["result"];
       }
 

@@ -52,6 +52,9 @@ function parseQueuedPrompts(raw: string | null): QueuedPromptItem[] {
           .map((x) => ({
             id: x.id,
             text: x.text,
+            ...(Array.isArray(x.images) && x.images.length > 0
+              ? { images: x.images }
+              : {}),
             createdAt: typeof x.createdAt === "number" ? x.createdAt : 0,
           }));
       }
@@ -63,7 +66,9 @@ function parseQueuedPrompts(raw: string | null): QueuedPromptItem[] {
 }
 
 function serializeQueuedPrompts(items: QueuedPromptItem[]): string | null {
-  const cleaned = items.filter((i) => i.text.trim().length > 0);
+  const cleaned = items.filter(
+    (i) => i.text.trim().length > 0 || (i.images && i.images.length > 0),
+  );
   if (cleaned.length === 0) return null;
   return JSON.stringify(cleaned);
 }
