@@ -939,6 +939,12 @@ const PERMISSION_MODES: Array<{
   icon: React.ReactNode;
 }> = [
   {
+    value: "bypassPermissions",
+    label: "Brave",
+    description: "Auto-accept all edits and risky commands without asking",
+    icon: <Flame className="h-3.5 w-3.5 shrink-0 text-rose-400" />,
+  },
+  {
     value: "acceptEdits",
     label: "Accept Edits",
     description: "Auto-approve file edits; ask before risky commands",
@@ -949,12 +955,6 @@ const PERMISSION_MODES: Array<{
     label: "Auto",
     description: "Run tools and edits autonomously",
     icon: <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-400" />,
-  },
-  {
-    value: "bypassPermissions",
-    label: "Brave",
-    description: "Auto-accept all edits and risky commands without asking",
-    icon: <Flame className="h-3.5 w-3.5 shrink-0 text-rose-400" />,
   },
   {
     value: "manual",
