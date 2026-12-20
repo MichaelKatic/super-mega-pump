@@ -170,6 +170,8 @@ type ToolDisplayItem = {
   input: unknown;
   result?: string;
   isError?: boolean;
+  startedAt?: number;
+  finishedAt?: number;
 };
 
 type DisplayItem =
@@ -335,6 +337,7 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
           key: `ev-${ev.seq}`,
           toolName: String(p.toolName ?? "tool"),
           input: p.input ?? {},
+          startedAt: ev.createdAt,
         });
         break;
 
@@ -343,6 +346,7 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
         if (lastTool && lastTool.kind === "tool" && lastTool.result === undefined) {
           lastTool.result = String(p.content ?? "");
           lastTool.isError = Boolean(p.isError);
+          lastTool.finishedAt = ev.createdAt;
         }
         break;
       }
@@ -398,6 +402,217 @@ interface SubagentPayload {
   transcript?: Array<{ role: "assistant" | "tool" | "system"; text: string }>;
 }
 
+function getFileBadge(fileName: string): { label: string; colorClass: string } | null {
+  const dot = fileName.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = fileName.slice(dot + 1).toLowerCase();
+  switch (ext) {
+    case "ts":
+    case "tsx":
+      return { label: "TS", colorClass: "text-sky-400" };
+    case "js":
+    case "jsx":
+    case "mjs":
+    case "cjs":
+      return { label: "JS", colorClass: "text-amber-300" };
+    case "html":
+    case "htm":
+    case "xml":
+    case "svg":
+      return { label: "</>", colorClass: "text-orange-400" };
+    case "css":
+    case "scss":
+      return { label: "#", colorClass: "text-blue-400" };
+    case "json":
+      return { label: "{}", colorClass: "text-yellow-300" };
+    case "md":
+    case "mdx":
+      return { label: "MD", colorClass: "text-slate-300" };
+    case "py":
+      return { label: "PY", colorClass: "text-emerald-400" };
+    case "cs":
+      return { label: "C#", colorClass: "text-violet-400" };
+    case "sh":
+    case "ps1":
+    case "bat":
+      return { label: "$_", colorClass: "text-emerald-300" };
+    default:
+      return null;
+  }
+}
+
+function getBaseName(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slash = normalized.lastIndexOf("/");
+  return slash >= 0 ? normalized.slice(slash + 1) : normalized;
+}
+
+function truncateTask(s: string, max = 72): string {
+  const oneLine = s.replace(/\s+/g, " ").trim();
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
+}
+
+interface FormattedToolStep {
+  verb: string;
+  fileName?: string;
+  fileBadge?: { label: string; colorClass: string } | null;
+  lineRange?: string;
+  detail?: string;
+}
+
+function formatToolStep(
+  tool: ToolDisplayItem,
+  tense: "present" | "past",
+): FormattedToolStep {
+  const input =
+    tool.input && typeof tool.input === "object"
+      ? (tool.input as Record<string, unknown>)
+      : {};
+  const name = tool.toolName;
+  const lower = name.toLowerCase();
+
+  const filePath =
+    typeof input.file_path === "string"
+      ? input.file_path
+      : typeof input.path === "string"
+        ? input.path
+        : typeof input.Path === "string"
+          ? input.Path
+          : typeof input.TargetFile === "string"
+            ? input.TargetFile
+            : "";
+
+  const startLine =
+    typeof input.offset === "number"
+      ? input.offset
+      : typeof input.StartLine === "number"
+        ? input.StartLine
+        : undefined;
+  const endLine =
+    typeof input.limit === "number" && startLine !== undefined
+      ? startLine + input.limit - 1
+      : typeof input.EndLine === "number"
+        ? input.EndLine
+        : undefined;
+  const lineRange =
+    startLine !== undefined && endLine !== undefined
+      ? `#L${startLine}-${endLine}`
+      : startLine !== undefined
+        ? `#L${startLine}`
+        : undefined;
+
+  if (
+    lower === "bash" ||
+    lower === "powershell" ||
+    lower === "run_command" ||
+    lower === "execute_command"
+  ) {
+    const desc =
+      (typeof input.description === "string" && input.description.trim()) ||
+      (typeof input.toolSummary === "string" && input.toolSummary.trim()) ||
+      (typeof input.command === "string" && input.command.trim()) ||
+      (typeof input.CommandLine === "string" && input.CommandLine.trim()) ||
+      name;
+    return {
+      verb: tense === "present" ? "Running" : "Ran",
+      detail: truncateTask(desc),
+    };
+  }
+
+  if (lower === "read" || lower === "read_file" || lower === "view_file") {
+    const base = filePath ? getBaseName(filePath) : "file";
+    return {
+      verb: tense === "present" ? "Reading" : "Analyzed",
+      fileName: base,
+      fileBadge: getFileBadge(base),
+      lineRange,
+    };
+  }
+
+  if (
+    lower === "edit" ||
+    lower === "edit_file" ||
+    lower === "multiedit" ||
+    lower === "replace_file_content"
+  ) {
+    const base = filePath ? getBaseName(filePath) : "file";
+    return {
+      verb: tense === "present" ? "Editing" : "Edited",
+      fileName: base,
+      fileBadge: getFileBadge(base),
+    };
+  }
+
+  if (lower === "write" || lower === "write_file" || lower === "write_to_file") {
+    const base = filePath ? getBaseName(filePath) : "file";
+    return {
+      verb: tense === "present" ? "Writing" : "Wrote",
+      fileName: base,
+      fileBadge: getFileBadge(base),
+    };
+  }
+
+  if (lower === "grep" || lower === "grep_search") {
+    const pat =
+      (typeof input.pattern === "string" && input.pattern) ||
+      (typeof input.query === "string" && input.query) ||
+      "";
+    return {
+      verb: tense === "present" ? "Searching" : "Searched",
+      detail: pat ? truncateTask(pat, 56) : "codebase",
+    };
+  }
+
+  if (lower === "glob" || lower === "find_by_name") {
+    const pat = typeof input.pattern === "string" ? input.pattern : "";
+    return {
+      verb: tense === "present" ? "Finding" : "Found",
+      detail: pat ? truncateTask(pat, 56) : "files",
+    };
+  }
+
+  if (lower === "websearch" || lower === "search_web" || lower === "webfetch") {
+    const q =
+      (typeof input.query === "string" && input.query) ||
+      (typeof input.url === "string" && input.url) ||
+      "";
+    return {
+      verb: tense === "present" ? "Searching" : "Searched",
+      detail: q ? truncateTask(q, 56) : "the web",
+    };
+  }
+
+  if (lower === "task" || lower === "agent" || lower === "invoke_subagent") {
+    const desc =
+      (typeof input.description === "string" && input.description) ||
+      (typeof input.role === "string" && input.role) ||
+      (typeof input.prompt === "string" && input.prompt) ||
+      "subagent";
+    return {
+      verb: tense === "present" ? "Running" : "Ran",
+      detail: truncateTask(desc, 64),
+    };
+  }
+
+  const fallbackDesc =
+    (typeof input.description === "string" && input.description) ||
+    (typeof input.toolSummary === "string" && input.toolSummary) ||
+    (filePath ? getBaseName(filePath) : "");
+  return {
+    verb: tense === "present" ? `Running ${name}` : name,
+    detail: fallbackDesc ? truncateTask(fallbackDesc, 60) : undefined,
+  };
+}
+
+function formatDurationShort(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 1) return "";
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
 const ToolCard: React.FC<{
   item: Extract<DisplayItem, { kind: "tool" }>;
 }> = memo(({ item }) => {
@@ -410,35 +625,31 @@ const ToolCard: React.FC<{
     const transcript = Array.isArray(sub.transcript) ? sub.transcript : [];
 
     return (
-      <div className="rounded-lg border border-violet-500/30 bg-[#0d1117] text-xs">
+      <div className="text-xs">
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
-          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-violet-500/10"
+          className="group inline-flex max-w-full items-center gap-1.5 text-left text-[13px] text-slate-400 transition hover:text-slate-200"
         >
-          <span className="flex min-w-0 items-center gap-2 text-[11px] text-slate-200">
-            <Bot className="h-3.5 w-3.5 shrink-0 text-violet-400" />
-            <span className="truncate font-medium">
-              Spawned subagent: {roleLabel}
-            </span>
-            <span className="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-300">
-              {typeLabel}
-            </span>
+          <Bot className="h-3.5 w-3.5 shrink-0 text-violet-400/80" />
+          <span className="truncate">
+            Spawned subagent: <span className="text-slate-300">{roleLabel}</span>
           </span>
-          <span className="flex shrink-0 items-center gap-2 text-[11px] text-slate-400">
-            <span>
-              {transcript.length} {transcript.length === 1 ? "entry" : "entries"}
-            </span>
-            {open ? (
-              <ChevronDown className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
-            )}
+          <span className="shrink-0 font-mono text-[10px] text-violet-300/80">
+            {typeLabel}
           </span>
+          <span className="shrink-0 text-[11px] text-slate-500">
+            ({transcript.length})
+          </span>
+          {open ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+          )}
         </button>
 
         {open && (
-          <div className="space-y-2.5 border-t border-slate-800/80 bg-[#090b10] p-3 text-xs">
+          <div className="mt-2 space-y-2.5 border-l border-slate-800/90 pl-3 text-xs">
             {sub.prompt && (
               <div>
                 <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
@@ -485,43 +696,66 @@ const ToolCard: React.FC<{
     );
   }
 
+  const formatted = formatToolStep(
+    item,
+    item.result === undefined ? "present" : "past",
+  );
+
   return (
-    <div className="rounded-lg border bg-[#0d1117] text-xs">
+    <div className="text-[13px] leading-snug">
       <button
+        type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between px-3 py-2 text-left hover:bg-slate-800/40"
+        className="group inline-flex max-w-full items-center gap-1.5 text-left text-slate-400 transition hover:text-slate-200"
       >
-        <span className="flex items-center gap-2 font-mono text-[11px] text-slate-200">
-          <Wrench className="h-3.5 w-3.5 text-cyan-400" />
-          <span>{item.toolName}</span>
-        </span>
-        <span className="flex items-center gap-2 text-[11px] text-slate-400">
-          {item.result !== undefined && (
-            <span className={item.isError ? "text-rose-400" : "text-emerald-400"}>
-              {item.isError ? "error" : "done"}
+        <span className="shrink-0">{formatted.verb}</span>
+        {formatted.fileName && (
+          <span className="inline-flex min-w-0 items-center gap-1">
+            {formatted.fileBadge && (
+              <span
+                className={`shrink-0 font-mono text-[10px] font-bold tracking-tight ${formatted.fileBadge.colorClass}`}
+              >
+                {formatted.fileBadge.label}
+              </span>
+            )}
+            <span className="truncate text-slate-300 group-hover:text-slate-100">
+              {formatted.fileName}
             </span>
-          )}
-          {open ? (
-            <ChevronDown className="h-3.5 w-3.5" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5" />
-          )}
-        </span>
+            {formatted.lineRange && (
+              <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                {formatted.lineRange}
+              </span>
+            )}
+          </span>
+        )}
+        {formatted.detail && (
+          <span className="truncate text-slate-300 group-hover:text-slate-100">
+            {formatted.detail}
+          </span>
+        )}
+        {item.isError && (
+          <span className="shrink-0 text-[11px] text-rose-400">error</span>
+        )}
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-slate-500 transition group-hover:text-slate-300" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-slate-500 transition group-hover:text-slate-300" />
+        )}
       </button>
       {open && (
-        <div className="space-y-2 border-t bg-[#090b10] p-3 font-mono text-[11px]">
+        <div className="mt-1.5 space-y-2 border-l border-slate-800/90 pl-3 font-mono text-[11px]">
           <div>
-            <div className="mb-1 text-[10px] uppercase text-slate-500">Input</div>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-slate-300">
+            <div className="mb-0.5 text-[10px] uppercase text-slate-500">Input</div>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-[#0d1117]/80 p-2 text-slate-300">
               {JSON.stringify(item.input, null, 2)}
             </pre>
           </div>
           {item.result !== undefined && (
             <div>
-              <div className="mb-1 text-[10px] uppercase text-slate-500">
+              <div className="mb-0.5 text-[10px] uppercase text-slate-500">
                 Output
               </div>
-              <pre className="max-h-48 overflow-auto whitespace-pre-wrap text-slate-300">
+              <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-[#0d1117]/80 p-2 text-slate-300">
                 {item.result}
               </pre>
             </div>
@@ -796,50 +1030,80 @@ const ToolGroupCard: React.FC<{
   isWorking: boolean;
 }> = memo(({ tools, isWorking }) => {
   const [open, setOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isWorking) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isWorking]);
+
+  const firstStart = tools.find((t) => typeof t.startedAt === "number")?.startedAt;
+  const lastEnd = [...tools]
+    .reverse()
+    .find((t) => typeof t.finishedAt === "number" || typeof t.startedAt === "number");
+  const endMs = isWorking
+    ? nowMs
+    : (lastEnd?.finishedAt ?? lastEnd?.startedAt ?? firstStart ?? nowMs);
+  const durationLabel =
+    firstStart !== undefined ? formatDurationShort(Math.max(0, endMs - firstStart)) : "";
+
+  const activeTool = tools[tools.length - 1];
+  const currentStep = activeTool ? formatToolStep(activeTool, "present") : null;
+  const currentTitle = currentStep
+    ? [
+        currentStep.verb,
+        currentStep.fileName
+          ? `${currentStep.fileName}${currentStep.lineRange ? ` ${currentStep.lineRange}` : ""}`
+          : currentStep.detail,
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : "Working";
+
   const errorCount = tools.filter((t) => t.isError).length;
 
   return (
-    <div className="rounded-lg border border-slate-800/80 bg-[#0d1117]/80 text-xs">
+    <div className="py-0.5 text-[13px]">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-slate-800/40"
+        className="group inline-flex max-w-full items-center gap-2 text-left text-slate-400 transition hover:text-slate-200"
       >
-        <span className="flex items-center gap-2">
-          {isWorking ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-400" />
-          ) : (
-            <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          )}
-          <span
-            className={`font-medium ${
-              isWorking ? "text-cyan-200" : "text-slate-200"
-            }`}
-          >
-            {isWorking ? "Working" : "Work done"}
-          </span>
-          <span className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            {tools.length} {tools.length === 1 ? "step" : "steps"}
-          </span>
-          {errorCount > 0 && (
-            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
-              {errorCount} {errorCount === 1 ? "error" : "errors"}
+        <span className={`truncate ${isWorking ? "text-slate-300" : "text-slate-400"}`}>
+          {isWorking ? currentTitle : "Work done"}
+        </span>
+        {durationLabel ? (
+          <span className="shrink-0 text-slate-500">{durationLabel}</span>
+        ) : (
+          !isWorking && (
+            <span className="shrink-0 text-slate-500">
+              {tools.length} {tools.length === 1 ? "step" : "steps"}
             </span>
-          )}
-        </span>
-        <span className="text-slate-400">
-          {open ? (
-            <ChevronDown className="h-3.5 w-3.5" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5" />
-          )}
-        </span>
+          )
+        )}
+        {errorCount > 0 && (
+          <span className="shrink-0 text-[11px] text-rose-400/90">
+            {errorCount} {errorCount === 1 ? "error" : "errors"}
+          </span>
+        )}
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:text-slate-300" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:text-slate-300" />
+        )}
       </button>
+
       {open && (
-        <div className="space-y-1.5 border-t border-slate-800/80 bg-[#090b10]/60 p-2">
+        <div className="mt-2.5 space-y-2 pl-4">
           {tools.map((t) => (
             <ToolCard key={t.key} item={t} />
           ))}
+          {isWorking && (
+            <div className="animate-pulse pt-0.5 text-[13px] text-slate-500">
+              Working
+            </div>
+          )}
         </div>
       )}
     </div>
