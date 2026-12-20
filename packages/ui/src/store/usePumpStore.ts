@@ -1466,19 +1466,69 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   async pauseSession(sessionId) {
     const t = get().transport;
     if (!t) return;
-    await t.call("sessions.pause", { sessionId });
+    const prev = get().sessions.find((s) => s.id === sessionId);
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, status: "paused_for_update" } : s,
+      ),
+    }));
+    try {
+      await t.call("sessions.pause", { sessionId });
+    } catch (err: unknown) {
+      if (prev) {
+        set((state) => ({
+          lastError: err instanceof Error ? err.message : String(err),
+          sessions: state.sessions.map((s) => (s.id === sessionId ? prev : s)),
+        }));
+      }
+    }
   },
 
   async resumeSession(sessionId) {
     const t = get().transport;
     if (!t) return;
-    await t.call("sessions.resume", { sessionId });
+    const prev = get().sessions.find((s) => s.id === sessionId);
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, status: "running" } : s,
+      ),
+    }));
+    try {
+      await t.call("sessions.resume", { sessionId });
+    } catch (err: unknown) {
+      if (prev) {
+        set((state) => ({
+          lastError: err instanceof Error ? err.message : String(err),
+          sessions: state.sessions.map((s) => (s.id === sessionId ? prev : s)),
+        }));
+      }
+    }
   },
 
   async abortSession(sessionId) {
     const t = get().transport;
     if (!t) return;
-    await t.call("sessions.abort", { sessionId });
+    const prev = get().sessions.find((s) => s.id === sessionId);
+    set((state) => {
+      const nextAct = { ...state.activityBySession };
+      delete nextAct[sessionId];
+      return {
+        activityBySession: nextAct,
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, status: "idle" } : s,
+        ),
+      };
+    });
+    try {
+      await t.call("sessions.abort", { sessionId });
+    } catch (err: unknown) {
+      if (prev) {
+        set((state) => ({
+          lastError: err instanceof Error ? err.message : String(err),
+          sessions: state.sessions.map((s) => (s.id === sessionId ? prev : s)),
+        }));
+      }
+    }
   },
 
   async gracefulDrain() {
@@ -1499,8 +1549,19 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   async setAutoResume(enabled) {
     const t = get().transport;
     if (!t) return;
-    const daemonStatus = await t.call("daemon.setAutoResume", { enabled });
-    set({ daemonStatus });
+    const prev = get().daemonStatus;
+    if (prev) {
+      set({ daemonStatus: { ...prev, autoResumeOnBoot: enabled } });
+    }
+    try {
+      const daemonStatus = await t.call("daemon.setAutoResume", { enabled });
+      set({ daemonStatus });
+    } catch (err: unknown) {
+      set({
+        daemonStatus: prev,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
   },
 
   async refreshChanges() {
@@ -1560,17 +1621,40 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   async setDefaultAccount(accountId) {
     const t = get().transport;
     if (!t) return;
-    await t.call("accounts.setDefault", { accountId });
-    const accounts = await t.call("accounts.list", {});
-    set({ accounts });
+    const prev = get().accounts;
+    const target = prev.find((a) => a.id === accountId);
+    if (target) {
+      set({
+        accounts: prev.map((a) =>
+          a.provider === target.provider
+            ? { ...a, isDefault: a.id === accountId }
+            : a,
+        ),
+      });
+    }
+    try {
+      await t.call("accounts.setDefault", { accountId });
+    } catch (err: unknown) {
+      set({
+        accounts: prev,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
   },
 
   async deleteAccount(accountId) {
     const t = get().transport;
     if (!t) return;
-    await t.call("accounts.delete", { accountId });
-    const accounts = await t.call("accounts.list", {});
-    set({ accounts });
+    const prev = get().accounts;
+    set({ accounts: prev.filter((a) => a.id !== accountId) });
+    try {
+      await t.call("accounts.delete", { accountId });
+    } catch (err: unknown) {
+      set({
+        accounts: prev,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
   },
 
   openLoginTerminal(accountId, command) {
@@ -1617,9 +1701,20 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   async updateTaskModel(taskId, modelId) {
     const t = get().transport;
     if (!t) return;
-    const taskRules = await t.call("models.updateTask", { taskId, modelId });
-    const costEstimate = await t.call("models.estimateCost", {});
-    set({ taskRules, costEstimate });
+    const prev = get().taskRules;
+    set({
+      taskRules: prev.map((r) => (r.id === taskId ? { ...r, modelId } : r)),
+    });
+    try {
+      const taskRules = await t.call("models.updateTask", { taskId, modelId });
+      const costEstimate = await t.call("models.estimateCost", {});
+      set({ taskRules, costEstimate });
+    } catch (err: unknown) {
+      set({
+        taskRules: prev,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
   },
 
   async addTaskRule(input) {

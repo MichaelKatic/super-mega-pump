@@ -46,6 +46,26 @@ function pathBelongsToProject(candidatePath: string, projectRoot: string): boole
   return cand.startsWith(root + sep);
 }
 
+function isTempProjectPath(p: string): boolean {
+  const norm = p.replaceAll("\\", "/").toLowerCase();
+  const tmpNorm = os.tmpdir().replaceAll("\\", "/").toLowerCase();
+  return (
+    (tmpNorm.length > 1 && norm.startsWith(tmpNorm)) ||
+    norm.includes("/appdata/local/temp/") ||
+    norm.startsWith("/tmp/") ||
+    norm.startsWith("/private/tmp/")
+  );
+}
+
+function countDirEntriesQuick(dir: string, limit = 500): number {
+  try {
+    const entries = fs.readdirSync(dir);
+    return Math.min(entries.length, limit + 1);
+  } catch {
+    return 0;
+  }
+}
+
 async function capRecentFilesPerDir(
   files: string[],
   maxPerDir = 150,
@@ -468,6 +488,8 @@ async function parseClaudeFile(
   let firstTs = stat.birthtimeMs || stat.mtimeMs;
   let lastTs = stat.mtimeMs;
   let hasSdkProbeOrigin = false;
+  let hasSidechainFlag = false;
+  let isSdkCli = false;
   let explicitTitle: string | null = null;
   let summaryTitle: string | null = null;
 
@@ -475,6 +497,12 @@ async function parseClaudeFile(
     if (!line.trim()) continue;
     try {
       const entry = JSON.parse(line) as Record<string, unknown>;
+      if (entry.isSidechain === true) {
+        hasSidechainFlag = true;
+      }
+      if (entry.entrypoint === "sdk-cli") {
+        isSdkCli = true;
+      }
       if (!cwd && typeof entry.cwd === "string") cwd = entry.cwd;
       if (
         entry.type === "custom-title" &&
@@ -547,6 +575,8 @@ async function parseClaudeFile(
   ) {
     return null;
   }
+  if (hasSidechainFlag) return null;
+  if (isSdkCli && cwd && isTempProjectPath(cwd)) return null;
   const firstUser = userMessages[0]?.text ?? "Claude CLI Session";
   const resolvedExplicit = explicitTitle ?? summaryTitle;
   const title = (resolvedExplicit ?? firstUser)
@@ -888,7 +918,9 @@ export class MultiToolCollector {
       const w = chokidar.watch(dir, {
         ignoreInitial: true,
         depth: 4,
-        awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 150 },
+        usePolling: false,
+        ignored: /(^|[\\/])(steps|scratch|browser_sandbox|\.user_uploaded|node_modules|\.git)([\\/]|$)/,
+        awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 250 },
       });
       w.on("add", (f) => {
         if (f.endsWith(ext)) handler(f);
@@ -899,18 +931,20 @@ export class MultiToolCollector {
       this.watchers.push(w);
     };
 
-    // Watch ONLY the encoded Claude folders of the user's actual projects (depth: 1),
-    // never the entire ~/.claude/projects tree (which can contain 20,000+ Temp batch-job files).
+    // Watch ONLY the encoded Claude folders of the user's real (non-Temp) projects (depth: 1),
+    // and skip any batch-job folder with >500 files so chokidar never stalls the daemon event loop.
     for (const proj of this.store.listProjects()) {
+      if (isTempProjectPath(proj.rootPath)) continue;
       const encodedDir = path.join(
         this.roots.claudeProjectsDir,
         encodeClaudeProjectDirName(proj.rootPath),
       );
-      if (fs.existsSync(encodedDir)) {
+      if (fs.existsSync(encodedDir) && countDirEntriesQuick(encodedDir, 500) <= 500) {
         const w = chokidar.watch(encodedDir, {
           ignoreInitial: true,
           depth: 1,
-          awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 150 },
+          usePolling: false,
+          awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 250 },
         });
         w.on("add", (f) => {
           if (f.endsWith(".jsonl")) {
@@ -1334,9 +1368,10 @@ export class MultiToolCollector {
       else if (res === "updated") updatedCount++;
     };
 
-    // 1. Claude Code — walk ONLY the encoded folders belonging to tracked projects
+    // 1. Claude Code — walk ONLY the encoded folders belonging to real (non-Temp) tracked projects
     // so unrelated Temp / batch-job folders with 20,000+ files are never touched.
     for (const proj of projects) {
+      if (isTempProjectPath(proj.rootPath)) continue;
       const encodedDir = path.join(
         this.roots.claudeProjectsDir,
         encodeClaudeProjectDirName(proj.rootPath),
