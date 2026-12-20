@@ -1,6 +1,100 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+async function runGitSafe(
+  cwd: string,
+  args: string[],
+  timeoutMs = 3500,
+): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync("git", args, {
+      cwd,
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return stdout;
+  } catch {
+    return null;
+  }
+}
+
+async function captureGitCheckpoint(cwd: string): Promise<{
+  gitRef: string | null;
+  gitHead: string | null;
+  untrackedFiles: string[];
+} | null> {
+  const head = (await runGitSafe(cwd, ["rev-parse", "HEAD"]))?.trim() ?? null;
+  if (!head) return null;
+  const [stashRefRaw, untrackedRaw] = await Promise.all([
+    runGitSafe(cwd, ["stash", "create"]),
+    runGitSafe(cwd, ["ls-files", "--others", "--exclude-standard"]),
+  ]);
+  const stashRef = stashRefRaw?.trim() || null;
+  const untrackedFiles = (untrackedRaw ?? "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return {
+    gitRef: stashRef ?? head,
+    gitHead: head,
+    untrackedFiles,
+  };
+}
+
+async function restoreGitCheckpoint(
+  cwd: string,
+  checkpoint: {
+    gitRef: string | null;
+    gitHead: string | null;
+    untrackedFiles: string[];
+  },
+): Promise<number> {
+  const targetRef = checkpoint.gitRef ?? checkpoint.gitHead;
+  if (!targetRef) return 0;
+
+  let revertedCount = 0;
+  // Restore tracked files to exact checkpoint snapshot
+  const diffRaw = await runGitSafe(cwd, ["diff", "--name-only", targetRef]);
+  const changedTracked = (diffRaw ?? "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (changedTracked.length > 0) {
+    await runGitSafe(cwd, ["checkout", targetRef, "--", "."], 6000);
+    revertedCount += changedTracked.length;
+  }
+
+  // Remove newly created untracked files that did not exist at checkpoint time
+  const currentUntrackedRaw = await runGitSafe(cwd, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+  ]);
+  const allowedUntracked = new Set(checkpoint.untrackedFiles);
+  const currentUntracked = (currentUntrackedRaw ?? "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const rel of currentUntracked) {
+    if (allowedUntracked.has(rel) || rel.startsWith(".smp-attachments/")) {
+      continue;
+    }
+    try {
+      const full = path.join(cwd, rel);
+      fs.rmSync(full, { force: true });
+      revertedCount++;
+    } catch {
+      // ignore individual unlink failures
+    }
+  }
+  return revertedCount;
+}
 import type {
   ChatImageAttachment,
   JournalEvent,
@@ -361,6 +455,20 @@ export class SessionRunner {
         ...(savedImages.length > 0 ? { images: savedImages } : {}),
       });
       this.emitEvent(userEvent);
+      // Capture a fast non-destructive git checkpoint before the AI modifies files
+      void captureGitCheckpoint(session.cwd)
+        .then((cp) => {
+          if (cp) {
+            this.store.saveCheckpoint(
+              sessionId,
+              userEvent.seq,
+              cp.gitRef,
+              cp.gitHead,
+              cp.untrackedFiles,
+            );
+          }
+        })
+        .catch(() => {});
     }
 
     const runningSession = this.store.updateSession(sessionId, {
@@ -692,6 +800,88 @@ export class SessionRunner {
     active.pausingForUpdate = forUpdate;
     await active.handle.pause();
     return this.store.getSession(sessionId)!;
+  }
+
+  async rewindSession(params: {
+    sessionId: string;
+    toSeq: number;
+    includeTarget?: boolean;
+    revertFiles?: boolean;
+    editedPrompt?: string;
+  }): Promise<{
+    session: Session;
+    revertedBranch: Session;
+    events: JournalEvent[];
+    revertedFileCount: number;
+  }> {
+    const { sessionId, toSeq, includeTarget = false, revertFiles = false, editedPrompt } = params;
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+
+    // Stop any active execution first
+    if (this.activeRuns.has(sessionId)) {
+      this.abortSession(sessionId);
+    }
+
+    const allEvents = this.store.getEvents(sessionId);
+    const keepUpToSeq = includeTarget ? toSeq : Math.max(0, toSeq - 1);
+
+    // Preserve the pre-rewind conversation timeline as a grayed-out reverted branch child
+    const targetEv = allEvents.find((e) => e.seq === toSeq);
+    const snippet = String(targetEv?.payload.text ?? session.title)
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 48);
+    const revertedBranch = this.store.createSession({
+      projectId: session.projectId,
+      folderId: session.folderId,
+      provider: session.provider,
+      accountId: session.accountId,
+      parentSessionId: session.id,
+      branchedFromSeq: toSeq,
+      title: `Reverted: ${snippet || session.title}`.slice(0, 96),
+      cwd: session.cwd,
+      source: session.source,
+      originTool: session.originTool,
+      status: "completed",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    for (const ev of allEvents) {
+      this.store.appendEvent(revertedBranch.id, ev.type, ev.payload);
+    }
+    this.emitSession(revertedBranch);
+
+    // Optionally revert workspace file changes back to the checkpoint taken at toSeq
+    let revertedFileCount = 0;
+    if (revertFiles) {
+      const checkpoint = this.store.getCheckpoint(sessionId, toSeq);
+      if (checkpoint) {
+        revertedFileCount = await restoreGitCheckpoint(session.cwd, checkpoint);
+      }
+    }
+
+    // Truncate parent session events back to the rewind point and reset CLI resume ID
+    // so the AI continues cleanly from the rewound history
+    const remainingEvents = this.store.truncateEventsAfter(sessionId, keepUpToSeq);
+    this.store.setSetting(`pump_continuation_id:${sessionId}`, "");
+    const updatedSession = this.store.updateSession(sessionId, {
+      status: "idle",
+      externalSessionId: null,
+      queuedPrompts: [],
+    });
+    this.emitSession(updatedSession);
+
+    if (editedPrompt && editedPrompt.trim()) {
+      void this.sendPrompt(sessionId, editedPrompt.trim());
+    }
+
+    return {
+      session: updatedSession,
+      revertedBranch,
+      events: remainingEvents,
+      revertedFileCount,
+    };
   }
 
   abortSession(sessionId: string): Session {

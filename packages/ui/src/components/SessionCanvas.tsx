@@ -23,9 +23,12 @@ import {
   MicOff,
   Paperclip,
   Pencil,
+  Play,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
   User,
   Wrench,
   X,
@@ -1205,6 +1208,7 @@ const LiveAiActivityRow: React.FC<{
 const MessageItemRow: React.FC<{
   item: DisplayItem;
   isLastItem?: boolean;
+  isLatestUserMessage?: boolean;
   sessionRunning?: boolean;
   sessionOrigin?: OriginTool;
   sessionProvider?: ProviderId;
@@ -1215,14 +1219,30 @@ const MessageItemRow: React.FC<{
     role: "user" | "assistant",
     text: string,
   ) => void;
-}> = memo(({ item, isLastItem, sessionRunning, sessionOrigin, sessionProvider, respondInput, onQuickReply, onStartSideChat }) => {
+  onRequestRewind?: (seq: number, role: "user" | "assistant", text: string) => void;
+  onEditLatestUserMessage?: (seq: number, newText: string) => void;
+}> = memo(({
+  item,
+  isLastItem,
+  isLatestUserMessage,
+  sessionRunning,
+  sessionOrigin,
+  sessionProvider,
+  respondInput,
+  onQuickReply,
+  onStartSideChat,
+  onRequestRewind,
+  onEditLatestUserMessage,
+}) => {
   const [customAnswer, setCustomAnswer] = useState("");
+  const [editingMsg, setEditingMsg] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
 
   if (item.kind === "user") {
     return (
       <div className="group flex flex-col items-end gap-1">
         <div className="flex max-w-2xl items-start gap-2.5 rounded-xl bg-cyan-600/20 px-4 py-2.5 text-sm text-slate-100 ring-1 ring-cyan-500/30">
-          <div className="min-w-0 space-y-2">
+          <div className="min-w-0 flex-1 space-y-2">
             {item.images && item.images.length > 0 && (
               <div className="flex flex-wrap items-start gap-2">
                 {item.images.map((img, idx) => (
@@ -1230,22 +1250,94 @@ const MessageItemRow: React.FC<{
                 ))}
               </div>
             )}
-            {item.text && (
-              <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+            {editingMsg ? (
+              <div className="min-w-[280px] space-y-2">
+                <textarea
+                  autoFocus
+                  rows={3}
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      const trimmed = editDraft.trim();
+                      if (trimmed && item.seq && onEditLatestUserMessage) {
+                        setEditingMsg(false);
+                        onEditLatestUserMessage(item.seq, trimmed);
+                      }
+                    } else if (e.key === "Escape") {
+                      setEditingMsg(false);
+                    }
+                  }}
+                  className="w-full resize-none rounded-md border border-cyan-500/60 bg-[#090b10] p-2 text-xs text-slate-100 focus:outline-none"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingMsg(false)}
+                    className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const trimmed = editDraft.trim();
+                      if (trimmed && item.seq && onEditLatestUserMessage) {
+                        setEditingMsg(false);
+                        onEditLatestUserMessage(item.seq, trimmed);
+                      }
+                    }}
+                    className="rounded bg-cyan-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-cyan-500"
+                  >
+                    Save &amp; Resend
+                  </button>
+                </div>
+              </div>
+            ) : (
+              item.text && (
+                <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+              )
             )}
           </div>
           <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
         </div>
-        {onStartSideChat && (
-          <button
-            type="button"
-            onClick={() => onStartSideChat(item.seq ?? null, "user", item.text)}
-            title="Start a side chat branched from this message"
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] text-slate-500 opacity-0 transition hover:bg-slate-800/80 hover:text-cyan-300 group-hover:opacity-100"
-          >
-            <GitBranch className="h-3 w-3" />
-            <span>Side chat</span>
-          </button>
+        {(onRequestRewind || (isLatestUserMessage && onEditLatestUserMessage) || onStartSideChat) && (
+          <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+            {onRequestRewind && typeof item.seq === "number" && (
+              <button
+                type="button"
+                onClick={() => onRequestRewind(item.seq!, "user", item.text)}
+                title="Rewind conversation to this point"
+                className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-amber-300"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {isLatestUserMessage && onEditLatestUserMessage && typeof item.seq === "number" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditDraft(item.text);
+                  setEditingMsg(true);
+                }}
+                title="Edit and resend this message"
+                className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-cyan-300"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {onStartSideChat && (
+              <button
+                type="button"
+                onClick={() => onStartSideChat(item.seq ?? null, "user", item.text)}
+                title="Start a side chat branched from this message"
+                className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-cyan-300"
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         )}
       </div>
     );
@@ -1297,19 +1389,30 @@ const MessageItemRow: React.FC<{
               <DecisionPromptCard decision={decision} onSelect={onQuickReply} />
             ) : null;
           })()}
-          {onStartSideChat && item.text.trim() && (
-            <div>
-              <button
-                type="button"
-                onClick={() =>
-                  onStartSideChat(item.seq ?? null, "assistant", item.text)
-                }
-                title="Start a side chat branched from this message"
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] text-slate-500 opacity-0 transition hover:bg-slate-800/80 hover:text-cyan-300 group-hover:opacity-100"
-              >
-                <GitBranch className="h-3 w-3" />
-                <span>Side chat</span>
-              </button>
+          {(onRequestRewind || onStartSideChat) && item.text.trim() && (
+            <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+              {onRequestRewind && typeof item.seq === "number" && (
+                <button
+                  type="button"
+                  onClick={() => onRequestRewind(item.seq!, "assistant", item.text)}
+                  title="Rewind conversation to this point"
+                  className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-amber-300"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {onStartSideChat && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onStartSideChat(item.seq ?? null, "assistant", item.text)
+                  }
+                  title="Start a side chat branched from this message"
+                  className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-cyan-300"
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1471,6 +1574,8 @@ export const SessionCanvas: React.FC = memo(() => {
     sendPrompt,
     updateQueuedPrompt,
     setSessionPermissionMode,
+    rewindSession,
+    abortSession,
     respondInput,
     createSession,
     createSideChat,
@@ -1490,6 +1595,8 @@ export const SessionCanvas: React.FC = memo(() => {
       sendPrompt: s.sendPrompt,
       updateQueuedPrompt: s.updateQueuedPrompt,
       setSessionPermissionMode: s.setSessionPermissionMode,
+      rewindSession: s.rewindSession,
+      abortSession: s.abortSession,
       respondInput: s.respondInput,
       createSession: s.createSession,
       createSideChat: s.createSideChat,
@@ -1546,6 +1653,13 @@ export const SessionCanvas: React.FC = memo(() => {
   const [editingQueuedItemId, setEditingQueuedItemId] = useState<string | null>(
     null,
   );
+  const [rewindTarget, setRewindTarget] = useState<{
+    seq: number;
+    role: "user" | "assistant";
+    text: string;
+  } | null>(null);
+  const [rewindRevertFiles, setRewindRevertFiles] = useState(true);
+  const [rewinding, setRewinding] = useState(false);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const cursorRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
@@ -2312,28 +2426,57 @@ export const SessionCanvas: React.FC = memo(() => {
           </div>
         )}
 
-        {visibleItems.map((item, idx) => (
-          <MessageItemRow
-            key={item.key}
-            item={item}
-            isLastItem={idx === visibleItems.length - 1}
-            sessionRunning={activeSession?.status === "running"}
-            sessionOrigin={activeSession?.originTool}
-            sessionProvider={activeSession?.provider}
-            respondInput={respondInput}
-            onQuickReply={(replyText) => {
-              void sendPrompt(
-                replyText,
-                permissionMode,
-                selectedModelId === "auto" ? undefined : selectedModelId,
-              );
-              requestAnimationFrame(() => {
-                endRef.current?.scrollIntoView({ behavior: "smooth" });
-              });
-            }}
-            onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
-          />
-        ))}
+        {(() => {
+          let latestUserIdx = -1;
+          for (let i = visibleItems.length - 1; i >= 0; i--) {
+            if (visibleItems[i]?.kind === "user") {
+              latestUserIdx = i;
+              break;
+            }
+          }
+          return visibleItems.map((item, idx) => (
+            <MessageItemRow
+              key={item.key}
+              item={item}
+              isLastItem={idx === visibleItems.length - 1}
+              isLatestUserMessage={idx === latestUserIdx}
+              sessionRunning={activeSession?.status === "running"}
+              sessionOrigin={activeSession?.originTool}
+              sessionProvider={activeSession?.provider}
+              respondInput={respondInput}
+              onQuickReply={(replyText) => {
+                void sendPrompt(
+                  replyText,
+                  permissionMode,
+                  selectedModelId === "auto" ? undefined : selectedModelId,
+                );
+                requestAnimationFrame(() => {
+                  endRef.current?.scrollIntoView({ behavior: "smooth" });
+                });
+              }}
+              onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
+              onRequestRewind={
+                activeSessionId
+                  ? (seq, role, text) => {
+                      setRewindRevertFiles(true);
+                      setRewindTarget({ seq, role, text });
+                    }
+                  : undefined
+              }
+              onEditLatestUserMessage={
+                activeSessionId
+                  ? (seq, newText) => {
+                      void rewindSession(activeSessionId, seq, {
+                        includeTarget: false,
+                        revertFiles: false,
+                        editedPrompt: newText,
+                      });
+                    }
+                  : undefined
+              }
+            />
+          ));
+        })()}
         {activeSession?.status === "running" &&
           visibleItems[visibleItems.length - 1]?.kind !== "tool_group" && (
             <LiveAiActivityRow
@@ -2615,30 +2758,143 @@ export const SessionCanvas: React.FC = memo(() => {
                   )}
                   {transcribing ? "Transcribing..." : recording ? "Stop" : ""}
                 </button>
-                <button
-                  type="submit"
-                  disabled={!draft.trim() && attachedImages.length === 0}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-cyan-500 disabled:opacity-40"
-                >
-                  {editingQueuedItemId ? (
-                    <>
-                      <Check className="h-3.5 w-3.5" />
-                      Save
-                    </>
-                  ) : (
-                    <>
-                      <Send className="h-3.5 w-3.5" />
-                      {activeSession?.status === "running" ||
-                      activeSession?.status === "waiting_input"
-                        ? "Queue"
-                        : "Run"}
-                    </>
-                  )}
-                </button>
+                {editingQueuedItemId ? (
+                  <button
+                    type="submit"
+                    disabled={!draft.trim() && attachedImages.length === 0}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-cyan-500 disabled:opacity-40"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Save
+                  </button>
+                ) : activeSession?.status === "running" ||
+                  activeSession?.status === "waiting_input" ? (
+                  <div className="flex items-center gap-1.5">
+                    {(draft.trim() || attachedImages.length > 0) && (
+                      <button
+                        type="submit"
+                        title="Queue follow-up message"
+                        className="inline-flex items-center gap-1 rounded-md border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                      >
+                        <Send className="h-3 w-3" />
+                        Queue
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void abortSession(activeSession.id)}
+                      title="Stop AI execution"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-600 text-white shadow-sm transition hover:bg-rose-500"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!draft.trim() && attachedImages.length === 0}
+                    title="Send message"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-emerald-600 text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-40"
+                  >
+                    <Play className="h-3.5 w-3.5 translate-x-[1px] fill-current" />
+                  </button>
+                )}
               </div>
             </div>
           </div>
         </form>
+      )}
+
+      {/* Rewind / Revert Confirmation Modal */}
+      {rewindTarget && activeSessionId && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !rewinding) setRewindTarget(null);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-700/80 bg-[#0d1117] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="h-4 w-4 text-amber-400" />
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Rewind Conversation
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={rewinding}
+                onClick={() => setRewindTarget(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-4 text-xs text-slate-300">
+              <p className="leading-relaxed">
+                Rewind this conversation back to this message? Your current
+                conversation timeline will be preserved as a{" "}
+                <span className="italic text-slate-400">
+                  grayed-out reverted branch
+                </span>{" "}
+                under this chat so you can still access it anytime.
+              </p>
+
+              {rewindTarget.text && (
+                <div className="line-clamp-3 rounded-lg border border-slate-800 bg-[#090b10] p-2.5 text-[11px] text-slate-400">
+                  {rewindTarget.text}
+                </div>
+              )}
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-[#090b10] p-3 hover:border-slate-700">
+                <input
+                  type="checkbox"
+                  checked={rewindRevertFiles}
+                  onChange={(e) => setRewindRevertFiles(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                />
+                <span>
+                  <span className="block font-medium text-slate-200">
+                    Also revert file changes since this point
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-slate-500">
+                    Restores tracked files and removes new untracked files using
+                    the automatic git checkpoint captured at this message.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-slate-800 px-4 py-2.5">
+              <button
+                type="button"
+                disabled={rewinding}
+                onClick={() => setRewindTarget(null)}
+                className="rounded-md border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={rewinding}
+                onClick={async () => {
+                  setRewinding(true);
+                  await rewindSession(activeSessionId, rewindTarget.seq, {
+                    includeTarget: rewindTarget.role === "assistant",
+                    revertFiles: rewindRevertFiles,
+                  });
+                  setRewinding(false);
+                  setRewindTarget(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-500 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {rewinding ? "Rewinding..." : "Rewind"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

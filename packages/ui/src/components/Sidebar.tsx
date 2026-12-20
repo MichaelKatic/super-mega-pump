@@ -14,11 +14,13 @@ import {
   GitBranch,
   Layers,
   Loader2,
+  MessageSquarePlus,
   PauseCircle,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -462,6 +464,11 @@ export const Sidebar: React.FC = memo(() => {
       }
     };
 
+    const isRevertedBranch =
+      Boolean(session.isRevertedBranch) ||
+      session.title.startsWith("Reverted:") ||
+      session.title.startsWith("Reverted branch:");
+
     const row = (
       <div
         key={session.id}
@@ -505,11 +512,14 @@ export const Sidebar: React.FC = memo(() => {
               : "text-slate-400 hover:bg-slate-800/40 hover:text-slate-200"
         }`}
       >
-        <div className="min-w-0 flex-1">
+        <div className={`min-w-0 flex-1 ${isRevertedBranch ? "opacity-55" : ""}`}>
           <div className="flex items-center gap-1.5">
-            {options?.isSideChat && (
-              <GitBranch className="h-3 w-3 shrink-0 text-violet-400" />
-            )}
+            {options?.isSideChat &&
+              (isRevertedBranch ? (
+                <RotateCcw className="h-3 w-3 shrink-0 text-slate-500" />
+              ) : (
+                <GitBranch className="h-3 w-3 shrink-0 text-violet-400" />
+              ))}
             <OriginIcon
               origin={session.originTool}
               working={session.status === "running"}
@@ -534,7 +544,13 @@ export const Sidebar: React.FC = memo(() => {
                 className="min-w-0 flex-1 rounded border border-cyan-500/60 bg-[#090b10] px-1.5 py-0.5 text-xs font-medium text-white outline-none"
               />
             ) : (
-              <span className="truncate text-xs font-medium">{session.title}</span>
+              <span
+                className={`truncate text-xs font-medium ${
+                  isRevertedBranch ? "italic text-slate-500" : ""
+                }`}
+              >
+                {session.title}
+              </span>
             )}
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
@@ -1329,7 +1345,7 @@ export const Sidebar: React.FC = memo(() => {
                               title="New AI chat"
                               className="rounded p-0.5 text-cyan-400 hover:bg-cyan-500/15"
                             >
-                              <Play className="h-3 w-3" />
+                              <MessageSquarePlus className="h-3.5 w-3.5" />
                             </button>
                           </>
                         )}
@@ -1342,9 +1358,6 @@ export const Sidebar: React.FC = memo(() => {
                             <FolderTree className="h-3 w-3" />
                           </button>
                         )}
-                        <span className="text-[10px] text-slate-500">
-                          {allProjectSessions.length}
-                        </span>
                       </div>
                     </div>
 

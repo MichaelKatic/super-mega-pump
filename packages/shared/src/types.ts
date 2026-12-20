@@ -113,6 +113,7 @@ export interface Session {
   sortOrder: number;
   parentSessionId?: string | null;
   branchedFromSeq?: number | null;
+  isRevertedBranch?: boolean;
   status: SessionStatus;
   lastEventSeq: number;
   queuedPrompt: string | null;

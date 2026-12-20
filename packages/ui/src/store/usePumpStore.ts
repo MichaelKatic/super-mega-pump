@@ -291,6 +291,15 @@ interface PumpState {
       | "plan"
       | "bypassPermissions",
   ) => Promise<void>;
+  rewindSession: (
+    sessionId: string,
+    toSeq: number,
+    options?: {
+      includeTarget?: boolean;
+      revertFiles?: boolean;
+      editedPrompt?: string;
+    },
+  ) => Promise<{ revertedFileCount: number } | null>;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   pauseSession: (sessionId: string) => Promise<void>;
   resumeSession: (sessionId: string) => Promise<void>;
@@ -1515,6 +1524,41 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       await t.call("sessions.setPermissionMode", { sessionId, permissionMode });
     } catch {
       // Non-fatal if daemon hasn't been relaunched yet
+    }
+  },
+
+  async rewindSession(sessionId, toSeq, options) {
+    const t = get().transport;
+    if (!t) return null;
+    try {
+      const res = await t.call("sessions.rewind", {
+        sessionId,
+        toSeq,
+        includeTarget: options?.includeTarget,
+        revertFiles: options?.revertFiles,
+        editedPrompt: options?.editedPrompt,
+      });
+      set((state) => ({
+        eventsBySession: {
+          ...state.eventsBySession,
+          [sessionId]: res.events,
+        },
+        sessions: [
+          res.revertedBranch,
+          ...state.sessions
+            .filter((s) => s.id !== res.revertedBranch.id)
+            .map((s) => (s.id === res.session.id ? res.session : s)),
+        ],
+      }));
+      if (options?.revertFiles) {
+        void get().refreshChanges();
+      }
+      return { revertedFileCount: res.revertedFileCount };
+    } catch (err: unknown) {
+      set({
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+      return null;
     }
   },
 

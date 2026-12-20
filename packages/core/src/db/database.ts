@@ -251,6 +251,16 @@ export function openPumpDatabase(dbPath: string): PumpDatabase {
       overview_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS session_checkpoints (
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      event_seq INTEGER NOT NULL,
+      git_ref TEXT,
+      git_head TEXT,
+      untracked_json TEXT NOT NULL DEFAULT '[]',
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, event_seq)
+    );
   `);
 
   const db = drizzle(sqlite, { schema });

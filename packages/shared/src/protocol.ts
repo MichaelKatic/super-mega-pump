@@ -215,6 +215,21 @@ export type DaemonMethodMap = {
     };
     result: { ok: true };
   };
+  "sessions.rewind": {
+    params: {
+      sessionId: string;
+      toSeq: number;
+      includeTarget?: boolean;
+      revertFiles?: boolean;
+      editedPrompt?: string;
+    };
+    result: {
+      session: Session;
+      revertedBranch: Session;
+      events: JournalEvent[];
+      revertedFileCount: number;
+    };
+  };
   "sessions.respondInput": {
     params: {
       sessionId: string;

@@ -102,6 +102,9 @@ function mapSessionRow(row: typeof sessions.$inferSelect): Session {
     sortOrder: row.sortOrder,
     parentSessionId: row.parentSessionId ?? null,
     branchedFromSeq: row.branchedFromSeq ?? null,
+    isRevertedBranch:
+      row.title.startsWith("Reverted:") ||
+      row.title.startsWith("Reverted branch:"),
     status: row.status as SessionStatus,
     lastEventSeq: row.lastEventSeq,
     queuedPrompt: queuedPrompts[0]?.text ?? null,
@@ -1380,5 +1383,105 @@ export class PumpStore {
            updated_at = excluded.updated_at`,
       )
       .run(projectId, overviewJson, updatedAt);
+  }
+
+  saveCheckpoint(
+    sessionId: string,
+    eventSeq: number,
+    gitRef: string | null,
+    gitHead: string | null,
+    untrackedFiles: string[],
+  ): void {
+    this.database.sqlite
+      .prepare(
+        `INSERT INTO session_checkpoints (session_id, event_seq, git_ref, git_head, untracked_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, event_seq) DO UPDATE SET
+           git_ref = excluded.git_ref,
+           git_head = excluded.git_head,
+           untracked_json = excluded.untracked_json,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        sessionId,
+        eventSeq,
+        gitRef,
+        gitHead,
+        JSON.stringify(untrackedFiles),
+        Date.now(),
+      );
+  }
+
+  getCheckpoint(
+    sessionId: string,
+    eventSeq: number,
+  ): {
+    eventSeq: number;
+    gitRef: string | null;
+    gitHead: string | null;
+    untrackedFiles: string[];
+  } | null {
+    const row = (this.database.sqlite
+      .prepare(
+        `SELECT event_seq AS eventSeq, git_ref AS gitRef, git_head AS gitHead, untracked_json AS untrackedJson
+         FROM session_checkpoints
+         WHERE session_id = ? AND event_seq >= ?
+         ORDER BY event_seq ASC
+         LIMIT 1`,
+      )
+      .get(sessionId, eventSeq) ??
+      this.database.sqlite
+        .prepare(
+          `SELECT event_seq AS eventSeq, git_ref AS gitRef, git_head AS gitHead, untracked_json AS untrackedJson
+           FROM session_checkpoints
+           WHERE session_id = ? AND event_seq <= ?
+           ORDER BY event_seq DESC
+           LIMIT 1`,
+        )
+        .get(sessionId, eventSeq)) as
+      | {
+          eventSeq: number;
+          gitRef: string | null;
+          gitHead: string | null;
+          untrackedJson: string;
+        }
+      | undefined;
+    if (!row) return null;
+    let untrackedFiles: string[] = [];
+    try {
+      const parsed = JSON.parse(row.untrackedJson);
+      if (Array.isArray(parsed)) {
+        untrackedFiles = parsed.filter((x): x is string => typeof x === "string");
+      }
+    } catch {
+      untrackedFiles = [];
+    }
+    return {
+      eventSeq: row.eventSeq,
+      gitRef: row.gitRef,
+      gitHead: row.gitHead,
+      untrackedFiles,
+    };
+  }
+
+  truncateEventsAfter(sessionId: string, keepUpToSeq: number): JournalEvent[] {
+    this.database.sqlite
+      .prepare("DELETE FROM session_events WHERE session_id = ? AND seq > ?")
+      .run(sessionId, keepUpToSeq);
+    this.database.sqlite
+      .prepare("DELETE FROM session_checkpoints WHERE session_id = ? AND event_seq > ?")
+      .run(sessionId, keepUpToSeq);
+    const maxRow = this.database.sqlite
+      .prepare(
+        "SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM session_events WHERE session_id = ?",
+      )
+      .get(sessionId) as { maxSeq: number } | undefined;
+    const nextSeq = maxRow?.maxSeq ?? 0;
+    this.database.sqlite
+      .prepare(
+        "UPDATE sessions SET last_event_seq = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(nextSeq, Date.now(), sessionId);
+    return this.getEvents(sessionId);
   }
 }

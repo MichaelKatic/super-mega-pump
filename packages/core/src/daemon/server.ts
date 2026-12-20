@@ -536,6 +536,11 @@ export async function startPumpDaemon(options?: {
         return { ok: true } as DaemonMethodMap[M]["result"];
       }
 
+      case "sessions.rewind": {
+        const p = params as DaemonMethodMap["sessions.rewind"]["params"];
+        return (await runner.rewindSession(p)) as DaemonMethodMap[M]["result"];
+      }
+
       case "sessions.respondInput": {
         const p = params as DaemonMethodMap["sessions.respondInput"]["params"];
         runner.respondInput(p.sessionId, p.promptId, p.response, p.approved);
