@@ -1,14 +1,16 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   FilePenLine,
   FolderGit2,
+  Globe,
   MessageSquare,
   MessageSquarePlus,
   Plus,
   SlidersHorizontal,
   X,
 } from "lucide-react";
+import { ResizeHandle } from "../layout/ResizeHandle.js";
 import { usePumpStore, type WorkspaceTab } from "../store/usePumpStore.js";
 import { FileTabView } from "./FileTabView.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
@@ -16,9 +18,13 @@ import { OriginIcon } from "./OriginIcon.js";
 import { ProjectOverviewTabView } from "./ProjectOverviewTabView.js";
 import { ScratchTabView } from "./ScratchTabView.js";
 import { SessionCanvas } from "./SessionCanvas.js";
+import { WebTabView } from "./WebTabView.js";
 
 type TabLayoutMode = "stacked" | "scrolled";
 type TabSizeMode = "small" | "big";
+type SplitEdge = "left" | "right" | "top" | "bottom";
+
+const TAB_DRAG_MIME = "application/x-smp-tab";
 
 interface WorkspaceTabPrefs {
   layout: TabLayoutMode;
@@ -67,37 +73,81 @@ function saveTabPrefs(prefs: WorkspaceTabPrefs): void {
   }
 }
 
+function renderTabBody(tab: WorkspaceTab | null): React.ReactNode {
+  if (!tab) return <SessionCanvas />;
+  switch (tab.kind) {
+    case "file":
+      return (
+        <FileTabView
+          projectId={tab.projectId}
+          relativePath={tab.relativePath}
+        />
+      );
+    case "project":
+      return <ProjectOverviewTabView projectId={tab.projectId} />;
+    case "scratch":
+      return <ScratchTabView tabId={tab.id} title={tab.title} />;
+    case "web":
+      return <WebTabView tabId={tab.id} url={tab.url} />;
+    case "chat":
+    default:
+      return <SessionCanvas />;
+  }
+}
+
 export const WorkspaceTabs: React.FC = memo(() => {
   const {
     openTabs,
     activeTabId,
+    splitPane,
     sessions,
     accounts,
     activeProjectId,
     activateTab,
+    activateSplitTab,
     pinTab,
     closeTab,
     openScratchTab,
     createSession,
+    reorderTabs,
+    splitTabToEdge,
+    moveTabToPane,
+    setSplitRatio,
+    closeSplitPane,
   } = usePumpStore(
     useShallow((s) => ({
       openTabs: s.openTabs,
       activeTabId: s.activeTabId,
+      splitPane: s.splitPane,
       sessions: s.sessions,
       accounts: s.accounts,
       activeProjectId: s.activeProjectId,
       activateTab: s.activateTab,
+      activateSplitTab: s.activateSplitTab,
       pinTab: s.pinTab,
       closeTab: s.closeTab,
       openScratchTab: s.openScratchTab,
       createSession: s.createSession,
+      reorderTabs: s.reorderTabs,
+      splitTabToEdge: s.splitTabToEdge,
+      moveTabToPane: s.moveTabToPane,
+      setSplitRatio: s.setSplitRatio,
+      closeSplitPane: s.closeSplitPane,
     })),
   );
 
   const [prefs, setPrefs] = useState<WorkspaceTabPrefs>(() => loadTabPrefs());
   const [menuOpen, setMenuOpen] = useState(false);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [tabDropTarget, setTabDropTarget] = useState<{
+    tabId: string;
+    position: "before" | "after";
+  } | null>(null);
+  const [splitEdgeHover, setSplitEdgeHover] = useState<SplitEdge | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const dragRatioStartRef = useRef<number>(0.5);
 
   useEffect(() => {
     const bridge = (
@@ -124,14 +174,6 @@ export const WorkspaceTabs: React.FC = memo(() => {
     };
   }, []);
 
-  const updatePrefs = (patch: Partial<WorkspaceTabPrefs>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      saveTabPrefs(next);
-      return next;
-    });
-  };
-
   useEffect(() => {
     if (!menuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -150,81 +192,317 @@ export const WorkspaceTabs: React.FC = memo(() => {
     };
   }, [menuOpen]);
 
+  const updatePrefs = (patch: Partial<WorkspaceTabPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveTabPrefs(next);
+      return next;
+    });
+  };
+
   const sessionsById = useMemo(
     () => new Map(sessions.map((s) => [s.id, s])),
     [sessions],
   );
 
-  const visibleTabs = useMemo(() => {
-    if (!prefs.activeProjectOnly || !activeProjectId) return openTabs;
-    return openTabs.filter((tab) => {
-      if (tab.kind === "chat") {
-        const session = sessionsById.get(tab.sessionId);
-        return (session?.projectId ?? tab.projectId) === activeProjectId;
-      }
-      if (tab.kind === "file") {
-        return tab.projectId === activeProjectId;
-      }
-      if (tab.kind === "project") {
-        return tab.projectId === activeProjectId;
-      }
-      return false;
-    });
-  }, [openTabs, prefs.activeProjectOnly, activeProjectId, sessionsById]);
+  const splitTabIdSet = useMemo(
+    () => new Set(splitPane?.tabIds ?? []),
+    [splitPane],
+  );
 
-  const activeTab: WorkspaceTab | null =
-    openTabs.find((t) => t.id === activeTabId) ?? null;
+  const filterByProject = useCallback(
+    (tabs: WorkspaceTab[]) => {
+      if (!prefs.activeProjectOnly || !activeProjectId) return tabs;
+      return tabs.filter((tab) => {
+        if (tab.kind === "chat") {
+          const sess = sessionsById.get(tab.sessionId);
+          return (sess?.projectId ?? tab.projectId) === activeProjectId;
+        }
+        if (tab.kind === "file" || tab.kind === "project") {
+          return tab.projectId === activeProjectId;
+        }
+        return true;
+      });
+    },
+    [prefs.activeProjectOnly, activeProjectId, sessionsById],
+  );
+
+  const primaryTabs = useMemo(
+    () => filterByProject(openTabs.filter((t) => !splitTabIdSet.has(t.id))),
+    [openTabs, splitTabIdSet, filterByProject],
+  );
+
+  const splitTabs = useMemo(() => {
+    if (!splitPane) return [];
+    const byId = new Map(openTabs.map((t) => [t.id, t]));
+    const ordered = splitPane.tabIds
+      .map((id) => byId.get(id))
+      .filter((t): t is WorkspaceTab => Boolean(t));
+    return filterByProject(ordered);
+  }, [openTabs, splitPane, filterByProject]);
+
+  const activePrimaryTab: WorkspaceTab | null = useMemo(() => {
+    if (activeTabId) {
+      const found = primaryTabs.find((t) => t.id === activeTabId);
+      if (found) return found;
+    }
+    return primaryTabs[0] ?? null;
+  }, [primaryTabs, activeTabId]);
+
+  const activeSplitTabObj: WorkspaceTab | null = useMemo(() => {
+    if (!splitPane) return null;
+    if (splitPane.activeTabId) {
+      const found = splitTabs.find((t) => t.id === splitPane.activeTabId);
+      if (found) return found;
+    }
+    return splitTabs[0] ?? null;
+  }, [splitPane, splitTabs]);
 
   const handleNewChatTab = async () => {
     if (!activeProjectId) return;
-    const defaultAcc =
+    const defaultClaude =
       accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
-    await createSession("claude", defaultAcc, null);
+    await createSession("claude", defaultClaude, null);
   };
 
   const handleTabsWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (prefs.layout !== "scrolled") return;
     const el = tabsScrollRef.current;
-    if (!el || el.scrollWidth <= el.clientWidth) return;
+    if (!el) return;
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
       el.scrollLeft += e.deltaY;
     }
   };
 
+  const readDraggedTabId = (e: React.DragEvent): string | null => {
+    return e.dataTransfer.getData(TAB_DRAG_MIME) || draggingTabId;
+  };
+
   const isBig = prefs.size === "big";
   const isStacked = prefs.layout === "stacked";
 
-  return (
+  const renderTabPill = (
+    tab: WorkspaceTab,
+    isActive: boolean,
+    pane: "primary" | "split",
+  ) => {
+    const session =
+      tab.kind === "chat" ? sessionsById.get(tab.sessionId) ?? null : null;
+    const label =
+      tab.kind === "chat"
+        ? (session?.title ?? "Chat")
+        : tab.kind === "file"
+          ? tab.name
+          : tab.kind === "project"
+            ? `${tab.name} Overview`
+            : tab.title;
+    const titleTooltip =
+      tab.kind === "chat"
+        ? `${label}${tab.pinned ? "" : " (Preview — double-click or send a message to pin)"}`
+        : tab.kind === "file"
+          ? `${tab.relativePath}${tab.pinned ? "" : " (Preview — double-click or edit to pin)"}`
+          : tab.kind === "project"
+            ? `Project overview: ${tab.name}`
+            : tab.kind === "web"
+              ? tab.url
+              : `${tab.title} (Text tab)`;
+
+    const dropPos =
+      tabDropTarget?.tabId === tab.id ? tabDropTarget.position : null;
+
+    return (
+      <div
+        key={tab.id}
+        role="tab"
+        aria-selected={isActive}
+        title={titleTooltip}
+        draggable
+        onDragStart={(e) => {
+          setDraggingTabId(tab.id);
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData(TAB_DRAG_MIME, tab.id);
+        }}
+        onDragEnd={() => {
+          setDraggingTabId(null);
+          setTabDropTarget(null);
+          setSplitEdgeHover(null);
+        }}
+        onDragOver={(e) => {
+          const dragged = readDraggedTabId(e);
+          if (!dragged || dragged === tab.id) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          const rect = e.currentTarget.getBoundingClientRect();
+          const pos = e.clientX < rect.left + rect.width / 2 ? "before" : "after";
+          setTabDropTarget((prev) =>
+            prev?.tabId === tab.id && prev.position === pos
+              ? prev
+              : { tabId: tab.id, position: pos },
+          );
+        }}
+        onDragLeave={() => {
+          setTabDropTarget((prev) => (prev?.tabId === tab.id ? null : prev));
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const dragged = readDraggedTabId(e);
+          const pos = tabDropTarget?.position ?? "before";
+          setDraggingTabId(null);
+          setTabDropTarget(null);
+          setSplitEdgeHover(null);
+          if (dragged && dragged !== tab.id) {
+            reorderTabs(dragged, tab.id, pos);
+          }
+        }}
+        onClick={() => {
+          if (pane === "split") {
+            activateSplitTab(tab.id);
+          } else {
+            void activateTab(tab.id);
+          }
+        }}
+        onDoubleClick={() => pinTab(tab.id)}
+        onMouseDown={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            closeTab(tab.id);
+          }
+        }}
+        className={`group relative flex shrink-0 cursor-pointer select-none items-center gap-1.5 overflow-hidden rounded-t-[8px] border border-b-0 transition ${
+          isBig
+            ? "h-[36px] max-w-[250px] px-3 text-xs"
+            : "h-[28px] max-w-[180px] px-2 text-[11px]"
+        } ${
+          isActive
+            ? "border-slate-700/80 bg-[#090b10] text-slate-100"
+            : "border-slate-800/70 bg-[#0d121b] text-slate-400 hover:bg-[#111827] hover:text-slate-200"
+        } ${draggingTabId === tab.id ? "opacity-50" : ""}`}
+      >
+        {/* Drag-and-drop reorder insertion marker */}
+        {dropPos === "before" && (
+          <span
+            aria-hidden
+            className="pointer-events-none absolute inset-y-0 left-0 z-20 w-[2.5px] bg-cyan-400"
+          />
+        )}
+        {dropPos === "after" && (
+          <span
+            aria-hidden
+            className="pointer-events-none absolute inset-y-0 right-0 z-20 w-[2.5px] bg-cyan-400"
+          />
+        )}
+
+        {/* Active top gradient highlight clipped smoothly to the curved top corners */}
+        {isActive && (
+          <span
+            aria-hidden
+            className="pointer-events-none absolute inset-x-0 top-0 h-[2.5px] bg-gradient-to-r from-cyan-400 via-violet-500 to-rose-400"
+          />
+        )}
+
+        {/* Kind icon */}
+        {tab.kind === "chat" ? (
+          session ? (
+            <OriginIcon
+              origin={session.originTool}
+              working={session.status === "running"}
+            />
+          ) : (
+            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+          )
+        ) : tab.kind === "file" ? (
+          <FileTypeIcon filename={tab.name} />
+        ) : tab.kind === "project" ? (
+          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+        ) : tab.kind === "web" ? (
+          <Globe className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+        ) : (
+          <FilePenLine className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+        )}
+
+        {/* Running indicator for active AI chats */}
+        {tab.kind === "chat" && session?.status === "running" && (
+          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+        )}
+
+        {/* Label */}
+        <span
+          className={`truncate ${isBig ? "text-xs" : "text-[11px]"} ${
+            tab.pinned ? "font-medium" : "italic opacity-90"
+          }`}
+        >
+          {label}
+        </span>
+
+        {/* Unsaved file indicator */}
+        {tab.kind === "file" && tab.dirty && (
+          <span
+            title="Unsaved changes"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400"
+          />
+        )}
+
+        {/* Close button */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            closeTab(tab.id);
+          }}
+          title="Close tab"
+          className={`ml-0.5 rounded p-0.5 transition ${
+            isActive
+              ? "text-slate-400 hover:bg-slate-800 hover:text-white"
+              : "text-slate-500 opacity-0 hover:bg-slate-800 hover:text-white group-hover:opacity-100"
+          }`}
+        >
+          <X className="h-3 w-3" />
+        </button>
+      </div>
+    );
+  };
+
+  const renderPrimaryPane = () => (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      {/* Always-visible IDE Tab Bar */}
-      <div className="flex shrink-0 items-stretch border-b border-slate-800/90 bg-[#0b0f17]">
-        {/* Tab Configuration Menu (left of tabs) */}
+      {/* Primary IDE Tab Strip */}
+      <div
+        onDragOver={(e) => {
+          if (draggingTabId && splitPane?.tabIds.includes(draggingTabId)) {
+            e.preventDefault();
+          }
+        }}
+        onDrop={(e) => {
+          const dragged = readDraggedTabId(e);
+          if (dragged && splitPane?.tabIds.includes(dragged)) {
+            e.preventDefault();
+            moveTabToPane(dragged, "primary");
+            setDraggingTabId(null);
+            setTabDropTarget(null);
+          }
+        }}
+        className="flex shrink-0 items-stretch border-b border-slate-800/90 bg-[#0b0f17]"
+      >
+        {/* Tab Bar Settings Menu (left of tabs) */}
         <div
           ref={menuRef}
-          className="relative flex shrink-0 items-start border-r border-slate-800/80 px-1.5 pt-1.5"
+          className="relative flex shrink-0 items-center border-r border-slate-800/80 px-1.5"
         >
           <button
             type="button"
             onClick={() => setMenuOpen((o) => !o)}
             title="Tab bar settings"
-            aria-expanded={menuOpen}
-            className={`relative inline-flex h-6 w-6 items-center justify-center rounded transition ${
+            className={`rounded p-1 transition ${
               menuOpen
-                ? "bg-slate-800 text-cyan-300"
-                : "text-slate-400 hover:bg-slate-800/80 hover:text-white"
+                ? "bg-cyan-500/20 text-cyan-300"
+                : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            {prefs.activeProjectOnly && (
-              <span
-                title="Filtering to active project tabs"
-                className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-cyan-400"
-              />
-            )}
           </button>
 
           {menuOpen && (
-            <div className="absolute left-1.5 top-full z-50 mt-1 w-60 rounded-lg border border-slate-700/90 bg-[#0d1117] p-3 text-xs text-slate-200 shadow-2xl">
+            <div className="absolute left-1 top-full z-50 mt-1.5 w-60 rounded-lg border border-slate-700/90 bg-[#0d1117] p-3 text-xs shadow-2xl">
               <div className="mb-2.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 Tab Settings
               </div>
@@ -323,7 +601,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
           )}
         </div>
 
-        {/* Open Tabs Container (Stacked multi-row OR Scrolled with scrollbar) */}
+        {/* Open Tabs Container */}
         <div
           ref={tabsScrollRef}
           onWheel={handleTabsWheel}
@@ -333,118 +611,9 @@ export const WorkspaceTabs: React.FC = memo(() => {
               : "smp-tabs-scroll flex-nowrap overflow-x-auto"
           }`}
         >
-          {visibleTabs.map((tab) => {
-            const isActive = tab.id === activeTabId;
-            const session =
-              tab.kind === "chat" ? sessionsById.get(tab.sessionId) ?? null : null;
-            const label =
-              tab.kind === "chat"
-                ? (session?.title ?? "Chat")
-                : tab.kind === "file"
-                  ? tab.name
-                  : tab.kind === "project"
-                    ? `${tab.name} Overview`
-                    : tab.title;
-            const titleTooltip =
-              tab.kind === "chat"
-                ? `${label}${tab.pinned ? "" : " (Preview — double-click or send a message to pin)"}`
-                : tab.kind === "file"
-                  ? `${tab.relativePath}${tab.pinned ? "" : " (Preview — double-click or edit to pin)"}`
-                  : tab.kind === "project"
-                    ? `Project overview: ${tab.name}`
-                    : `${tab.title} (Text tab)`;
-
-            return (
-              <div
-                key={tab.id}
-                role="tab"
-                aria-selected={isActive}
-                title={titleTooltip}
-                onClick={() => void activateTab(tab.id)}
-                onDoubleClick={() => pinTab(tab.id)}
-                onMouseDown={(e) => {
-                  if (e.button === 1) {
-                    e.preventDefault();
-                    closeTab(tab.id);
-                  }
-                }}
-                className={`group relative flex shrink-0 cursor-pointer select-none items-center gap-1.5 overflow-hidden rounded-t-[8px] border border-b-0 transition ${
-                  isBig
-                    ? "h-[36px] max-w-[250px] px-3 text-xs"
-                    : "h-[28px] max-w-[180px] px-2 text-[11px]"
-                } ${
-                  isActive
-                    ? "border-slate-700/80 bg-[#090b10] text-slate-100"
-                    : "border-slate-800/70 bg-[#0d121b] text-slate-400 hover:bg-[#111827] hover:text-slate-200"
-                }`}
-              >
-                {/* Active top gradient highlight clipped smoothly to the curved top corners */}
-                {isActive && (
-                  <span
-                    aria-hidden
-                    className="pointer-events-none absolute inset-x-0 top-0 h-[2.5px] bg-gradient-to-r from-cyan-400 via-violet-500 to-rose-400"
-                  />
-                )}
-
-                {/* Kind icon */}
-                {tab.kind === "chat" ? (
-                  session ? (
-                    <OriginIcon
-                      origin={session.originTool}
-                      working={session.status === "running"}
-                    />
-                  ) : (
-                    <MessageSquare className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                  )
-                ) : tab.kind === "file" ? (
-                  <FileTypeIcon filename={tab.name} />
-                ) : tab.kind === "project" ? (
-                  <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                ) : (
-                  <FilePenLine className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-                )}
-
-                {/* Running indicator for active AI chats */}
-                {tab.kind === "chat" && session?.status === "running" && (
-                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
-                )}
-
-                {/* Label (italic when temporary/preview tab, normal when pinned) */}
-                <span
-                  className={`truncate ${isBig ? "text-xs" : "text-[11px]"} ${
-                    tab.pinned ? "font-medium" : "italic opacity-90"
-                  }`}
-                >
-                  {label}
-                </span>
-
-                {/* Unsaved file indicator */}
-                {tab.kind === "file" && tab.dirty && (
-                  <span
-                    title="Unsaved changes"
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400"
-                  />
-                )}
-
-                {/* Close button */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeTab(tab.id);
-                  }}
-                  title="Close tab"
-                  className={`ml-0.5 rounded p-0.5 transition ${
-                    isActive
-                      ? "text-slate-400 hover:bg-slate-800 hover:text-white"
-                      : "text-slate-500 opacity-0 hover:bg-slate-800 hover:text-white group-hover:opacity-100"
-                  }`}
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            );
-          })}
+          {primaryTabs.map((tab) =>
+            renderTabPill(tab, tab.id === activePrimaryTab?.id, "primary"),
+          )}
 
           {/* New Text Tab (+) and New Chat Tab buttons */}
           <div className="flex shrink-0 items-center gap-0.5 pb-1 pl-0.5">
@@ -470,18 +639,167 @@ export const WorkspaceTabs: React.FC = memo(() => {
         </div>
       </div>
 
-      {/* Active Tab Content */}
-      {activeTab?.kind === "file" ? (
-        <FileTabView
-          projectId={activeTab.projectId}
-          relativePath={activeTab.relativePath}
-        />
-      ) : activeTab?.kind === "project" ? (
-        <ProjectOverviewTabView projectId={activeTab.projectId} />
-      ) : activeTab?.kind === "scratch" ? (
-        <ScratchTabView tabId={activeTab.id} title={activeTab.title} />
+      {/* Primary Pane Body */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {renderTabBody(activePrimaryTab)}
+      </div>
+    </div>
+  );
+
+  const renderSplitPane = () => {
+    if (!splitPane) return null;
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          onDragOver={(e) => {
+            if (draggingTabId && !splitPane.tabIds.includes(draggingTabId)) {
+              e.preventDefault();
+            }
+          }}
+          onDrop={(e) => {
+            const dragged = readDraggedTabId(e);
+            if (dragged && !splitPane.tabIds.includes(dragged)) {
+              e.preventDefault();
+              moveTabToPane(dragged, "split");
+              setDraggingTabId(null);
+              setTabDropTarget(null);
+            }
+          }}
+          className="flex shrink-0 items-end justify-between gap-1 border-b border-slate-800/90 bg-[#0b0f17] px-1.5 pt-1"
+        >
+          <div
+            className={`flex min-w-0 flex-1 items-end gap-1 ${
+              isStacked
+                ? "flex-wrap content-start gap-y-1"
+                : "smp-tabs-scroll flex-nowrap overflow-x-auto"
+            }`}
+          >
+            {splitTabs.map((tab) =>
+              renderTabPill(tab, tab.id === activeSplitTabObj?.id, "split"),
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={closeSplitPane}
+            title="Merge split pane back into main tabs"
+            className="mb-1 shrink-0 rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-white"
+          >
+            Unsplit
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {renderTabBody(activeSplitTabObj)}
+        </div>
+      </div>
+    );
+  };
+
+  const canSplit = Boolean(draggingTabId && openTabs.length > 1);
+
+  return (
+    <div
+      ref={splitContainerRef}
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#090b10]"
+    >
+      {splitPane ? (
+        <div
+          className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${
+            splitPane.direction === "horizontal" ? "flex-row" : "flex-col"
+          }`}
+        >
+          <div
+            style={{
+              flexBasis: `${Math.round(splitPane.ratio * 100)}%`,
+            }}
+            className="flex min-h-0 min-w-0 shrink-0 grow-0 overflow-hidden"
+          >
+            {splitPane.placement === "first"
+              ? renderSplitPane()
+              : renderPrimaryPane()}
+          </div>
+          <ResizeHandle
+            orientation={
+              splitPane.direction === "horizontal" ? "vertical" : "horizontal"
+            }
+            onResizeStart={() => {
+              dragRatioStartRef.current = splitPane.ratio;
+            }}
+            onDragDelta={(delta) => {
+              const container = splitContainerRef.current;
+              if (!container) return;
+              const total =
+                splitPane.direction === "horizontal"
+                  ? container.clientWidth
+                  : container.clientHeight;
+              if (total <= 0) return;
+              setSplitRatio(dragRatioStartRef.current + delta / total);
+            }}
+          />
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            {splitPane.placement === "first"
+              ? renderPrimaryPane()
+              : renderSplitPane()}
+          </div>
+        </div>
       ) : (
-        <SessionCanvas />
+        renderPrimaryPane()
+      )}
+
+      {/* Drag-a-tab-to-edge split drop zones */}
+      {canSplit && (
+        <>
+          {(["left", "right", "top", "bottom"] as SplitEdge[]).map((edge) => {
+            const posClass =
+              edge === "left"
+                ? "inset-y-10 left-1 w-20 rounded-r-lg"
+                : edge === "right"
+                  ? "inset-y-10 right-1 w-20 rounded-l-lg"
+                  : edge === "top"
+                    ? "inset-x-24 top-10 h-14 rounded-b-lg"
+                    : "inset-x-24 bottom-1 h-14 rounded-t-lg";
+            const label =
+              edge === "left"
+                ? "Split Left"
+                : edge === "right"
+                  ? "Split Right"
+                  : edge === "top"
+                    ? "Split Top"
+                    : "Split Bottom";
+            const active = splitEdgeHover === edge;
+            return (
+              <div
+                key={edge}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (splitEdgeHover !== edge) setSplitEdgeHover(edge);
+                }}
+                onDragLeave={() => {
+                  if (splitEdgeHover === edge) setSplitEdgeHover(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const dragged = readDraggedTabId(e);
+                  setDraggingTabId(null);
+                  setTabDropTarget(null);
+                  setSplitEdgeHover(null);
+                  if (dragged) {
+                    splitTabToEdge(dragged, edge);
+                  }
+                }}
+                className={`absolute z-40 flex items-center justify-center border-2 border-dashed text-center text-[10px] font-semibold uppercase tracking-wide text-cyan-200 transition-all ${posClass} ${
+                  active
+                    ? "border-cyan-400 bg-cyan-500/25 shadow-lg"
+                    : "border-cyan-500/40 bg-cyan-500/5"
+                }`}
+              >
+                {label}
+              </div>
+            );
+          })}
+        </>
       )}
     </div>
   );

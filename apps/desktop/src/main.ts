@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, Menu } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
 import WebSocket from "ws";
 import type {
   DaemonBroadcast,
@@ -551,24 +551,62 @@ function createWindow(): void {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      webviewTag: true,
     },
   });
 
-  if (process.platform === "win32") {
-    try {
-      const repoRoot = resolveRepoRoot();
-      const winExe = repoRoot ? path.join(repoRoot, "SuperMegaPump.exe") : undefined;
-      mainWindow.setAppDetails({
-        appId: "com.supermegapump.desktop",
-        ...(appIcon ? { appIconPath: appIcon, appIconIndex: 0 } : {}),
-        ...(winExe && fs.existsSync(winExe)
-          ? { relaunchCommand: `"${winExe}"`, relaunchDisplayName: "Super Mega Pump" }
-          : { relaunchDisplayName: "Super Mega Pump" }),
-      });
-    } catch (err) {
-      console.error("[desktop] setAppDetails failed:", err);
+  const applySmpWindowBranding = (win: BrowserWindow) => {
+    if (appIcon) {
+      try {
+        win.setIcon(appIcon);
+      } catch {
+        // ignore
+      }
     }
-  }
+    if (process.platform === "win32") {
+      try {
+        const repoRoot = resolveRepoRoot();
+        const winExe = repoRoot ? path.join(repoRoot, "SuperMegaPump.exe") : undefined;
+        win.setAppDetails({
+          appId: "com.supermegapump.desktop",
+          ...(appIcon ? { appIconPath: appIcon, appIconIndex: 0 } : {}),
+          ...(winExe && fs.existsSync(winExe)
+            ? { relaunchCommand: `"${winExe}"`, relaunchDisplayName: "Super Mega Pump" }
+            : { relaunchDisplayName: "Super Mega Pump" }),
+        });
+      } catch (err) {
+        console.error("[desktop] setAppDetails failed:", err);
+      }
+    }
+  };
+
+  applySmpWindowBranding(mainWindow);
+
+  // Ensure any child browser popup opened via target="_blank" or window.open gets the SMP lightning P icon
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!/^https?:\/\//i.test(url)) {
+      return { action: "deny" };
+    }
+    return {
+      action: "allow",
+      overrideBrowserWindowOptions: {
+        width: 1180,
+        height: 820,
+        backgroundColor: "#090b10",
+        autoHideMenuBar: true,
+        ...(appIcon ? { icon: appIcon } : {}),
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      },
+    };
+  });
+
+  mainWindow.webContents.on("did-create-window", (childWin) => {
+    applySmpWindowBranding(childWin);
+  });
 
   mainWindow.webContents.on("console-message", (_e, level, message, line, sourceId) => {
     if (level >= 2) {
@@ -894,6 +932,48 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
 
   ipcMain.handle("pump:getRelaunchStatus", () => getRelaunchStatus());
   ipcMain.handle("pump:relaunch", () => relaunchDesktopApp());
+  ipcMain.handle(
+    "pump:openLink",
+    async (_event, url: string, mode: "external" | "popup") => {
+      if (typeof url !== "string" || !/^https?:\/\//i.test(url)) {
+        return { ok: false };
+      }
+      if (mode === "external") {
+        await shell.openExternal(url);
+        return { ok: true };
+      }
+      const appIcon = resolveAppIcon();
+      const popup = new BrowserWindow({
+        width: 1180,
+        height: 820,
+        backgroundColor: "#090b10",
+        autoHideMenuBar: true,
+        ...(appIcon ? { icon: appIcon } : {}),
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      });
+      if (process.platform === "win32") {
+        try {
+          const repoRoot = resolveRepoRoot();
+          const winExe = repoRoot ? path.join(repoRoot, "SuperMegaPump.exe") : undefined;
+          popup.setAppDetails({
+            appId: "com.supermegapump.desktop",
+            ...(appIcon ? { appIconPath: appIcon, appIconIndex: 0 } : {}),
+            ...(winExe && fs.existsSync(winExe)
+              ? { relaunchCommand: `"${winExe}"`, relaunchDisplayName: "Super Mega Pump" }
+              : { relaunchDisplayName: "Super Mega Pump" }),
+          });
+        } catch {
+          // ignore
+        }
+      }
+      void popup.loadURL(url);
+      return { ok: true };
+    },
+  );
   ipcMain.handle("pump:speechStart", () => startNativeSpeechProc());
   ipcMain.handle("pump:speechStop", () => {
     stopNativeSpeechProc();

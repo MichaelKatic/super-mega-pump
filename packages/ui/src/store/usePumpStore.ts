@@ -68,7 +68,22 @@ export type WorkspaceTab =
       projectId: string;
       name: string;
       pinned: boolean;
+    }
+  | {
+      id: string;
+      kind: "web";
+      url: string;
+      title: string;
+      pinned: boolean;
     };
+
+export interface WorkspaceSplitPane {
+  direction: "horizontal" | "vertical";
+  placement: "first" | "second";
+  tabIds: string[];
+  activeTabId: string | null;
+  ratio: number;
+}
 
 function projectTabId(projectId: string): string {
   return `project:${projectId}`;
@@ -131,6 +146,7 @@ interface PumpState {
   activeSessionId: string | null;
   openTabs: WorkspaceTab[];
   activeTabId: string | null;
+  splitPane: WorkspaceSplitPane | null;
   explorerOpen: boolean;
   fsEntriesByKey: Record<string, FsDirEntry[]>;
   fsLoadingByKey: Record<string, boolean>;
@@ -202,6 +218,21 @@ interface PumpState {
   openScratchTab: () => void;
   updateScratchContent: (tabId: string, content: string) => void;
   renameScratchTab: (tabId: string, title: string) => void;
+  openWebTab: (url: string, title?: string) => void;
+  updateWebTab: (tabId: string, patch: { url?: string; title?: string }) => void;
+  reorderTabs: (
+    draggedId: string,
+    targetId: string,
+    position: "before" | "after",
+  ) => void;
+  splitTabToEdge: (
+    tabId: string,
+    edge: "left" | "right" | "top" | "bottom",
+  ) => void;
+  moveTabToPane: (tabId: string, pane: "primary" | "split") => void;
+  activateSplitTab: (tabId: string) => void;
+  setSplitRatio: (ratio: number) => void;
+  closeSplitPane: () => void;
   addProject: (rootPath?: string) => Promise<void>;
   createSession: (
     provider: ProviderId,
@@ -332,6 +363,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   activeSessionId: initialUiCache?.activeSessionId ?? null,
   openTabs: initialUiCache?.openTabs ?? [],
   activeTabId: initialUiCache?.activeTabId ?? null,
+  splitPane: null,
   explorerOpen: false,
   fsEntriesByKey: initialUiCache?.fsEntriesByKey ?? {},
   fsLoadingByKey: {},
@@ -2055,8 +2087,39 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     let nextActiveId = state.activeTabId;
     let nextSessionId = state.activeSessionId;
 
-    if (state.activeTabId === tabId) {
-      const replacement = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? null;
+    let nextSplit = state.splitPane;
+    if (nextSplit) {
+      const remainingSplitIds = nextSplit.tabIds.filter((id) => id !== tabId);
+      const remainingPrimary = nextTabs.filter(
+        (t) => !remainingSplitIds.includes(t.id),
+      );
+      if (remainingSplitIds.length === 0 || remainingPrimary.length === 0) {
+        nextSplit = null;
+      } else {
+        const nextSplitActive =
+          nextSplit.activeTabId === tabId
+            ? remainingSplitIds[remainingSplitIds.length - 1] ?? null
+            : nextSplit.activeTabId;
+        nextSplit = {
+          ...nextSplit,
+          tabIds: remainingSplitIds,
+          activeTabId: nextSplitActive,
+        };
+      }
+    }
+
+    const primaryTabs = nextSplit
+      ? nextTabs.filter((t) => !nextSplit!.tabIds.includes(t.id))
+      : nextTabs;
+
+    if (
+      state.activeTabId === tabId ||
+      (nextActiveId && !primaryTabs.some((t) => t.id === nextActiveId))
+    ) {
+      const replacement =
+        primaryTabs[Math.min(idx, primaryTabs.length - 1)] ??
+        primaryTabs[0] ??
+        null;
       nextActiveId = replacement?.id ?? null;
       if (replacement?.kind === "chat") {
         nextSessionId = replacement.sessionId;
@@ -2069,6 +2132,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       openTabs: nextTabs,
       activeTabId: nextActiveId,
       activeSessionId: nextSessionId,
+      splitPane: nextSplit,
     });
   },
 
@@ -2353,6 +2417,224 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       openTabs: state.openTabs.map((t) =>
         t.id === tabId && t.kind === "scratch" ? { ...t, title: trimmed } : t,
       ),
+    }));
+  },
+
+  openWebTab(url, title) {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    const existing = get().openTabs.find(
+      (t) => t.kind === "web" && t.url === trimmed,
+    );
+    if (existing) {
+      set((state) => {
+        if (state.splitPane?.tabIds.includes(existing.id)) {
+          return {
+            splitPane: { ...state.splitPane, activeTabId: existing.id },
+          };
+        }
+        return { activeTabId: existing.id };
+      });
+      return;
+    }
+    let fallbackTitle = trimmed;
+    try {
+      const u = new URL(trimmed);
+      fallbackTitle = u.hostname.replace(/^www\./, "") || trimmed;
+    } catch {
+      // keep raw
+    }
+    const id = `web:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const tab: WorkspaceTab = {
+      id,
+      kind: "web",
+      url: trimmed,
+      title: title?.trim() || fallbackTitle,
+      pinned: true,
+    };
+    set((state) => ({
+      openTabs: [...state.openTabs, tab],
+      activeTabId: id,
+    }));
+  },
+
+  updateWebTab(tabId, patch) {
+    set((state) => ({
+      openTabs: state.openTabs.map((t) =>
+        t.id === tabId && t.kind === "web"
+          ? {
+              ...t,
+              ...(patch.url !== undefined ? { url: patch.url } : {}),
+              ...(patch.title !== undefined ? { title: patch.title } : {}),
+            }
+          : t,
+      ),
+    }));
+  },
+
+  reorderTabs(draggedId, targetId, position) {
+    if (draggedId === targetId) return;
+    set((state) => {
+      const fromIdx = state.openTabs.findIndex((t) => t.id === draggedId);
+      const toIdx = state.openTabs.findIndex((t) => t.id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return state;
+
+      const nextTabs = state.openTabs.slice();
+      const [moved] = nextTabs.splice(fromIdx, 1);
+      if (!moved) return state;
+      const newTargetIdx = nextTabs.findIndex((t) => t.id === targetId);
+      const insertAt = position === "after" ? newTargetIdx + 1 : newTargetIdx;
+      nextTabs.splice(insertAt, 0, moved);
+
+      // Keep splitPane membership aligned with targetId's pane
+      let nextSplit = state.splitPane;
+      if (nextSplit) {
+        const targetInSplit = nextSplit.tabIds.includes(targetId);
+        const draggedInSplit = nextSplit.tabIds.includes(draggedId);
+        let splitIds = nextSplit.tabIds.filter((id) => id !== draggedId);
+        if (targetInSplit) {
+          const tIdx = splitIds.indexOf(targetId);
+          const pos = position === "after" ? tIdx + 1 : tIdx;
+          splitIds.splice(pos, 0, draggedId);
+        }
+        const primaryLeft = nextTabs.filter((t) => !splitIds.includes(t.id));
+        if (splitIds.length === 0 || primaryLeft.length === 0) {
+          nextSplit = null;
+        } else {
+          nextSplit = {
+            ...nextSplit,
+            tabIds: splitIds,
+            activeTabId:
+              targetInSplit
+                ? draggedId
+                : draggedInSplit && nextSplit.activeTabId === draggedId
+                  ? splitIds[0] ?? null
+                  : nextSplit.activeTabId,
+          };
+        }
+      }
+
+      return {
+        openTabs: nextTabs,
+        splitPane: nextSplit,
+        activeTabId:
+          nextSplit && nextSplit.tabIds.includes(state.activeTabId ?? "")
+            ? nextTabs.find((t) => !nextSplit!.tabIds.includes(t.id))?.id ??
+              state.activeTabId
+            : state.activeTabId,
+      };
+    });
+  },
+
+  splitTabToEdge(tabId, edge) {
+    set((state) => {
+      if (!state.openTabs.some((t) => t.id === tabId)) return state;
+      const direction =
+        edge === "left" || edge === "right" ? "horizontal" : "vertical";
+      const placement =
+        edge === "left" || edge === "top" ? "first" : "second";
+      const otherTabs = state.openTabs.filter((t) => t.id !== tabId);
+      if (otherTabs.length === 0) return state;
+
+      const existingSplitIds =
+        state.splitPane && state.splitPane.direction === direction
+          ? state.splitPane.tabIds.filter((id) => id !== tabId)
+          : [];
+      const nextSplitIds = [...existingSplitIds, tabId];
+      const primaryRemaining = state.openTabs.filter(
+        (t) => !nextSplitIds.includes(t.id),
+      );
+      if (primaryRemaining.length === 0) return state;
+
+      const nextActivePrimary =
+        state.activeTabId && primaryRemaining.some((t) => t.id === state.activeTabId)
+          ? state.activeTabId
+          : primaryRemaining[0]!.id;
+
+      return {
+        activeTabId: nextActivePrimary,
+        splitPane: {
+          direction,
+          placement,
+          tabIds: nextSplitIds,
+          activeTabId: tabId,
+          ratio: state.splitPane?.ratio ?? 0.5,
+        },
+      };
+    });
+  },
+
+  moveTabToPane(tabId, pane) {
+    set((state) => {
+      if (!state.splitPane) return state;
+      if (!state.openTabs.some((t) => t.id === tabId)) return state;
+      if (pane === "split") {
+        const nextSplitIds = state.splitPane.tabIds.includes(tabId)
+          ? state.splitPane.tabIds
+          : [...state.splitPane.tabIds, tabId];
+        const primaryLeft = state.openTabs.filter(
+          (t) => !nextSplitIds.includes(t.id),
+        );
+        if (primaryLeft.length === 0) {
+          return { splitPane: null, activeTabId: tabId };
+        }
+        return {
+          activeTabId:
+            state.activeTabId === tabId
+              ? primaryLeft[0]!.id
+              : state.activeTabId,
+          splitPane: {
+            ...state.splitPane,
+            tabIds: nextSplitIds,
+            activeTabId: tabId,
+          },
+        };
+      } else {
+        const nextSplitIds = state.splitPane.tabIds.filter((id) => id !== tabId);
+        if (nextSplitIds.length === 0) {
+          return { splitPane: null, activeTabId: tabId };
+        }
+        return {
+          activeTabId: tabId,
+          splitPane: {
+            ...state.splitPane,
+            tabIds: nextSplitIds,
+            activeTabId:
+              state.splitPane.activeTabId === tabId
+                ? nextSplitIds[0] ?? null
+                : state.splitPane.activeTabId,
+          },
+        };
+      }
+    });
+  },
+
+  activateSplitTab(tabId) {
+    set((state) => {
+      if (!state.splitPane) return state;
+      const tab = state.openTabs.find((t) => t.id === tabId);
+      return {
+        splitPane: { ...state.splitPane, activeTabId: tabId },
+        ...(tab?.kind === "chat"
+          ? { activeSessionId: tab.sessionId }
+          : {}),
+      };
+    });
+  },
+
+  setSplitRatio(ratio) {
+    const clamped = Math.max(0.2, Math.min(0.8, ratio));
+    set((state) =>
+      state.splitPane
+        ? { splitPane: { ...state.splitPane, ratio: clamped } }
+        : state,
+    );
+  },
+
+  closeSplitPane() {
+    set((state) => ({
+      splitPane: null,
+      activeTabId: state.activeTabId ?? state.splitPane?.activeTabId ?? null,
     }));
   },
 }));

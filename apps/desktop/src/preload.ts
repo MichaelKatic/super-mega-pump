@@ -59,6 +59,11 @@ const desktopApi = {
   relaunchApp(): Promise<{ ok: boolean }> {
     return ipcRenderer.invoke("pump:relaunch") as Promise<{ ok: boolean }>;
   },
+  openLink(url: string, mode: "external" | "popup"): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("pump:openLink", url, mode) as Promise<{
+      ok: boolean;
+    }>;
+  },
   readUiPref(key: string): Promise<unknown> {
     return ipcRenderer.invoke("pump:readUiPref", key);
   },
