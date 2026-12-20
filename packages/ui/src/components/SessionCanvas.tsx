@@ -39,6 +39,10 @@ import type {
 } from "@pump/shared";
 import { useChatDraftsStore } from "../store/useChatDraftsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
+import {
+  DecisionPromptCard,
+  extractDecisionPrompt,
+} from "./DecisionPromptCard.js";
 import { MarkdownMessage } from "./MarkdownMessage.js";
 import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
 
@@ -1158,12 +1162,13 @@ const MessageItemRow: React.FC<{
   sessionOrigin?: OriginTool;
   sessionProvider?: ProviderId;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
+  onQuickReply?: (text: string) => void;
   onStartSideChat?: (
     seq: number | null,
     role: "user" | "assistant",
     text: string,
   ) => void;
-}> = memo(({ item, isLastItem, sessionRunning, sessionOrigin, sessionProvider, respondInput, onStartSideChat }) => {
+}> = memo(({ item, isLastItem, sessionRunning, sessionOrigin, sessionProvider, respondInput, onQuickReply, onStartSideChat }) => {
   const [customAnswer, setCustomAnswer] = useState("");
 
   if (item.kind === "user") {
@@ -1239,6 +1244,12 @@ const MessageItemRow: React.FC<{
             </details>
           )}
           <MarkdownMessage text={item.text} />
+          {isLastItem && !sessionRunning && onQuickReply && (() => {
+            const decision = extractDecisionPrompt(item.text);
+            return decision ? (
+              <DecisionPromptCard decision={decision} onSelect={onQuickReply} />
+            ) : null;
+          })()}
           {onStartSideChat && item.text.trim() && (
             <div>
               <button
@@ -2261,6 +2272,16 @@ export const SessionCanvas: React.FC = memo(() => {
             sessionOrigin={activeSession?.originTool}
             sessionProvider={activeSession?.provider}
             respondInput={respondInput}
+            onQuickReply={(replyText) => {
+              void sendPrompt(
+                replyText,
+                permissionMode,
+                selectedModelId === "auto" ? undefined : selectedModelId,
+              );
+              requestAnimationFrame(() => {
+                endRef.current?.scrollIntoView({ behavior: "smooth" });
+              });
+            }}
             onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
           />
         ))}
