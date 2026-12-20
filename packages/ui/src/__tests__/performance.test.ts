@@ -439,4 +439,31 @@ describe("UI responsiveness & performance regression budgets", () => {
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(10);
   });
+
+  it("sendPrompt appends user message optimistically in <10ms even with a 200ms daemon", async () => {
+    const session = makeSession(1, "proj-1");
+    const { transport } = createMockTransport({ delayMs: 200 });
+
+    usePumpStore.setState({
+      transport,
+      sessions: [session],
+      activeProjectId: "proj-1",
+      activeSessionId: session.id,
+      eventsBySession: { [session.id]: [] },
+    });
+
+    const t0 = performance.now();
+    const pending = usePumpStore.getState().sendPrompt("Hello instant world");
+    const syncMs = performance.now() - t0;
+
+    expect(syncMs).toBeLessThan(10);
+    const immediateEvents =
+      usePumpStore.getState().eventsBySession[session.id] ?? [];
+    expect(immediateEvents).toHaveLength(1);
+    expect(immediateEvents[0]?.type).toBe("user_message");
+    expect(immediateEvents[0]?.payload.text).toBe("Hello instant world");
+    expect(usePumpStore.getState().sessions[0]?.status).toBe("running");
+
+    await pending;
+  });
 });

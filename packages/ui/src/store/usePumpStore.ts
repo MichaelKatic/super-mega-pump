@@ -466,7 +466,29 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         }
         set((state) => {
           const list = state.eventsBySession[msg.data.sessionId] ?? [];
-          if (list.some((e) => e.seq === msg.data.seq)) return state;
+          // Ignore duplicate real events (same seq, non-optimistic)
+          if (list.some((e) => !e.payload?._optimistic && e.seq === msg.data.seq)) {
+            return state;
+          }
+          // If this is a real user_message matching an optimistic placeholder, replace it in place
+          if (msg.data.type === "user_message") {
+            const optIdx = list.findIndex(
+              (e) =>
+                e.type === "user_message" &&
+                e.payload?._optimistic === true &&
+                String(e.payload.text ?? "") === String(msg.data.payload?.text ?? ""),
+            );
+            if (optIdx >= 0) {
+              const replaced = list.slice();
+              replaced[optIdx] = msg.data;
+              return {
+                eventsBySession: {
+                  ...state.eventsBySession,
+                  [msg.data.sessionId]: replaced,
+                },
+              };
+            }
+          }
           return {
             eventsBySession: {
               ...state.eventsBySession,
@@ -1068,16 +1090,84 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     }
     // Sending a prompt pins the conversation tab
     get().pinTab(chatTabId(sessionId));
-    const updated = await t.call("sessions.sendPrompt", {
-      sessionId,
-      prompt,
-      permissionMode,
-      ...(modelId && modelId !== "auto" ? { modelId } : {}),
-      ...(images && images.length > 0 ? { images } : {}),
-    });
-    set((state) => ({
-      sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
-    }));
+
+    const prevSession = get().sessions.find((s) => s.id === sessionId);
+    const isQueuedFollowUp =
+      prevSession?.status === "running" || prevSession?.status === "waiting_input";
+    const now = Date.now();
+    const optimisticId = -now;
+
+    if (isQueuedFollowUp) {
+      set((state) => ({
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, queuedPrompt: prompt } : s,
+        ),
+      }));
+    } else {
+      const existingEvents = get().eventsBySession[sessionId] ?? [];
+      const nextSeq =
+        existingEvents.reduce((m, e) => (e.seq > m ? e.seq : m), 0) + 1;
+      const optimisticImages =
+        images && images.length > 0
+          ? images.map((img) => ({
+              name: img.name,
+              mimeType: img.mimeType,
+              dataUrl:
+                img.thumbnailDataUrl ||
+                `data:${img.mimeType || "image/png"};base64,${img.base64}`,
+            }))
+          : undefined;
+      const optimisticEvent: JournalEvent = {
+        id: optimisticId,
+        sessionId,
+        seq: nextSeq,
+        type: "user_message",
+        payload: {
+          text: prompt,
+          ...(optimisticImages ? { images: optimisticImages } : {}),
+          _optimistic: true,
+        },
+        createdAt: now,
+      };
+      set((state) => ({
+        eventsBySession: {
+          ...state.eventsBySession,
+          [sessionId]: [...(state.eventsBySession[sessionId] ?? []), optimisticEvent],
+        },
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId
+            ? { ...s, status: "running", updatedAt: now }
+            : s,
+        ),
+      }));
+    }
+
+    try {
+      const updated = await t.call("sessions.sendPrompt", {
+        sessionId,
+        prompt,
+        permissionMode,
+        ...(modelId && modelId !== "auto" ? { modelId } : {}),
+        ...(images && images.length > 0 ? { images } : {}),
+      });
+      set((state) => ({
+        sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+      }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      set((state) => ({
+        lastError: message,
+        eventsBySession: {
+          ...state.eventsBySession,
+          [sessionId]: (state.eventsBySession[sessionId] ?? []).filter(
+            (e) => e.id !== optimisticId,
+          ),
+        },
+        sessions: prevSession
+          ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
+          : state.sessions,
+      }));
+    }
   },
 
   async respondInput(promptId, response, approved = true) {

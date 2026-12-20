@@ -37,6 +37,7 @@ import type {
   OriginTool,
   ProviderId,
 } from "@pump/shared";
+import { useChatDraftsStore } from "../store/useChatDraftsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { MarkdownMessage } from "./MarkdownMessage.js";
 import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
@@ -1409,7 +1410,24 @@ export const SessionCanvas: React.FC = memo(() => {
     s.activeSessionId ? Boolean(s.hasMoreBeforeBySession[s.activeSessionId]) : false,
   );
 
-  const [draft, setDraft] = useState("");
+  const draftKey = activeSessionId
+    ? `session:${activeSessionId}`
+    : activeProjectId
+      ? `project:${activeProjectId}`
+      : "global";
+  const draft = useChatDraftsStore((s) => s.drafts[draftKey] ?? "");
+  const setStoredDraft = useChatDraftsStore((s) => s.setDraft);
+  const clearStoredDraft = useChatDraftsStore((s) => s.clearDraft);
+  const setDraft = useCallback(
+    (value: string | ((prev: string) => string)) => {
+      if (typeof value === "string" && value === "") {
+        clearStoredDraft(draftKey);
+      } else {
+        setStoredDraft(draftKey, value);
+      }
+    },
+    [draftKey, setStoredDraft, clearStoredDraft],
+  );
   const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>("auto");
   const [permissionMode, setPermissionMode] = useState<
@@ -1626,13 +1644,16 @@ export const SessionCanvas: React.FC = memo(() => {
       await createSession(provider, accId);
     }
 
-    await sendPrompt(
+    const sendPromise = sendPrompt(
       text,
       permissionMode,
       selectedModelId === "auto" ? undefined : selectedModelId,
       imagesToSend.length > 0 ? imagesToSend : undefined,
     );
-    setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
+    requestAnimationFrame(() => {
+      endRef.current?.scrollIntoView({ behavior: "smooth" });
+    });
+    await sendPromise;
   };
 
   const syncCursorFromTextarea = useCallback(() => {
