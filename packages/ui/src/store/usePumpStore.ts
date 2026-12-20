@@ -5,6 +5,7 @@ import { useChatDraftsStore } from "./useChatDraftsStore.js";
 import { useSidebarPrefsStore } from "./useSidebarPrefsStore.js";
 
 const pendingSessionCreations = new Map<string, Promise<Session | null>>();
+const pendingFolderCreations = new Map<string, Promise<ProjectFolder | null>>();
 import type {
   AccountProfile,
   AiNotesChangeProposal,
@@ -257,7 +258,13 @@ interface PumpState {
     sessionId: string,
   ) => Promise<{ ok: boolean; launched: string; message?: string }>;
   deleteSession: (sessionId: string) => Promise<void>;
-  createFolder: (name: string, parentFolderId?: string | null) => Promise<void>;
+  createFolder: (
+    name: string,
+    parentFolderId?: string | null,
+    projectId?: string,
+  ) => Promise<ProjectFolder | null>;
+  renamingFolderId: string | null;
+  setRenamingFolderId: (folderId: string | null) => void;
   renameFolder: (folderId: string, name: string) => Promise<void>;
   deleteFolder: (folderId: string) => Promise<void>;
   setSidebarHistoryLimit: (limit: number) => Promise<void>;
@@ -383,6 +390,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   loadingEventsBySession: {},
   loadingOlderBySession: {},
   activityBySession: {},
+  renamingFolderId: null,
   hasMoreBeforeBySession:
     initialUiCache?.activeSessionEvents &&
     initialUiCache.activeSessionEvents.events.length > 0 &&
@@ -1159,18 +1167,72 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     return t.call("sessions.openInOrigin", { sessionId });
   },
 
-  async createFolder(name, parentFolderId = null) {
+  setRenamingFolderId(folderId) {
+    set({ renamingFolderId: folderId });
+  },
+
+  async createFolder(name, parentFolderId = null, projectIdOverride) {
     const t = get().transport;
-    const projectId = get().activeProjectId;
-    if (!t || !projectId || !name.trim()) return;
-    const created = await t.call("folders.create", {
+    const projectId = projectIdOverride ?? get().activeProjectId;
+    const trimmed = name.trim();
+    if (!t || !projectId || !trimmed) return null;
+
+    const now = Date.now();
+    const optId = `opt-folder-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    const optFolder: ProjectFolder = {
+      id: optId,
       projectId,
-      name: name.trim(),
-      parentFolderId,
-    });
+      parentFolderId: parentFolderId ?? null,
+      name: trimmed,
+      sortOrder: 0,
+      createdAt: now,
+    };
+
+    // Optimistic 0ms insert + immediately enter inline rename mode on the new folder
     set((state) => ({
-      folders: [...state.folders.filter((f) => f.id !== created.id), created],
+      folders: [optFolder, ...state.folders],
+      renamingFolderId: optId,
     }));
+
+    const creationPromise = t
+      .call("folders.create", {
+        projectId,
+        name: trimmed,
+        parentFolderId: parentFolderId ?? null,
+      })
+      .then((created) => {
+        const currentOpt = get().folders.find((f) => f.id === optId);
+        const finalName = currentOpt?.name ?? created.name;
+        const merged: ProjectFolder = { ...created, name: finalName };
+        set((state) => ({
+          folders: state.folders.map((f) => (f.id === optId ? merged : f)),
+          renamingFolderId:
+            state.renamingFolderId === optId
+              ? created.id
+              : state.renamingFolderId,
+        }));
+        if (finalName !== created.name) {
+          void t
+            .call("folders.rename", { folderId: created.id, name: finalName })
+            .catch(() => {});
+        }
+        return merged;
+      })
+      .catch((err: unknown) => {
+        set((state) => ({
+          lastError: err instanceof Error ? err.message : String(err),
+          folders: state.folders.filter((f) => f.id !== optId),
+          renamingFolderId:
+            state.renamingFolderId === optId ? null : state.renamingFolderId,
+        }));
+        return null;
+      })
+      .finally(() => {
+        pendingFolderCreations.delete(optId);
+      });
+
+    pendingFolderCreations.set(optId, creationPromise);
+    return creationPromise;
   },
 
   async renameFolder(folderId, name) {
@@ -1183,8 +1245,18 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         f.id === folderId ? { ...f, name: trimmed } : f,
       ),
     }));
+    const pendingCreate = pendingFolderCreations.get(folderId);
+    let resolvedId = folderId;
+    if (pendingCreate) {
+      const created = await pendingCreate;
+      if (!created) return;
+      resolvedId = created.id;
+    }
     try {
-      const updated = await t.call("folders.rename", { folderId, name: trimmed });
+      const updated = await t.call("folders.rename", {
+        folderId: resolvedId,
+        name: trimmed,
+      });
       set((state) => ({
         folders: state.folders.map((f) => (f.id === updated.id ? updated : f)),
       }));

@@ -105,7 +105,10 @@ export const Sidebar: React.FC = memo(() => {
     deleteSession,
     moveAndReorderSession,
     createFolder,
+    renameFolder,
     deleteFolder,
+    renamingFolderId,
+    setRenamingFolderId,
     setSidebarHistoryLimit,
     scanActiveProjectHistory,
     discoverExternalProjects,
@@ -137,7 +140,10 @@ export const Sidebar: React.FC = memo(() => {
       deleteSession: s.deleteSession,
       moveAndReorderSession: s.moveAndReorderSession,
       createFolder: s.createFolder,
+      renameFolder: s.renameFolder,
       deleteFolder: s.deleteFolder,
+      renamingFolderId: s.renamingFolderId,
+      setRenamingFolderId: s.setRenamingFolderId,
       setSidebarHistoryLimit: s.setSidebarHistoryLimit,
       scanActiveProjectHistory: s.scanActiveProjectHistory,
       discoverExternalProjects: s.discoverExternalProjects,
@@ -204,10 +210,7 @@ export const Sidebar: React.FC = memo(() => {
   const [scanningProjectIds, setScanningProjectIds] = useState<
     Record<string, boolean>
   >({});
-  const [newFolderParent, setNewFolderParent] = useState<string | null | undefined>(
-    undefined,
-  );
-  const [newFolderName, setNewFolderName] = useState("");
+  const [folderRenameDraft, setFolderRenameDraft] = useState("");
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   // Explicit expand state per project; falls back to "is active" when unset.
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
@@ -276,12 +279,24 @@ export const Sidebar: React.FC = memo(() => {
     await createSession("claude", defaultClaude, folderId);
   };
 
-  const handleCreateFolderSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newFolderName.trim() || newFolderParent === undefined) return;
-    await createFolder(newFolderName.trim(), newFolderParent);
-    setNewFolderName("");
-    setNewFolderParent(undefined);
+  const handleInstantNewFolder = (
+    projectId: string,
+    parentFolderId: string | null = null,
+  ) => {
+    setExpandedProjects((prev) => ({ ...prev, [projectId]: true }));
+    if (parentFolderId) {
+      setCollapsedFolders((prev) => ({ ...prev, [parentFolderId]: false }));
+    }
+    setFolderRenameDraft("New Folder");
+    void createFolder("New Folder", parentFolderId, projectId);
+  };
+
+  const commitFolderRename = (folderId: string) => {
+    const trimmed = folderRenameDraft.trim();
+    setRenamingFolderId(null);
+    if (trimmed) {
+      void renameFolder(folderId, trimmed);
+    }
   };
 
   const handleDropOnSession = async (
@@ -632,26 +647,65 @@ export const Sidebar: React.FC = memo(() => {
                 : "text-slate-300 hover:bg-slate-800/40"
             }`}
           >
-            <button
-              type="button"
-              onClick={() =>
-                setCollapsedFolders((prev) => ({
-                  ...prev,
-                  [folder.id]: !prev[folder.id],
-                }))
-              }
-              className="flex min-w-0 flex-1 items-center gap-1 text-left"
-            >
-              {collapsed ? (
-                <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
-              ) : (
-                <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
-              )}
-              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
-              <span className="truncate font-medium">{folder.name}</span>
-            </button>
+            {renamingFolderId === folder.id ? (
+              <div className="flex min-w-0 flex-1 items-center gap-1">
+                <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={folderRenameDraft}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) => setFolderRenameDraft(e.target.value)}
+                  onBlur={() => commitFolderRename(folder.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitFolderRename(folder.id);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setRenamingFolderId(null);
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded border border-cyan-500/70 bg-[#090b10] px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  setCollapsedFolders((prev) => ({
+                    ...prev,
+                    [folder.id]: !prev[folder.id],
+                  }))
+                }
+                onDoubleClick={() => {
+                  setFolderRenameDraft(folder.name);
+                  setRenamingFolderId(folder.id);
+                }}
+                className="flex min-w-0 flex-1 items-center gap-1 text-left"
+              >
+                {collapsed ? (
+                  <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+                )}
+                <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
+                <span className="truncate font-medium">{folder.name}</span>
+              </button>
+            )}
 
             <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setFolderRenameDraft(folder.name);
+                  setRenamingFolderId(folder.id);
+                }}
+                title="Rename folder"
+                className="rounded p-0.5 text-slate-400 hover:text-white"
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -667,10 +721,7 @@ export const Sidebar: React.FC = memo(() => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void ensureProjectActive(projectId);
-                  setNewFolderParent(folder.id);
-                }}
+                onClick={() => handleInstantNewFolder(projectId, folder.id)}
                 title="New subfolder"
                 className="rounded p-0.5 text-slate-400 hover:text-white"
               >
@@ -1024,36 +1075,6 @@ export const Sidebar: React.FC = memo(() => {
         </form>
       )}
 
-      {/* New Subfolder inline input */}
-      {newFolderParent !== undefined && activeProjectId && (
-        <form
-          onSubmit={(e) => void handleCreateFolderSubmit(e)}
-          className="mx-2.5 mb-2 flex gap-1"
-        >
-          <input
-            type="text"
-            autoFocus
-            value={newFolderName}
-            onChange={(e) => setNewFolderName(e.target.value)}
-            placeholder="Subfolder name..."
-            className="min-w-0 flex-1 rounded border bg-[#090b10] px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            className="rounded bg-cyan-600 px-2 py-1 text-xs font-medium text-white"
-          >
-            Create
-          </button>
-          <button
-            type="button"
-            onClick={() => setNewFolderParent(undefined)}
-            className="rounded border px-2 py-1 text-xs text-slate-400"
-          >
-            x
-          </button>
-        </form>
-      )}
-
       {/* Keep-alive cached Activity view (mounted once visited, toggled via CSS hidden for instant 0ms switch + preserved scroll) */}
       {(activityMounted || sidebarTab === "activity") && (
         <div
@@ -1297,7 +1318,7 @@ export const Sidebar: React.FC = memo(() => {
                               />
                             </button>
                             <button
-                              onClick={() => setNewFolderParent(null)}
+                              onClick={() => handleInstantNewFolder(project.id, null)}
                               title="New subfolder"
                               className="rounded p-0.5 text-slate-400 hover:text-white"
                             >
