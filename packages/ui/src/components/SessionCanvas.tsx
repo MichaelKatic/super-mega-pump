@@ -1130,7 +1130,6 @@ const MessageItemRow: React.FC<{
     return (
       <div className="group flex flex-col items-end gap-1">
         <div className="flex max-w-2xl items-start gap-2.5 rounded-xl bg-cyan-600/20 px-4 py-2.5 text-sm text-slate-100 ring-1 ring-cyan-500/30">
-          <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
           <div className="min-w-0 space-y-2">
             {item.images && item.images.length > 0 && (
               <div className="flex flex-wrap items-start gap-2">
@@ -1143,6 +1142,7 @@ const MessageItemRow: React.FC<{
               <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
             )}
           </div>
+          <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
         </div>
         {onStartSideChat && (
           <button
@@ -1371,6 +1371,7 @@ export const SessionCanvas: React.FC = memo(() => {
     activeProjectId,
     activeSessionId,
     sendPrompt,
+    updateQueuedPrompt,
     respondInput,
     createSession,
     createSideChat,
@@ -1388,6 +1389,7 @@ export const SessionCanvas: React.FC = memo(() => {
       activeProjectId: s.activeProjectId,
       activeSessionId: s.activeSessionId,
       sendPrompt: s.sendPrompt,
+      updateQueuedPrompt: s.updateQueuedPrompt,
       respondInput: s.respondInput,
       createSession: s.createSession,
       createSideChat: s.createSideChat,
@@ -1438,6 +1440,9 @@ export const SessionCanvas: React.FC = memo(() => {
   const [audioHint, setAudioHint] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [editingQueuedItemId, setEditingQueuedItemId] = useState<string | null>(
+    null,
+  );
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const cursorRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
@@ -1620,9 +1625,40 @@ export const SessionCanvas: React.FC = memo(() => {
     [addImageFiles],
   );
 
+  useEffect(() => {
+    setEditingQueuedItemId(null);
+  }, [activeSessionId]);
+
+  const queuedItems = useMemo(() => {
+    if (!activeSession) return [];
+    if (activeSession.queuedPrompts && activeSession.queuedPrompts.length > 0) {
+      return activeSession.queuedPrompts;
+    }
+    if (activeSession.queuedPrompt) {
+      return [
+        { id: "legacy-0", text: activeSession.queuedPrompt, createdAt: 0 },
+      ];
+    }
+    return [];
+  }, [activeSession]);
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = draft.trim();
+
+    // If editing a queued follow-up message, save it back into its queue slot
+    if (editingQueuedItemId && activeSession) {
+      const targetId = editingQueuedItemId;
+      setEditingQueuedItemId(null);
+      setDraft("");
+      if (text) {
+        await updateQueuedPrompt(activeSession.id, "edit", targetId, text);
+      } else {
+        await updateQueuedPrompt(activeSession.id, "remove", targetId);
+      }
+      return;
+    }
+
     const imagesToSend: ChatImageAttachment[] = attachedImages.map((img) => ({
       name: img.name,
       mimeType: img.mimeType,
@@ -2194,6 +2230,90 @@ export const SessionCanvas: React.FC = memo(() => {
           onSubmit={(e) => void handleSend(e)}
           className="shrink-0 border-t bg-[#0d1117] p-3"
         >
+          {queuedItems.length > 0 && activeSession && (
+            <div className="mb-2 space-y-1.5">
+              <div className="flex items-center justify-between px-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                <span>Queued follow-ups ({queuedItems.length})</span>
+                <span className="normal-case tracking-normal text-slate-500">
+                  Sends automatically when current turn finishes
+                </span>
+              </div>
+              {queuedItems.map((qItem, qIdx) => {
+                const isBeingEdited = editingQueuedItemId === qItem.id;
+                return (
+                  <div
+                    key={qItem.id}
+                    className={`flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                      isBeingEdited
+                        ? "border-cyan-500/60 bg-cyan-500/10 text-cyan-100"
+                        : "border-slate-800/90 bg-[#090b10] text-slate-200"
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <span className="mt-0.5 shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                        #{qIdx + 1}
+                      </span>
+                      <span className="line-clamp-2 whitespace-pre-wrap break-words leading-relaxed">
+                        {qItem.text}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingQueuedItemId(qItem.id);
+                          setDraft(qItem.text);
+                          requestAnimationFrame(() => {
+                            composerRef.current?.focus();
+                          });
+                        }}
+                        title="Edit queued message"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-800 hover:text-cyan-300"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingQueuedItemId === qItem.id) {
+                            setEditingQueuedItemId(null);
+                            setDraft("");
+                          }
+                          void updateQueuedPrompt(
+                            activeSession.id,
+                            "remove",
+                            qItem.id,
+                          );
+                        }}
+                        title="Remove from queue"
+                        className="rounded p-1 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {editingQueuedItemId && (
+            <div className="mb-1.5 flex items-center justify-between rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] text-cyan-200">
+              <span>Editing queued message — press Save to move it back into the queue</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingQueuedItemId(null);
+                  setDraft("");
+                }}
+                className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
           <div
             onDragOver={(e) => {
               if (Array.from(e.dataTransfer.types).includes("Files")) {
@@ -2344,8 +2464,20 @@ export const SessionCanvas: React.FC = memo(() => {
                   disabled={!draft.trim() && attachedImages.length === 0}
                   className="inline-flex items-center gap-1.5 rounded-md bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-cyan-500 disabled:opacity-40"
                 >
-                  <Send className="h-3.5 w-3.5" />
-                  {activeSession?.status === "running" ? "Queue" : "Run"}
+                  {editingQueuedItemId ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      Save
+                    </>
+                  ) : (
+                    <>
+                      <Send className="h-3.5 w-3.5" />
+                      {activeSession?.status === "running" ||
+                      activeSession?.status === "waiting_input"
+                        ? "Queue"
+                        : "Run"}
+                    </>
+                  )}
                 </button>
               </div>
             </div>

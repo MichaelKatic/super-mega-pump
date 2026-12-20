@@ -82,6 +82,12 @@ export interface DiscoveredExternalProject {
   alreadyAdded: boolean;
 }
 
+export interface QueuedPromptItem {
+  id: string;
+  text: string;
+  createdAt: number;
+}
+
 export interface Session {
   id: string;
   projectId: string;
@@ -102,6 +108,7 @@ export interface Session {
   status: SessionStatus;
   lastEventSeq: number;
   queuedPrompt: string | null;
+  queuedPrompts?: QueuedPromptItem[];
   touchedFiles: string[];
   createdAt: number;
   updatedAt: number;

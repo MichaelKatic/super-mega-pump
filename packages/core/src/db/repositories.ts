@@ -9,6 +9,7 @@ import type {
   Project,
   ProjectFolder,
   ProviderId,
+  QueuedPromptItem,
   Session,
   SessionSource,
   SessionStatus,
@@ -32,6 +33,41 @@ import {
   usageLedger,
 } from "./schema.js";
 
+function parseQueuedPrompts(raw: string | null): QueuedPromptItem[] {
+  if (!raw) return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter(
+            (x): x is QueuedPromptItem =>
+              Boolean(x) &&
+              typeof x === "object" &&
+              typeof (x as QueuedPromptItem).id === "string" &&
+              typeof (x as QueuedPromptItem).text === "string",
+          )
+          .map((x) => ({
+            id: x.id,
+            text: x.text,
+            createdAt: typeof x.createdAt === "number" ? x.createdAt : 0,
+          }));
+      }
+    } catch {
+      // fall back to legacy plain string
+    }
+  }
+  return [{ id: "legacy-0", text: raw, createdAt: 0 }];
+}
+
+function serializeQueuedPrompts(items: QueuedPromptItem[]): string | null {
+  const cleaned = items.filter((i) => i.text.trim().length > 0);
+  if (cleaned.length === 0) return null;
+  return JSON.stringify(cleaned);
+}
+
 function mapSessionRow(row: typeof sessions.$inferSelect): Session {
   let touchedFiles: string[] = [];
   try {
@@ -42,6 +78,7 @@ function mapSessionRow(row: typeof sessions.$inferSelect): Session {
   } catch {
     touchedFiles = [];
   }
+  const queuedPrompts = parseQueuedPrompts(row.queuedPrompt);
 
   return {
     id: row.id,
@@ -62,7 +99,8 @@ function mapSessionRow(row: typeof sessions.$inferSelect): Session {
     branchedFromSeq: row.branchedFromSeq ?? null,
     status: row.status as SessionStatus,
     lastEventSeq: row.lastEventSeq,
-    queuedPrompt: row.queuedPrompt,
+    queuedPrompt: queuedPrompts[0]?.text ?? null,
+    queuedPrompts,
     touchedFiles,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -388,6 +426,7 @@ export class PumpStore {
       status: SessionStatus;
       externalSessionId: string | null;
       queuedPrompt: string | null;
+      queuedPrompts: QueuedPromptItem[];
       touchedFiles: string[];
       accountId: string | null;
       folderId: string | null;
@@ -418,9 +457,11 @@ export class PumpStore {
         ...(patch.externalSessionId !== undefined
           ? { externalSessionId: patch.externalSessionId }
           : {}),
-        ...(patch.queuedPrompt !== undefined
-          ? { queuedPrompt: patch.queuedPrompt }
-          : {}),
+        ...(patch.queuedPrompts !== undefined
+          ? { queuedPrompt: serializeQueuedPrompts(patch.queuedPrompts) }
+          : patch.queuedPrompt !== undefined
+            ? { queuedPrompt: patch.queuedPrompt }
+            : {}),
         ...(patch.accountId !== undefined
           ? { accountId: patch.accountId }
           : {}),

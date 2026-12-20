@@ -99,8 +99,17 @@ export class SessionRunner {
       throw new Error(`Session not found: ${sessionId}`);
     }
     if (this.activeRuns.has(sessionId)) {
+      const existingQueue = session.queuedPrompts ?? [];
+      const nextQueue = [
+        ...existingQueue,
+        {
+          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          text: prompt,
+          createdAt: Date.now(),
+        },
+      ];
       const updated = this.store.updateSession(sessionId, {
-        queuedPrompt: prompt,
+        queuedPrompts: nextQueue,
       });
       this.emitSession(updated);
       return updated;
@@ -259,7 +268,6 @@ export class SessionRunner {
     const runningSession = this.store.updateSession(sessionId, {
       title: nextTitle,
       status: "running",
-      queuedPrompt: null,
     });
     this.emitSession(runningSession);
 
@@ -380,13 +388,20 @@ export class SessionRunner {
           });
           this.emitSession(updated);
 
+          const queue = updated.queuedPrompts ?? [];
           if (
             nextStatus === "completed" &&
-            updated.queuedPrompt &&
+            queue.length > 0 &&
             !this.draining
           ) {
-            const nextPrompt = updated.queuedPrompt;
-            void this.sendPrompt(sessionId, nextPrompt, permissionMode);
+            const [nextItem, ...rest] = queue;
+            const popped = this.store.updateSession(sessionId, {
+              queuedPrompts: rest,
+            });
+            this.emitSession(popped);
+            if (nextItem) {
+              void this.sendPrompt(sessionId, nextItem.text, permissionMode);
+            }
           }
         },
       },
@@ -396,6 +411,30 @@ export class SessionRunner {
     this.activeRuns.set(sessionId, runState);
 
     return runningSession;
+  }
+
+  updateQueuedPrompt(
+    sessionId: string,
+    action: "edit" | "remove",
+    itemId: string,
+    text?: string,
+  ): Session {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    const existing = session.queuedPrompts ?? [];
+    const nextQueue =
+      action === "remove"
+        ? existing.filter((i) => i.id !== itemId)
+        : existing.map((i) =>
+            i.id === itemId && typeof text === "string"
+              ? { ...i, text: text.trim() }
+              : i,
+          ).filter((i) => i.text.length > 0);
+    const updated = this.store.updateSession(sessionId, {
+      queuedPrompts: nextQueue,
+    });
+    this.emitSession(updated);
+    return updated;
   }
 
   respondInput(

@@ -231,6 +231,12 @@ interface PumpState {
     modelId?: string,
     images?: ChatImageAttachment[],
   ) => Promise<void>;
+  updateQueuedPrompt: (
+    sessionId: string,
+    action: "edit" | "remove",
+    itemId: string,
+    text?: string,
+  ) => Promise<void>;
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   pauseSession: (sessionId: string) => Promise<void>;
   resumeSession: (sessionId: string) => Promise<void>;
@@ -1098,10 +1104,21 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const optimisticId = -now;
 
     if (isQueuedFollowUp) {
+      const optQueueItem = {
+        id: `opt-q-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        text: prompt,
+        createdAt: now,
+      };
       set((state) => ({
-        sessions: state.sessions.map((s) =>
-          s.id === sessionId ? { ...s, queuedPrompt: prompt } : s,
-        ),
+        sessions: state.sessions.map((s) => {
+          if (s.id !== sessionId) return s;
+          const nextQueue = [...(s.queuedPrompts ?? []), optQueueItem];
+          return {
+            ...s,
+            queuedPrompt: nextQueue[0]?.text ?? null,
+            queuedPrompts: nextQueue,
+          };
+        }),
       }));
     } else {
       const existingEvents = get().eventsBySession[sessionId] ?? [];
@@ -1163,6 +1180,52 @@ export const usePumpStore = create<PumpState>((set, get) => ({
             (e) => e.id !== optimisticId,
           ),
         },
+        sessions: prevSession
+          ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
+          : state.sessions,
+      }));
+    }
+  },
+
+  async updateQueuedPrompt(sessionId, action, itemId, text) {
+    const t = get().transport;
+    if (!t) return;
+    const prevSession = get().sessions.find((s) => s.id === sessionId);
+    set((state) => ({
+      sessions: state.sessions.map((s) => {
+        if (s.id !== sessionId) return s;
+        const existing = s.queuedPrompts ?? [];
+        const nextQueue =
+          action === "remove"
+            ? existing.filter((i) => i.id !== itemId)
+            : existing
+                .map((i) =>
+                  i.id === itemId && typeof text === "string"
+                    ? { ...i, text: text.trim() }
+                    : i,
+                )
+                .filter((i) => i.text.length > 0);
+        return {
+          ...s,
+          queuedPrompt: nextQueue[0]?.text ?? null,
+          queuedPrompts: nextQueue,
+        };
+      }),
+    }));
+    try {
+      const updated = await t.call("sessions.updateQueue", {
+        sessionId,
+        action,
+        itemId,
+        text,
+      });
+      set((state) => ({
+        sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+      }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      set((state) => ({
+        lastError: message,
         sessions: prevSession
           ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
           : state.sessions,

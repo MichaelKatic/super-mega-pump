@@ -194,6 +194,15 @@ export type DaemonMethodMap = {
     };
     result: Session;
   };
+  "sessions.updateQueue": {
+    params: {
+      sessionId: string;
+      action: "edit" | "remove";
+      itemId: string;
+      text?: string;
+    };
+    result: Session;
+  };
   "sessions.respondInput": {
     params: {
       sessionId: string;

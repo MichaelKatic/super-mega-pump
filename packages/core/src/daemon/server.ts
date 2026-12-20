@@ -515,6 +515,16 @@ export async function startPumpDaemon(options?: {
         )) as DaemonMethodMap[M]["result"];
       }
 
+      case "sessions.updateQueue": {
+        const p = params as DaemonMethodMap["sessions.updateQueue"]["params"];
+        return runner.updateQueuedPrompt(
+          p.sessionId,
+          p.action,
+          p.itemId,
+          p.text,
+        ) as DaemonMethodMap[M]["result"];
+      }
+
       case "sessions.respondInput": {
         const p = params as DaemonMethodMap["sessions.respondInput"]["params"];
         runner.respondInput(p.sessionId, p.promptId, p.response, p.approved);
