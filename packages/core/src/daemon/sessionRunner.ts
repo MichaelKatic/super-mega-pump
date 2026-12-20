@@ -97,6 +97,7 @@ export class SessionRunner {
     modelOverrideId?: string,
     images?: ChatImageAttachment[],
     preSavedImages?: QueuedPromptImage[],
+    options?: { skipUserEvent?: boolean },
   ): Promise<Session> {
     if (this.draining) {
       throw new Error("Daemon is draining for update. Resume after restart.");
@@ -297,11 +298,13 @@ export class SessionRunner {
           .trim() || session.title
       : session.title;
 
-    const userEvent = this.store.appendEvent(sessionId, "user_message", {
-      text: prompt,
-      ...(savedImages.length > 0 ? { images: savedImages } : {}),
-    });
-    this.emitEvent(userEvent);
+    if (!options?.skipUserEvent) {
+      const userEvent = this.store.appendEvent(sessionId, "user_message", {
+        text: prompt,
+        ...(savedImages.length > 0 ? { images: savedImages } : {}),
+      });
+      this.emitEvent(userEvent);
+    }
 
     const runningSession = this.store.updateSession(sessionId, {
       title: nextTitle,
@@ -601,6 +604,82 @@ export class SessionRunner {
     return pausedIds;
   }
 
+  async resumeSession(sessionId: string, customPrompt?: string): Promise<Session> {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (customPrompt) {
+      return this.sendPrompt(sessionId, customPrompt);
+    }
+
+    // Inspect recent events to see if the last user message was never answered before pause/restart
+    const recentEvents = this.store.getEvents(sessionId);
+    let lastRealUserIdx = -1;
+    for (let i = recentEvents.length - 1; i >= 0; i--) {
+      const ev = recentEvents[i]!;
+      if (ev.type !== "user_message") continue;
+      if (ev.payload.inResponseTo) continue;
+      const txt = String(ev.payload.text ?? "").trim();
+      if (
+        !txt ||
+        txt.startsWith("Continue from where you were paused") ||
+        txt === "Continue from where we left off."
+      ) {
+        continue;
+      }
+      lastRealUserIdx = i;
+      break;
+    }
+
+    if (lastRealUserIdx >= 0) {
+      const after = recentEvents.slice(lastRealUserIdx + 1);
+      const gotFinalReply = after.some(
+        (e) => e.type === "assistant_message" || e.type === "session_completed",
+      );
+      if (!gotFinalReply) {
+        const unanswered = recentEvents[lastRealUserIdx]!;
+        const unansweredText = String(unanswered.payload.text ?? "").trim();
+        const unansweredImages = Array.isArray(unanswered.payload.images)
+          ? (unanswered.payload.images as QueuedPromptImage[])
+          : undefined;
+        const resumePrompt = `The application restarted before you finished responding to my last message. Please answer or complete this request now:\n\n${unansweredText}`;
+        return this.sendPrompt(
+          sessionId,
+          resumePrompt,
+          undefined,
+          undefined,
+          undefined,
+          unansweredImages,
+          { skipUserEvent: true },
+        );
+      }
+    }
+
+    // Otherwise pop the next queued follow-up if any, or send a standard continuation
+    const queue = session.queuedPrompts ?? [];
+    if (queue.length > 0) {
+      const [nextItem, ...rest] = queue;
+      const popped = this.store.updateSession(sessionId, {
+        queuedPrompts: rest,
+      });
+      this.emitSession(popped);
+      if (nextItem) {
+        return this.sendPrompt(
+          sessionId,
+          nextItem.text,
+          undefined,
+          undefined,
+          undefined,
+          nextItem.images,
+        );
+      }
+    }
+
+    return this.sendPrompt(
+      sessionId,
+      "Continue from where you were paused for an application update.",
+    );
+  }
+
   async resumePaused(sessionIds?: string[]): Promise<string[]> {
     this.draining = false;
     const candidates = this.store
@@ -613,10 +692,7 @@ export class SessionRunner {
 
     const resumed: string[] = [];
     for (const session of candidates) {
-      const prompt =
-        session.queuedPrompt ??
-        "Continue from where you were paused for an application update.";
-      await this.sendPrompt(session.id, prompt);
+      await this.resumeSession(session.id);
       resumed.push(session.id);
     }
     return resumed;

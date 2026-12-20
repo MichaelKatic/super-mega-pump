@@ -545,11 +545,9 @@ export async function startPumpDaemon(options?: {
 
       case "sessions.resume": {
         const p = params as DaemonMethodMap["sessions.resume"]["params"];
-        const session = store.getSession(p.sessionId);
-        if (!session) throw new Error(`Session not found: ${p.sessionId}`);
-        return (await runner.sendPrompt(
+        return (await runner.resumeSession(
           p.sessionId,
-          p.prompt ?? "Continue from where we left off.",
+          p.prompt,
         )) as DaemonMethodMap[M]["result"];
       }
 
