@@ -1111,6 +1111,46 @@ const ToolGroupCard: React.FC<{
   );
 });
 
+const LiveAiActivityRow: React.FC<{
+  origin?: OriginTool;
+  provider?: ProviderId;
+  label: string;
+  model?: string | null;
+  startedAt?: number;
+}> = memo(({ origin, provider, label, model, startedAt }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const elapsed =
+    startedAt !== undefined
+      ? formatDurationShort(Math.max(0, nowMs - startedAt))
+      : "";
+
+  return (
+    <div className="flex items-center gap-3 py-1">
+      <div className="shrink-0">
+        <ProviderBrandIcon
+          origin={origin}
+          provider={provider}
+          model={model ?? undefined}
+          size="md"
+          framed
+          working
+          title={model ? `Model: ${model}` : label}
+        />
+      </div>
+      <div className="flex min-w-0 items-center gap-2 text-[13px] text-slate-400">
+        <span className="animate-pulse truncate text-slate-300">{label}</span>
+        {elapsed && <span className="shrink-0 text-slate-500">{elapsed}</span>}
+      </div>
+    </div>
+  );
+});
+
 const MessageItemRow: React.FC<{
   item: DisplayItem;
   isLastItem?: boolean;
@@ -1410,6 +1450,9 @@ export const SessionCanvas: React.FC = memo(() => {
   );
   const hasMoreBefore = usePumpStore((s) =>
     s.activeSessionId ? Boolean(s.hasMoreBeforeBySession[s.activeSessionId]) : false,
+  );
+  const liveActivity = usePumpStore((s) =>
+    s.activeSessionId ? s.activityBySession[s.activeSessionId] : undefined,
   );
 
   const draftKey = activeSessionId
@@ -2221,6 +2264,16 @@ export const SessionCanvas: React.FC = memo(() => {
             onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
           />
         ))}
+        {activeSession?.status === "running" &&
+          visibleItems[visibleItems.length - 1]?.kind !== "tool_group" && (
+            <LiveAiActivityRow
+              origin={activeSession.originTool}
+              provider={activeSession.provider}
+              label={liveActivity?.label ?? "Thinking..."}
+              model={liveActivity?.model}
+              startedAt={liveActivity?.startedAt ?? activeSession.updatedAt}
+            />
+          )}
         <div ref={endRef} />
       </div>
 

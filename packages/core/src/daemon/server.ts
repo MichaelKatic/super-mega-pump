@@ -137,6 +137,7 @@ export async function startPumpDaemon(options?: {
     (ev) => broadcast({ event: "event.appended", data: ev }),
     (session) => broadcast({ event: "session.updated", data: session }),
     (notesState) => broadcast({ event: "notes.updated", data: notesState }),
+    (activity) => broadcast({ event: "session.activity", data: activity }),
   );
 
   // Reconcile any orphaned 'running' sessions from an ungraceful crash

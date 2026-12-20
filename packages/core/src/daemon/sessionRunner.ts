@@ -46,6 +46,12 @@ export class SessionRunner {
     private readonly emitEvent: (event: JournalEvent) => void,
     private readonly emitSession: (session: Session) => void,
     private readonly emitNotesUpdated: (state: ProjectAiNotesState) => void,
+    private readonly emitActivity?: (activity: {
+      sessionId: string;
+      label: string | null;
+      model?: string | null;
+      startedAt?: number;
+    }) => void,
   ) {
     const claude = new ClaudeCodeAdapter();
     const codex = createCodexAdapter();
@@ -166,6 +172,15 @@ export class SessionRunner {
       return updated;
     }
 
+    const turnStartedAt = Date.now();
+    if (!modelOverrideId || modelOverrideId === "auto") {
+      this.emitActivity?.({
+        sessionId,
+        label: "Selecting model...",
+        startedAt: turnStartedAt,
+      });
+    }
+
     // Cross-tool continuation: if session originated in Antigravity/Codex/Gemini,
     // run via Claude adapter while keeping originTool & externalSessionId intact.
     const overrideEntry =
@@ -184,8 +199,18 @@ export class SessionRunner {
       adapter = this.adapters.get("claude");
     }
     if (!adapter) {
+      this.emitActivity?.({ sessionId, label: null });
       throw new Error(`Unsupported provider: ${session.provider}`);
     }
+
+    const startingModelName =
+      overrideEntry?.displayName ?? routingModel?.displayName ?? effectiveProvider;
+    this.emitActivity?.({
+      sessionId,
+      label: `Starting ${startingModelName}...`,
+      model: startingModelName,
+      startedAt: turnStartedAt,
+    });
 
     const account = session.accountId
       ? this.store.getAccount(session.accountId)
@@ -327,7 +352,28 @@ export class SessionRunner {
           const ev = this.store.appendEvent(sessionId, type, enrichedPayload);
           this.emitEvent(ev);
 
-          if (type === "question_prompt" || type === "approval_request") {
+          if (type === "session_started") {
+            const initModel =
+              typeof payload.model === "string" && payload.model
+                ? payload.model
+                : turnModelDisplay;
+            this.emitActivity?.({
+              sessionId,
+              label: initModel ? `Thinking · ${initModel}` : "Thinking...",
+              model: initModel ?? null,
+              startedAt: turnStartedAt,
+            });
+          } else if (type === "thinking_delta") {
+            this.emitActivity?.({
+              sessionId,
+              label: turnModelDisplay
+                ? `Thinking · ${turnModelDisplay}`
+                : "Thinking...",
+              model: turnModelDisplay ?? null,
+              startedAt: turnStartedAt,
+            });
+          } else if (type === "question_prompt" || type === "approval_request") {
+            this.emitActivity?.({ sessionId, label: null });
             const waiting = this.store.updateSession(sessionId, {
               status: "waiting_input",
             });
@@ -343,6 +389,7 @@ export class SessionRunner {
               this.emitSession(patched);
             }
           } else if (type === "tool_call") {
+            this.emitActivity?.({ sessionId, label: null });
             const toolName = String(payload.toolName ?? "");
             const input =
               payload.input && typeof payload.input === "object"
@@ -363,12 +410,21 @@ export class SessionRunner {
               });
             }
           } else if (type === "tool_result") {
+            this.emitActivity?.({
+              sessionId,
+              label: turnModelDisplay
+                ? `Thinking · ${turnModelDisplay}`
+                : "Thinking...",
+              model: turnModelDisplay ?? null,
+              startedAt: turnStartedAt,
+            });
             this.processes.recordChatToolFinish({
               toolId: String(payload.toolId ?? ""),
               isError: Boolean(payload.isError),
               output: String(payload.content ?? ""),
             });
           } else if (type === "session_completed") {
+            this.emitActivity?.({ sessionId, label: null });
             const costUsd =
               typeof payload.totalCostUsd === "number" ? payload.totalCostUsd : 0;
             this.store.recordUsage({
@@ -382,6 +438,7 @@ export class SessionRunner {
           }
         },
         onExit: (code, interrupted) => {
+          this.emitActivity?.({ sessionId, label: null });
           this.activeRuns.delete(sessionId);
           this.processes.finishAllForSession(sessionId);
           const latest = this.store.getSession(sessionId);

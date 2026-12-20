@@ -480,6 +480,15 @@ export interface RpcErrorEnvelope {
 export type DaemonBroadcast =
   | { event: "event.appended"; data: JournalEvent }
   | { event: "session.updated"; data: Session }
+  | {
+      event: "session.activity";
+      data: {
+        sessionId: string;
+        label: string | null;
+        model?: string | null;
+        startedAt?: number;
+      };
+    }
   | { event: "daemon.status"; data: DaemonStatus }
   | { event: "pty.data"; data: { ptyId: string; chunk: string } }
   | { event: "pty.exit"; data: { ptyId: string; exitCode: number } }

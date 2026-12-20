@@ -145,6 +145,10 @@ interface PumpState {
   loadingEventsBySession: Record<string, boolean>;
   loadingOlderBySession: Record<string, boolean>;
   hasMoreBeforeBySession: Record<string, boolean>;
+  activityBySession: Record<
+    string,
+    { label: string; model?: string | null; startedAt: number } | undefined
+  >;
   changesSnapshot: ProjectChangesSnapshot | null;
   selectedDiff: GitDiffDetail | null;
   selectedDiffFile: string | null;
@@ -346,6 +350,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   projectOverviewLoadingById: {},
   loadingEventsBySession: {},
   loadingOlderBySession: {},
+  activityBySession: {},
   hasMoreBeforeBySession:
     initialUiCache?.activeSessionEvents &&
     initialUiCache.activeSessionEvents.events.length > 0 &&
@@ -468,6 +473,31 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         if (get().activeSessionId === msg.data.id && msg.data.touchedFiles.length > 0) {
           void get().refreshChanges();
         }
+        if (msg.data.status !== "running") {
+          set((state) => {
+            if (!state.activityBySession[msg.data.id]) return state;
+            const next = { ...state.activityBySession };
+            delete next[msg.data.id];
+            return { activityBySession: next };
+          });
+        }
+      } else if (msg.event === "session.activity") {
+        set((state) => {
+          const next = { ...state.activityBySession };
+          if (!msg.data.label) {
+            delete next[msg.data.sessionId];
+          } else {
+            next[msg.data.sessionId] = {
+              label: msg.data.label,
+              model: msg.data.model ?? null,
+              startedAt:
+                msg.data.startedAt ??
+                state.activityBySession[msg.data.sessionId]?.startedAt ??
+                Date.now(),
+            };
+          }
+          return { activityBySession: next };
+        });
       } else if (msg.event === "event.appended") {
         // Work occurred in SMP: mark unread if the user is not currently viewing this session
         if (get().activeSessionId !== msg.data.sessionId) {
@@ -1254,10 +1284,27 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         },
         createdAt: now,
       };
+      const overrideEntry =
+        modelId && modelId !== "auto"
+          ? get().modelCatalog.find(
+              (m) => m.id === modelId || m.modelName === modelId,
+            )
+          : undefined;
+      const initialActivityLabel = overrideEntry
+        ? `Starting ${overrideEntry.displayName}...`
+        : "Selecting model...";
       set((state) => ({
         eventsBySession: {
           ...state.eventsBySession,
           [sessionId]: [...(state.eventsBySession[sessionId] ?? []), optimisticEvent],
+        },
+        activityBySession: {
+          ...state.activityBySession,
+          [sessionId]: {
+            label: initialActivityLabel,
+            model: overrideEntry?.displayName ?? null,
+            startedAt: now,
+          },
         },
         sessions: state.sessions.map((s) =>
           s.id === sessionId
@@ -1379,6 +1426,13 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       eventsBySession: {
         ...state.eventsBySession,
         [sessionId]: [...(state.eventsBySession[sessionId] ?? []), optimisticEvent],
+      },
+      activityBySession: {
+        ...state.activityBySession,
+        [sessionId]: {
+          label: approved ? "Running approved action..." : "Continuing...",
+          startedAt: now,
+        },
       },
       sessions: state.sessions.map((s) =>
         s.id === sessionId ? { ...s, status: "running", updatedAt: now } : s,
