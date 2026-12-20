@@ -40,17 +40,24 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = memo(({ lang, code }
   );
 });
 
-const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|_[^_\n]+?_|\[[^\]\n]+\]\((?:https?:\/\/|mailto:)[^)\s]+\))/g;
+const INLINE_TOKEN_SOURCE =
+  "(`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|_[^_\\n]+?_|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:)[^)\\s]+\\))";
 
-function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  depth = 0,
+): React.ReactNode[] {
+  if (depth > 6) return [text];
+  // IMPORTANT: Create a fresh RegExp per call — a shared /g RegExp's lastIndex
+  // gets reset by recursive calls, causing an infinite loop and V8 OOM!
+  const re = new RegExp(INLINE_TOKEN_SOURCE, "g");
   const nodes: React.ReactNode[] = [];
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let tokIdx = 0;
-  INLINE_TOKEN_RE.lastIndex = 0;
 
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+  while ((match = re.exec(text)) !== null) {
     if (match.index > lastIdx) {
       nodes.push(text.slice(lastIdx, match.index));
     }
@@ -72,13 +79,13 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
     ) {
       nodes.push(
         <strong key={key} className="font-semibold text-slate-50">
-          {renderInline(token.slice(2, -2), `${key}-b`)}
+          {renderInline(token.slice(2, -2), `${key}-b`, depth + 1)}
         </strong>,
       );
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       nodes.push(
         <del key={key} className="text-slate-400 line-through">
-          {renderInline(token.slice(2, -2), `${key}-s`)}
+          {renderInline(token.slice(2, -2), `${key}-s`, depth + 1)}
         </del>,
       );
     } else if (
@@ -87,7 +94,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
     ) {
       nodes.push(
         <em key={key} className="italic text-slate-200">
-          {renderInline(token.slice(1, -1), `${key}-i`)}
+          {renderInline(token.slice(1, -1), `${key}-i`, depth + 1)}
         </em>,
       );
     } else if (token.startsWith("[")) {
