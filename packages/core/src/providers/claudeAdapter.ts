@@ -476,13 +476,45 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
 
     let interrupted = false;
     let exited = false;
+    let completionTimer: ReturnType<typeof setTimeout> | null = null;
+    let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
     const pendingControlInputs = new Map<
       string,
       { toolName: string; input: Record<string, unknown>; question?: string }
     >();
 
+    const finishRun = (
+      code: number | null,
+      wasInterrupted: boolean,
+      detachStreams = false,
+    ) => {
+      if (exited) return;
+      exited = true;
+      if (completionTimer) {
+        clearTimeout(completionTimer);
+        completionTimer = null;
+      }
+      if (exitGraceTimer) {
+        clearTimeout(exitGraceTimer);
+        exitGraceTimer = null;
+      }
+      rl.close();
+      if (detachStreams) {
+        // Detach stdio pipes so lingering background child processes (e.g. dev servers)
+        // don't keep the turn hanging or leak late output into a finished turn.
+        try {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      options.callbacks.onExit(code, wasInterrupted);
+    };
+
     const rl = readline.createInterface({ input: child.stdout });
     rl.on("line", (line) => {
+      if (exited) return;
       const parsed = parseClaudeStreamLine(line);
       for (const item of parsed) {
         if (item.type === "external_session") {
@@ -539,14 +571,26 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
             }
           }
           options.callbacks.onEvent(item.eventType, item.payload);
-          if (item.eventType === "session_completed" && !child.stdin.destroyed) {
-            child.stdin.end();
+          if (item.eventType === "session_completed") {
+            if (!child.stdin.destroyed) {
+              child.stdin.end();
+            }
+            // If Claude spawned a background process (e.g. a dev server) that holds
+            // stdout/stderr open or keeps the CLI alive after emitting `result`,
+            // complete the turn cleanly after a short grace period without killing the server.
+            const completionCode = item.payload.isError ? 1 : 0;
+            if (!completionTimer) {
+              completionTimer = setTimeout(() => {
+                finishRun(completionCode, false, true);
+              }, 1500);
+            }
           }
         }
       }
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      if (exited) return;
       const text = chunk.toString("utf8").trim();
       if (text) {
         options.callbacks.onEvent("error", { message: text, source: "stderr" });
@@ -557,18 +601,21 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       options.callbacks.onEvent("error", {
         message: `Failed to spawn claude CLI: ${err.message}`,
       });
-      if (!exited) {
-        exited = true;
-        options.callbacks.onExit(1, interrupted);
+      finishRun(1, interrupted);
+    });
+
+    child.on("exit", (code) => {
+      // If claude.exe exited but a detached grandchild still holds stdio open,
+      // don't wait forever for `close` — flush briefly then finish.
+      if (!exited && !exitGraceTimer) {
+        exitGraceTimer = setTimeout(() => {
+          finishRun(code, interrupted, true);
+        }, 300);
       }
     });
 
     child.on("close", (code) => {
-      rl.close();
-      if (!exited) {
-        exited = true;
-        options.callbacks.onExit(code, interrupted);
-      }
+      finishRun(code, interrupted);
     });
 
     // Send initial user turn over stream-json stdin
