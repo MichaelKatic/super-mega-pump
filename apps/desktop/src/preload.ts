@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webFrame } from "electron";
 import type {
   DaemonBroadcast,
   DaemonMethod,
@@ -71,6 +71,34 @@ const desktopApi = {
     return ipcRenderer.invoke("pump:writeUiPref", key, value) as Promise<{
       ok: boolean;
     }>;
+  },
+  spellIsMisspelled(word: string): boolean {
+    try {
+      return webFrame.isWordMisspelled(word);
+    } catch {
+      return false;
+    }
+  },
+  spellSuggest(word: string): string[] {
+    try {
+      return webFrame.getWordSuggestions(word);
+    } catch {
+      return [];
+    }
+  },
+  onChatPrefsChanged(
+    listener: (prefs: { autoCorrectSpelling: boolean }) => void,
+  ): () => void {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      prefs: { autoCorrectSpelling: boolean },
+    ) => {
+      listener(prefs);
+    };
+    ipcRenderer.on("pump:chatPrefsChanged", handler);
+    return () => {
+      ipcRenderer.removeListener("pump:chatPrefsChanged", handler);
+    };
   },
   readImageDataUrl(filePath: string): Promise<string | null> {
     return ipcRenderer.invoke("pump:readImageDataUrl", filePath) as Promise<

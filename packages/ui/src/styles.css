@@ -50,34 +50,62 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #252e3f;
+  background: color-mix(in srgb, var(--smp-muted, #94a3b8) 22%, var(--smp-surface, #131922));
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #36435a;
+  background: color-mix(in srgb, var(--smp-muted, #94a3b8) 42%, var(--smp-surface, #131922));
 }
 
-.smp-tabs-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: #36435a #0b0f17;
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* NOTE: do not set scrollbar-width / scrollbar-color here: in modern Chromium
+   they switch off the ::-webkit-scrollbar styling below (and bring back the
+   native arrow buttons). */
+/* 10px track (an easy, separate hit area below the tabs) with a 4px visible
+   thumb: the transparent border + background-clip shrinks the drawn thumb. */
 .smp-tabs-scroll::-webkit-scrollbar {
-  height: 6px;
+  height: 10px;
+}
+
+.smp-tabs-scroll::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .smp-tabs-scroll::-webkit-scrollbar-track {
-  background: #0b0f17;
+  background: transparent;
 }
 
 .smp-tabs-scroll::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: color-mix(in srgb, var(--smp-muted, #94a3b8) 30%, var(--smp-surface, #131922));
   border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
 }
 
 .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: color-mix(in srgb, var(--smp-muted, #94a3b8) 50%, var(--smp-surface, #131922));
+}
+
+html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--smp-muted) 45%, transparent);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--smp-muted) 70%, transparent);
 }
 
 /* ── Active / Working Chat Icon Animations ───────────────────────────── */
@@ -281,6 +309,9 @@
 /* ── Theme & Light/Dark Mode Surface Mapping ─────────────────────────── */
 html[data-theme] .bg-\[\#090b10\],
 html[data-theme] .bg-\[\#090b10\]\/70,
+html[data-theme] .bg-\[\#090b10\]\/60,
+html[data-theme] .bg-\[\#090b10\]\/50,
+html[data-theme] .bg-\[\#090b10\]\/40,
 html[data-theme] .bg-\[\#090b10\]\/80 {
   background-color: var(--smp-bg) !important;
 }
@@ -293,6 +324,11 @@ html[data-theme] .bg-\[\#0d1117\]\/90 {
   background-color: var(--smp-panel) !important;
 }
 
+html[data-theme] .bg-\[\#0d121b\],
+html[data-theme] .bg-\[\#0b0f17\]\/60,
+html[data-theme] .bg-\[\#101722\],
+html[data-theme] .bg-\[\#111827\],
+html[data-theme] .bg-\[\#06080c\],
 html[data-theme] .bg-\[\#0b0e14\],
 html[data-theme] .bg-\[\#0b0f17\],
 html[data-theme] .bg-\[\#131922\] {
@@ -346,6 +382,45 @@ html[data-mode="light"] ::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--smp-muted) 45%, transparent);
 }
 
+/* Inline code chips / code blocks in chat */
+html[data-mode="light"] .bg-slate-800\/90,
+html[data-mode="light"] .bg-slate-800\/50,
+html[data-mode="light"] .bg-slate-800\/40,
+html[data-mode="light"] .bg-slate-700,
+html[data-mode="light"] .bg-slate-700\/60,
+html[data-mode="light"] .bg-slate-700\/40,
+html[data-mode="light"] .bg-slate-900\/90,
+html[data-mode="light"] .bg-slate-900\/70,
+html[data-mode="light"] .bg-slate-900\/60,
+html[data-mode="light"] .bg-slate-950,
+html[data-mode="light"] .bg-slate-950\/80 {
+  background-color: color-mix(in srgb, var(--smp-border) 60%, var(--smp-surface)) !important;
+}
+
+/* Inactive workspace tabs + hover state */
+html[data-mode="light"] .hover\:bg-\[\#111827\]:hover {
+  background-color: color-mix(in srgb, var(--smp-border) 55%, var(--smp-surface)) !important;
+}
+
+/* Pale accent text (tuned for dark bg) is unreadable on light surfaces */
+html[data-mode="light"] .text-rose-200,
+html[data-mode="light"] .text-rose-300,
+html[data-mode="light"] .text-rose-400 {
+  color: #be123c !important;
+}
+html[data-mode="light"] .text-cyan-100,
+html[data-mode="light"] .text-cyan-200,
+html[data-mode="light"] .text-cyan-300,
+html[data-mode="light"] .text-cyan-400 {
+  color: var(--smp-accent) !important;
+}
+html[data-mode="light"] .text-amber-300 {
+  color: #b45309 !important;
+}
+html[data-mode="light"] .text-sky-400 {
+  color: var(--smp-accent) !important;
+}
+
 /* Keep explicit bright text on solid colored buttons readable in light mode */
 html[data-mode="light"] button.bg-emerald-600,
 html[data-mode="light"] button.bg-rose-600,
@@ -397,4 +472,491 @@ html[data-mode="light"] .smp-issue-dot {
   box-shadow: 0 0 0 2px #e11d48;
   border-radius: 3px;
   padding: 0 2px;
+}
+
+/* ── Syntax highlighting tokens (colors set by the syntax theme) ───── */
+.smp-syn-kw { color: var(--smp-syn-kw); }
+.smp-syn-str { color: var(--smp-syn-str); }
+.smp-syn-com { color: var(--smp-syn-com); }
+.smp-syn-num { color: var(--smp-syn-num); }
+.smp-syn-fn { color: var(--smp-syn-fn); }
+.smp-syn-typ { color: var(--smp-syn-typ); }
+.smp-syn-prop { color: var(--smp-syn-prop); }
+.smp-syn-op { color: var(--smp-syn-op); }
+.smp-syn-var { color: var(--smp-syn-var); }
+.smp-syn-tag { color: var(--smp-syn-tag); }
+.smp-syn-attr { color: var(--smp-syn-attr); }
+.smp-syn-plain { color: var(--smp-syn-plain); }
+.smp-syn-com { font-style: italic; }
+
+/* ── Super Mega Pump: gradient accents ───────────────────────────────── */
+html[data-theme="super-mega-pump"] {
+  --smp-gradient: linear-gradient(
+    90deg,
+    var(--smp-accent),
+    var(--smp-accent-2),
+    var(--smp-accent-3)
+  );
+}
+
+/* ── Terminal theme: green phosphor text, monospace everywhere ────────── */
+html[data-theme="terminal"] body,
+html[data-theme="terminal"] button,
+html[data-theme="terminal"] input,
+html[data-theme="terminal"] textarea,
+html[data-theme="terminal"] select {
+  font-family: "Cascadia Mono", "Cascadia Code", Consolas, "Courier New", monospace !important;
+}
+
+html[data-theme="terminal"] .text-white,
+html[data-theme="terminal"] .text-slate-100,
+html[data-theme="terminal"] .text-slate-200 {
+  color: var(--smp-text) !important;
+}
+
+html[data-theme="terminal"] .text-slate-300,
+html[data-theme="terminal"] .text-slate-400,
+html[data-theme="terminal"] .text-slate-500,
+html[data-theme="terminal"] .text-slate-600 {
+  color: var(--smp-muted) !important;
+}
+
+html[data-theme="terminal"] [class~="text-cyan-100"],
+html[data-theme="terminal"] [class~="text-cyan-200"],
+html[data-theme="terminal"] [class~="text-cyan-300"],
+html[data-theme="terminal"] [class~="text-cyan-400"],
+html[data-theme="terminal"] [class~="text-sky-400"],
+html[data-theme="terminal"] [class~="text-emerald-300"],
+html[data-theme="terminal"] [class~="text-emerald-400"],
+html[data-theme="terminal"] [class~="text-teal-400"],
+html[data-theme="terminal"] [class~="text-blue-400"] {
+  color: var(--smp-accent) !important;
+}
+
+html[data-theme="terminal"] [class~="text-violet-300"],
+html[data-theme="terminal"] [class~="text-violet-400"],
+html[data-theme="terminal"] [class~="text-purple-400"],
+html[data-theme="terminal"] [class~="text-pink-400"],
+html[data-theme="terminal"] [class~="text-amber-300"],
+html[data-theme="terminal"] [class~="text-amber-400"],
+html[data-theme="terminal"] [class~="text-yellow-400"],
+html[data-theme="terminal"] [class~="text-orange-400"] {
+  color: var(--smp-accent-2) !important;
+}
+
+html[data-theme="terminal"] [class~="text-rose-300"],
+html[data-theme="terminal"] [class~="text-rose-400"],
+html[data-theme="terminal"] [class~="text-red-400"] {
+  color: #ff5c5c !important;
+}
+
+html[data-theme="terminal"] * {
+  border-radius: 2px !important;
+}
+html[data-theme="terminal"] .rounded-full {
+  border-radius: 9999px !important;
+}
+
+/* ── High contrast: strong borders and bright text ───────────────────── */
+html[data-theme="high-contrast"] .text-slate-200,
+html[data-theme="high-contrast"] .text-slate-300 {
+  color: var(--smp-text) !important;
+}
+
+html[data-theme="high-contrast"] .text-slate-400,
+html[data-theme="high-contrast"] .text-slate-500,
+html[data-theme="high-contrast"] .text-slate-600 {
+  color: var(--smp-muted) !important;
+}
+
+html[data-theme="high-contrast"] .border,
+html[data-theme="high-contrast"] [class*="border-slate-"] {
+  border-color: var(--smp-border) !important;
+}
+
+html[data-theme="high-contrast"] button:focus-visible,
+html[data-theme="high-contrast"] a:focus-visible,
+html[data-theme="high-contrast"] input:focus-visible,
+html[data-theme="high-contrast"] textarea:focus-visible,
+html[data-theme="high-contrast"] select:focus-visible {
+  outline: 3px solid var(--smp-accent) !important;
+  outline-offset: 2px;
+}
+
+html[data-theme="high-contrast"] [class~="text-cyan-400"],
+html[data-theme="high-contrast"] [class~="text-cyan-300"],
+html[data-theme="high-contrast"] [class~="text-cyan-200"],
+html[data-theme="high-contrast"] [class~="text-violet-400"],
+html[data-theme="high-contrast"] [class~="text-violet-300"] {
+  color: var(--smp-accent) !important;
+}
+
+/* ── Color-blind friendly: avoid red/green as the only signal ─────────── */
+html[data-theme="color-blind"] [class~="text-emerald-300"],
+html[data-theme="color-blind"] [class~="text-emerald-400"],
+html[data-theme="color-blind"] [class~="text-emerald-500"],
+html[data-theme="color-blind"] [class~="text-green-400"] {
+  color: var(--smp-accent) !important;
+}
+
+html[data-theme="color-blind"] [class~="text-rose-300"],
+html[data-theme="color-blind"] [class~="text-rose-400"],
+html[data-theme="color-blind"] [class~="text-rose-500"],
+html[data-theme="color-blind"] [class~="text-red-400"] {
+  color: var(--smp-accent-2) !important;
+}
+
+html[data-theme="color-blind"] [class~="bg-emerald-400"],
+html[data-theme="color-blind"] [class~="bg-emerald-500"],
+html[data-theme="color-blind"] [class~="bg-emerald-600"] {
+  background-color: var(--smp-accent) !important;
+}
+
+html[data-theme="color-blind"] [class~="bg-rose-500"],
+html[data-theme="color-blind"] [class~="bg-rose-600"] {
+  background-color: var(--smp-accent-2) !important;
+}
+
+html[data-theme="color-blind"] [class~="border-emerald-500/40"],
+html[data-theme="color-blind"] [class~="border-emerald-500/50"] {
+  border-color: var(--smp-accent) !important;
+}
+
+html[data-theme="color-blind"] [class~="border-rose-500/40"],
+html[data-theme="color-blind"] [class~="border-rose-500/50"],
+html[data-theme="color-blind"] [class~="border-rose-500/60"] {
+  border-color: var(--smp-accent-2) !important;
+}
+
+/* Super Mega Pump: warm yellow/orange used only as small accents */
+html[data-theme="super-mega-pump"] .bg-gradient-to-r.from-cyan-400.via-violet-500.to-rose-400 {
+  background-image: linear-gradient(
+    90deg,
+    var(--smp-accent),
+    var(--smp-accent-2),
+    var(--smp-accent-3),
+    var(--smp-warm-orange),
+    var(--smp-warm-yellow)
+  );
+}
+
+html[data-theme="super-mega-pump"] [class~="text-amber-400"],
+html[data-theme="super-mega-pump"] [class~="text-amber-300"] {
+  color: var(--smp-warm-yellow) !important;
+}
+
+/* Super Mega Pump: sparing warm accents (yellow / orange from "Super"/"Mega") */
+html[data-theme="super-mega-pump"] {
+  --smp-warm-yellow: #ffc233;
+  --smp-warm-orange: #ff8a3d;
+}
+html[data-theme="super-mega-pump"][data-mode="light"] {
+  --smp-warm-yellow: #b87a00;
+  --smp-warm-orange: #c2570a;
+}
+html[data-theme="super-mega-pump"] ::selection {
+  background: color-mix(in srgb, var(--smp-warm-yellow) 35%, transparent);
+}
+html[data-theme="super-mega-pump"] textarea,
+html[data-theme="super-mega-pump"] input {
+  caret-color: var(--smp-warm-orange);
+}
+html[data-theme="super-mega-pump"] ::-webkit-scrollbar-thumb:hover {
+  background: var(--smp-warm-orange);
+}
+
+/* The question the agent is asking, emphasized inside its message */
+.smp-question {
+  font-weight: 600;
+  color: var(--smp-accent);
+  background: color-mix(in srgb, var(--smp-accent) 14%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--smp-accent) 70%, transparent);
+  border-radius: 3px;
+  padding: 0 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* ── Blue/cyan accents follow the active theme ──────────────────────────
+   The UI uses Tailwind's cyan/sky/blue/indigo utilities for its accent color.
+   Tailwind reads them from --color-* variables, so redefining the variables
+   re-colors every button, tint, border, ring and hover state at once. */
+html[data-theme="claude"],
+html[data-theme="antigravity"],
+html[data-theme="chatgpt"],
+html[data-theme="midnight-cyan"],
+html[data-theme="emerald-forge"],
+html[data-theme="sunset-ember"],
+html[data-theme="royal-violet"],
+html[data-theme="slate-mono"],
+html[data-theme="high-contrast"],
+html[data-theme="color-blind"],
+html[data-theme="terminal"] {
+  --color-cyan-50: color-mix(in srgb, var(--smp-accent) 8%, white);
+  --color-cyan-100: color-mix(in srgb, var(--smp-accent) 18%, white);
+  --color-cyan-200: color-mix(in srgb, var(--smp-accent) 34%, white);
+  --color-cyan-300: color-mix(in srgb, var(--smp-accent) 58%, white);
+  --color-cyan-500: color-mix(in srgb, var(--smp-accent) 88%, black);
+  --color-cyan-600: color-mix(in srgb, var(--smp-accent) 72%, black);
+  --color-cyan-700: color-mix(in srgb, var(--smp-accent) 56%, black);
+  --color-cyan-800: color-mix(in srgb, var(--smp-accent) 40%, black);
+  --color-cyan-900: color-mix(in srgb, var(--smp-accent) 26%, black);
+  --color-cyan-950: color-mix(in srgb, var(--smp-accent) 16%, black);
+  --color-cyan-400: var(--smp-accent);
+  --color-sky-50: color-mix(in srgb, var(--smp-accent) 8%, white);
+  --color-sky-100: color-mix(in srgb, var(--smp-accent) 18%, white);
+  --color-sky-200: color-mix(in srgb, var(--smp-accent) 34%, white);
+  --color-sky-300: color-mix(in srgb, var(--smp-accent) 58%, white);
+  --color-sky-500: color-mix(in srgb, var(--smp-accent) 88%, black);
+  --color-sky-600: color-mix(in srgb, var(--smp-accent) 72%, black);
+  --color-sky-700: color-mix(in srgb, var(--smp-accent) 56%, black);
+  --color-sky-800: color-mix(in srgb, var(--smp-accent) 40%, black);
+  --color-sky-900: color-mix(in srgb, var(--smp-accent) 26%, black);
+  --color-sky-950: color-mix(in srgb, var(--smp-accent) 16%, black);
+  --color-sky-400: var(--smp-accent);
+  --color-blue-50: color-mix(in srgb, var(--smp-accent) 8%, white);
+  --color-blue-100: color-mix(in srgb, var(--smp-accent) 18%, white);
+  --color-blue-200: color-mix(in srgb, var(--smp-accent) 34%, white);
+  --color-blue-300: color-mix(in srgb, var(--smp-accent) 58%, white);
+  --color-blue-500: color-mix(in srgb, var(--smp-accent) 88%, black);
+  --color-blue-600: color-mix(in srgb, var(--smp-accent) 72%, black);
+  --color-blue-700: color-mix(in srgb, var(--smp-accent) 56%, black);
+  --color-blue-800: color-mix(in srgb, var(--smp-accent) 40%, black);
+  --color-blue-900: color-mix(in srgb, var(--smp-accent) 26%, black);
+  --color-blue-950: color-mix(in srgb, var(--smp-accent) 16%, black);
+  --color-blue-400: var(--smp-accent);
+  --color-indigo-50: color-mix(in srgb, var(--smp-accent) 8%, white);
+  --color-indigo-100: color-mix(in srgb, var(--smp-accent) 18%, white);
+  --color-indigo-200: color-mix(in srgb, var(--smp-accent) 34%, white);
+  --color-indigo-300: color-mix(in srgb, var(--smp-accent) 58%, white);
+  --color-indigo-500: color-mix(in srgb, var(--smp-accent) 88%, black);
+  --color-indigo-600: color-mix(in srgb, var(--smp-accent) 72%, black);
+  --color-indigo-700: color-mix(in srgb, var(--smp-accent) 56%, black);
+  --color-indigo-800: color-mix(in srgb, var(--smp-accent) 40%, black);
+  --color-indigo-900: color-mix(in srgb, var(--smp-accent) 26%, black);
+  --color-indigo-950: color-mix(in srgb, var(--smp-accent) 16%, black);
+  --color-indigo-400: var(--smp-accent);
+}
+
+/* Claude / Antigravity / ChatGPT: no purple. Violet-family accents follow
+   the theme's own secondary accent instead. */
+html[data-theme="claude"],
+html[data-theme="antigravity"],
+html[data-theme="chatgpt"] {
+  --color-violet-50: color-mix(in srgb, var(--smp-accent-2) 8%, white);
+  --color-violet-100: color-mix(in srgb, var(--smp-accent-2) 18%, white);
+  --color-violet-200: color-mix(in srgb, var(--smp-accent-2) 34%, white);
+  --color-violet-300: color-mix(in srgb, var(--smp-accent-2) 58%, white);
+  --color-violet-400: var(--smp-accent-2);
+  --color-violet-500: color-mix(in srgb, var(--smp-accent-2) 88%, black);
+  --color-violet-600: color-mix(in srgb, var(--smp-accent-2) 72%, black);
+  --color-violet-700: color-mix(in srgb, var(--smp-accent-2) 56%, black);
+  --color-violet-800: color-mix(in srgb, var(--smp-accent-2) 40%, black);
+  --color-violet-900: color-mix(in srgb, var(--smp-accent-2) 26%, black);
+  --color-violet-950: color-mix(in srgb, var(--smp-accent-2) 16%, black);
+  --color-purple-50: var(--color-violet-50);
+  --color-purple-100: var(--color-violet-100);
+  --color-purple-200: var(--color-violet-200);
+  --color-purple-300: var(--color-violet-300);
+  --color-purple-400: var(--color-violet-400);
+  --color-purple-500: var(--color-violet-500);
+  --color-purple-600: var(--color-violet-600);
+  --color-purple-700: var(--color-violet-700);
+  --color-purple-800: var(--color-violet-800);
+  --color-purple-900: var(--color-violet-900);
+  --color-purple-950: var(--color-violet-950);
+  --color-fuchsia-300: var(--color-violet-300);
+  --color-fuchsia-400: var(--color-violet-400);
+  --color-fuchsia-500: var(--color-violet-500);
+  --color-fuchsia-600: var(--color-violet-600);
+  --color-pink-200: var(--color-violet-200);
+  --color-pink-300: var(--color-violet-300);
+  --color-pink-400: var(--color-violet-400);
+  --color-pink-500: var(--color-violet-500);
+  --color-pink-600: var(--color-violet-600);
+}
+
+/* Flash a chat message after jumping to it from a quote box */
+@keyframes smp-msg-flash {
+  0%, 60% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--smp-accent, #22d3ee) 70%, transparent); background-color: color-mix(in srgb, var(--smp-accent, #22d3ee) 10%, transparent); }
+  100% { box-shadow: 0 0 0 2px transparent; background-color: transparent; }
+}
+.smp-msg-flash {
+  border-radius: 0.75rem;
+  animation: smp-msg-flash 1.8s ease-out;
+}
+
+/* Tailwind inlines literal colors for opacity variants (e.g. bg-violet-500/15),
+   so the variable override above misses them. Re-point each one used in the app
+   at the themed violet variables for Claude / Antigravity / ChatGPT. */
+html[data-theme="claude"] .bg-violet-500\/15,
+html[data-theme="antigravity"] .bg-violet-500\/15,
+html[data-theme="chatgpt"] .bg-violet-500\/15 {
+  background-color: color-mix(in srgb, var(--color-violet-500) 15%, transparent);
+}
+html[data-theme="claude"] .border-violet-500\/30,
+html[data-theme="antigravity"] .border-violet-500\/30,
+html[data-theme="chatgpt"] .border-violet-500\/30 {
+  border-color: color-mix(in srgb, var(--color-violet-500) 30%, transparent);
+}
+html[data-theme="claude"] .bg-violet-500\/10,
+html[data-theme="antigravity"] .bg-violet-500\/10,
+html[data-theme="chatgpt"] .bg-violet-500\/10 {
+  background-color: color-mix(in srgb, var(--color-violet-500) 10%, transparent);
+}
+html[data-theme="claude"] .border-violet-500\/40,
+html[data-theme="antigravity"] .border-violet-500\/40,
+html[data-theme="chatgpt"] .border-violet-500\/40 {
+  border-color: color-mix(in srgb, var(--color-violet-500) 40%, transparent);
+}
+html[data-theme="claude"] .bg-violet-500\/20,
+html[data-theme="antigravity"] .bg-violet-500\/20,
+html[data-theme="chatgpt"] .bg-violet-500\/20 {
+  background-color: color-mix(in srgb, var(--color-violet-500) 20%, transparent);
+}
+html[data-theme="claude"] .hover\:bg-violet-500\/25:hover,
+html[data-theme="antigravity"] .hover\:bg-violet-500\/25:hover,
+html[data-theme="chatgpt"] .hover\:bg-violet-500\/25:hover {
+  background-color: color-mix(in srgb, var(--color-violet-500) 25%, transparent);
+}
+html[data-theme="claude"] .hover\:bg-violet-500\/20:hover,
+html[data-theme="antigravity"] .hover\:bg-violet-500\/20:hover,
+html[data-theme="chatgpt"] .hover\:bg-violet-500\/20:hover {
+  background-color: color-mix(in srgb, var(--color-violet-500) 20%, transparent);
+}
+html[data-theme="claude"] .text-violet-400\/80,
+html[data-theme="antigravity"] .text-violet-400\/80,
+html[data-theme="chatgpt"] .text-violet-400\/80 {
+  color: color-mix(in srgb, var(--color-violet-400) 80%, transparent);
+}
+html[data-theme="claude"] .text-violet-300\/80,
+html[data-theme="antigravity"] .text-violet-300\/80,
+html[data-theme="chatgpt"] .text-violet-300\/80 {
+  color: color-mix(in srgb, var(--color-violet-300) 80%, transparent);
+}
+html[data-theme="claude"] .ring-violet-500\/30,
+html[data-theme="antigravity"] .ring-violet-500\/30,
+html[data-theme="chatgpt"] .ring-violet-500\/30 {
+  --tw-ring-color: color-mix(in srgb, var(--color-violet-500) 30%, transparent);
+}
+html[data-theme="claude"] .border-violet-500\/20,
+html[data-theme="antigravity"] .border-violet-500\/20,
+html[data-theme="chatgpt"] .border-violet-500\/20 {
+  border-color: color-mix(in srgb, var(--color-violet-500) 20%, transparent);
+}
+html[data-theme="claude"] .border-violet-400\/30,
+html[data-theme="antigravity"] .border-violet-400\/30,
+html[data-theme="chatgpt"] .border-violet-400\/30 {
+  border-color: color-mix(in srgb, var(--color-violet-400) 30%, transparent);
+}
+html[data-theme="claude"] .border-pink-500\/40,
+html[data-theme="antigravity"] .border-pink-500\/40,
+html[data-theme="chatgpt"] .border-pink-500\/40 {
+  border-color: color-mix(in srgb, var(--color-violet-500) 40%, transparent);
+}
+html[data-theme="claude"] .border-fuchsia-500\/40,
+html[data-theme="antigravity"] .border-fuchsia-500\/40,
+html[data-theme="chatgpt"] .border-fuchsia-500\/40 {
+  border-color: color-mix(in srgb, var(--color-violet-500) 40%, transparent);
+}
+html[data-theme="claude"] .bg-violet-600\/80,
+html[data-theme="antigravity"] .bg-violet-600\/80,
+html[data-theme="chatgpt"] .bg-violet-600\/80 {
+  background-color: color-mix(in srgb, var(--color-violet-600) 80%, transparent);
+}
+html[data-theme="claude"] .bg-violet-600\/25,
+html[data-theme="antigravity"] .bg-violet-600\/25,
+html[data-theme="chatgpt"] .bg-violet-600\/25 {
+  background-color: color-mix(in srgb, var(--color-violet-600) 25%, transparent);
+}
+html[data-theme="claude"] .bg-violet-500\/5,
+html[data-theme="antigravity"] .bg-violet-500\/5,
+html[data-theme="chatgpt"] .bg-violet-500\/5 {
+  background-color: color-mix(in srgb, var(--color-violet-500) 5%, transparent);
+}
+html[data-theme="claude"] .bg-pink-500\/20,
+html[data-theme="antigravity"] .bg-pink-500\/20,
+html[data-theme="chatgpt"] .bg-pink-500\/20 {
+  background-color: color-mix(in srgb, var(--color-violet-500) 20%, transparent);
+}
+html[data-theme="claude"] .bg-fuchsia-500\/20,
+html[data-theme="antigravity"] .bg-fuchsia-500\/20,
+html[data-theme="chatgpt"] .bg-fuchsia-500\/20 {
+  background-color: color-mix(in srgb, var(--color-violet-500) 20%, transparent);
+}
+
+/* Rich chat composer (TipTap) */
+.smp-composer .ProseMirror {
+  min-height: 1.5rem;
+  outline: none;
+  font-size: 0.875rem;
+  line-height: 1.5rem;
+  color: #f1f5f9;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.smp-composer .ProseMirror p { margin: 0; }
+.smp-composer .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  color: #64748b;
+}
+.smp-composer .ProseMirror ul { list-style: disc; padding-left: 1.5rem; margin: 0.15rem 0; }
+.smp-composer .ProseMirror ol { list-style: decimal; padding-left: 1.5rem; margin: 0.15rem 0; }
+.smp-composer .ProseMirror li > p { margin: 0; }
+.smp-composer .ProseMirror li::marker { color: #94a3b8; }
+.smp-composer .ProseMirror blockquote {
+  margin: 0.2rem 0;
+  padding-left: 0.75rem;
+  border-left: 3px solid var(--smp-accent, #22d3ee);
+  color: #cbd5e1;
+}
+.smp-composer .ProseMirror code {
+  border-radius: 0.25rem;
+  background: rgba(148, 163, 184, 0.18);
+  padding: 0.05rem 0.3rem;
+  font-size: 0.8rem;
+}
+.smp-composer .ProseMirror pre {
+  margin: 0.25rem 0;
+  border-radius: 0.5rem;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8rem;
+  overflow-x: auto;
+}
+.smp-composer .ProseMirror pre code { background: none; padding: 0; }
+
+/* Neutral themes: Tailwind's slate palette is blue-tinted navy, which clashes
+   with warm/neutral themes. Derive the whole slate scale from the theme's own
+   neutrals so tabs, toggles and hovers (bg-slate-800 etc.) follow the theme. */
+html[data-theme="claude"],
+html[data-theme="antigravity"],
+html[data-theme="chatgpt"],
+html[data-theme="sunset-ember"],
+html[data-theme="emerald-forge"],
+html[data-theme="slate-mono"] {
+  --color-slate-950: var(--smp-bg);
+  --color-slate-900: var(--smp-panel);
+  --color-slate-800: var(--smp-surface);
+  --color-slate-700: var(--smp-border);
+  --color-slate-600: color-mix(in srgb, var(--smp-border) 55%, var(--smp-muted));
+  --color-slate-500: color-mix(in srgb, var(--smp-border) 25%, var(--smp-muted));
+  --color-slate-400: var(--smp-muted);
+  --color-slate-300: color-mix(in srgb, var(--smp-muted) 60%, var(--smp-text));
+  --color-slate-200: color-mix(in srgb, var(--smp-muted) 25%, var(--smp-text));
+  --color-slate-100: color-mix(in srgb, var(--smp-muted) 10%, var(--smp-text));
+  --color-slate-50: var(--smp-text);
+  --color-gray-950: var(--color-slate-950);
+  --color-gray-900: var(--color-slate-900);
+  --color-gray-800: var(--color-slate-800);
+  --color-gray-700: var(--color-slate-700);
+  --color-gray-600: var(--color-slate-600);
+  --color-gray-500: var(--color-slate-500);
+  --color-gray-400: var(--color-slate-400);
+  --color-gray-300: var(--color-slate-300);
+  --color-gray-200: var(--color-slate-200);
+  --color-gray-100: var(--color-slate-100);
 }

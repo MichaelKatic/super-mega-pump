@@ -2,6 +2,7 @@ import React, { memo, useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Loader2, RefreshCw, Save } from "lucide-react";
 import { fileTabKey, usePumpStore } from "../store/usePumpStore.js";
+import { HighlightedCode } from "./HighlightedCode.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 
 function formatSize(bytes: number): string {
@@ -26,6 +27,8 @@ function buildLineNumbers(count: number): string {
   }
   return parts.join("\n");
 }
+
+const EDITOR_LINE_HEIGHT_PX = 19.2;
 
 export const FileTabView: React.FC<{
   projectId: string;
@@ -63,6 +66,17 @@ export const FileTabView: React.FC<{
   const isDirty = file !== null && draft !== undefined && draft !== file.content;
 
   const lineCount = useMemo(() => countLines(value), [value]);
+  const maxLineLen = useMemo(
+    () =>
+      value
+        .split("\n")
+        .reduce((m, l) => Math.max(m, l.replace(/\t/g, "    ").length), 1),
+    [value],
+  );
+  const language = useMemo(
+    () => relativePath.split(".").pop() ?? "",
+    [relativePath],
+  );
   const lineNumbersText = useMemo(() => buildLineNumbers(lineCount), [lineCount]);
 
   const handleSave = async () => {
@@ -166,22 +180,48 @@ export const FileTabView: React.FC<{
           </p>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 overflow-auto font-mono text-[12px] leading-[1.6]">
-          <pre
-            aria-hidden
-            className="m-0 shrink-0 select-none border-r border-slate-800/70 bg-[#0b0f17]/60 px-3 py-3 text-right font-mono text-[11px] leading-[1.6] text-slate-600"
+        <div className="min-h-0 flex-1 overflow-auto font-mono text-[12px]">
+          <div
+            className="flex"
+            style={{ minHeight: "100%", width: "max-content", minWidth: "100%" }}
           >
-            {lineNumbersText}
-          </pre>
-          <textarea
-            value={value}
-            readOnly={Boolean(file?.truncated)}
-            spellCheck={false}
-            onChange={(e) => updateFileDraft(projectId, relativePath, e.target.value)}
-            onKeyDown={handleKeyDown}
-            rows={Math.max(lineCount, 24)}
-            className="min-h-full w-full flex-1 resize-none bg-transparent px-4 py-3 font-mono text-[12px] leading-[1.6] text-slate-200 outline-none selection:bg-cyan-500/30"
-          />
+            <pre
+              aria-hidden
+              className="m-0 sticky left-0 z-10 shrink-0 select-none self-stretch border-r border-slate-800/70 bg-[#0b0f17] px-3 py-3 text-right font-mono text-[11px] text-slate-600"
+              style={{ lineHeight: `${EDITOR_LINE_HEIGHT_PX}px` }}
+            >
+              {lineNumbersText}
+            </pre>
+            <div
+              className="relative flex-1"
+              style={{
+                minHeight: lineCount * EDITOR_LINE_HEIGHT_PX + 24,
+                minWidth: `calc(${maxLineLen}ch + 2rem)`,
+              }}
+            >
+              <pre
+                aria-hidden
+                className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre px-4 py-3 font-mono text-[12px] smp-syn-plain"
+                style={{ lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`, tabSize: 4 }}
+              >
+                <HighlightedCode code={value} lang={language} />
+              </pre>
+              <textarea
+                value={value}
+                readOnly={Boolean(file?.truncated)}
+                spellCheck={false}
+                wrap="off"
+                onChange={(e) => updateFileDraft(projectId, relativePath, e.target.value)}
+                onKeyDown={handleKeyDown}
+                className="absolute inset-0 h-full w-full resize-none overflow-hidden whitespace-pre bg-transparent px-4 py-3 font-mono text-[12px] text-transparent outline-none selection:bg-cyan-500/30"
+                style={{
+                  lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+                  tabSize: 4,
+                  caretColor: "var(--smp-text)",
+                }}
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>

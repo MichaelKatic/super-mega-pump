@@ -25,6 +25,8 @@ import type {
   ProjectChangesSnapshot,
   ProjectFolder,
   ProjectOverviewStats,
+  ProjectMediaResult,
+  ProjectFileActivityStat,
   ProjectRunnersSnapshot,
   ProviderCliStatus,
   ProviderId,
@@ -71,6 +73,14 @@ export type DaemonMethodMap = {
   "projects.getOverview": {
     params: { projectId: string; forceRefresh?: boolean };
     result: ProjectOverviewStats;
+  };
+  "projects.getMedia": {
+    params: { projectId: string };
+    result: ProjectMediaResult;
+  };
+  "projects.listFileActivity": {
+    params: { projectId: string };
+    result: ProjectFileActivityStat[];
   };
   "projects.recordFileActivity": {
     params: {
@@ -127,6 +137,18 @@ export type DaemonMethodMap = {
   "sessions.rename": {
     params: { sessionId: string; title: string };
     result: Session;
+  };
+  "sessions.resetTitle": {
+    params: { sessionId: string };
+    result: Session;
+  };
+  "settings.getChatNaming": {
+    params: Record<string, never>;
+    result: { autoRenameImported: boolean; morphingNames: boolean };
+  };
+  "settings.setChatNaming": {
+    params: { autoRenameImported?: boolean; morphingNames?: boolean };
+    result: { autoRenameImported: boolean; morphingNames: boolean };
   };
   "sessions.delete": {
     params: { sessionId: string };
@@ -202,7 +224,7 @@ export type DaemonMethodMap = {
   "sessions.updateQueue": {
     params: {
       sessionId: string;
-      action: "edit" | "remove" | "send_now";
+      action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send";
       itemId: string;
       text?: string;
     };
@@ -416,6 +438,14 @@ export type DaemonMethodMap = {
     result: TaskModelRule[];
   };
   "models.listPlans": {
+    params: Record<string, never>;
+    result: InstalledToolPlan[];
+  };
+  "providers.installCli": {
+    params: { provider: ProviderId };
+    result: { ok: boolean; output: string; manualUrl?: string };
+  };
+  "models.refreshPlans": {
     params: Record<string, never>;
     result: InstalledToolPlan[];
   };

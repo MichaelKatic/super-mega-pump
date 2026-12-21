@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { ToolCategory } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 export const ToolsModal: React.FC = () => {
   const {
@@ -116,6 +117,8 @@ export const ToolsModal: React.FC = () => {
       });
   }, [activePolicy, category, query]);
 
+  const backdrop = useModalLayer(toolsModalOpen, closeToolsModal);
+
   if (!toolsModalOpen) return null;
 
   const overrideCount = (sessionToolPolicy?.tools ?? []).filter(
@@ -156,7 +159,10 @@ export const ToolsModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      {...backdrop}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    >
       <div className="flex max-h-[88vh] w-full max-w-3xl flex-col rounded-xl border bg-[#0d1117] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b px-5 py-3.5">

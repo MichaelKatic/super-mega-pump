@@ -19,6 +19,8 @@ const LOGOS_CACHE_KEY = "smp:project-logos-cache:v1";
 
 interface PersistedWorkspacePrefs {
   showProjectLogos: boolean;
+  monochromeLogos: boolean;
+  invertedLogosByProject: Record<string, boolean>;
   starredRunsByProject: Record<string, string[]>;
 }
 
@@ -29,6 +31,12 @@ function loadPrefs(): PersistedWorkspacePrefs {
       const parsed = JSON.parse(raw) as Partial<PersistedWorkspacePrefs>;
       return {
         showProjectLogos: parsed.showProjectLogos !== false,
+        monochromeLogos: parsed.monochromeLogos === true,
+        invertedLogosByProject:
+          parsed.invertedLogosByProject &&
+          typeof parsed.invertedLogosByProject === "object"
+            ? parsed.invertedLogosByProject
+            : {},
         starredRunsByProject:
           parsed.starredRunsByProject &&
           typeof parsed.starredRunsByProject === "object"
@@ -39,7 +47,12 @@ function loadPrefs(): PersistedWorkspacePrefs {
   } catch {
     // ignore
   }
-  return { showProjectLogos: true, starredRunsByProject: {} };
+  return {
+    showProjectLogos: true,
+    monochromeLogos: false,
+    invertedLogosByProject: {},
+    starredRunsByProject: {},
+  };
 }
 
 function savePrefs(prefs: PersistedWorkspacePrefs): void {
@@ -48,6 +61,15 @@ function savePrefs(prefs: PersistedWorkspacePrefs): void {
   } catch {
     // ignore
   }
+}
+
+function snapshotPrefs(s: PersistedWorkspacePrefs): PersistedWorkspacePrefs {
+  return {
+    showProjectLogos: s.showProjectLogos,
+    monochromeLogos: s.monochromeLogos,
+    invertedLogosByProject: s.invertedLogosByProject,
+    starredRunsByProject: s.starredRunsByProject,
+  };
 }
 
 function loadCachedLogos(): Record<string, ProjectLogoState> {
@@ -81,11 +103,15 @@ function saveCachedLogos(logos: Record<string, ProjectLogoState>): void {
 
 interface WorkspaceSettingsStore {
   showProjectLogos: boolean;
+  monochromeLogos: boolean;
+  invertedLogosByProject: Record<string, boolean>;
   workspaceSettingsOpen: boolean;
   logosByProject: Record<string, ProjectLogoState>;
   scanningLogos: boolean;
   starredRunsByProject: Record<string, string[]>;
   setShowProjectLogos: (show: boolean) => void;
+  setMonochromeLogos: (on: boolean) => void;
+  toggleInvertedLogo: (projectId: string) => void;
   openWorkspaceSettings: () => void;
   closeWorkspaceSettings: () => void;
   loadAllLogos: (transport: PumpTransport | null) => Promise<void>;
@@ -111,17 +137,31 @@ const initialPrefs = loadPrefs();
 export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>(
   (set, get) => ({
     showProjectLogos: initialPrefs.showProjectLogos,
+    monochromeLogos: initialPrefs.monochromeLogos,
+    invertedLogosByProject: initialPrefs.invertedLogosByProject,
     workspaceSettingsOpen: false,
     logosByProject: loadCachedLogos(),
     scanningLogos: false,
     starredRunsByProject: initialPrefs.starredRunsByProject,
 
     setShowProjectLogos(show) {
-      savePrefs({
-        showProjectLogos: show,
-        starredRunsByProject: get().starredRunsByProject,
-      });
       set({ showProjectLogos: show });
+      savePrefs(snapshotPrefs(get()));
+    },
+
+    setMonochromeLogos(on) {
+      set({ monochromeLogos: on });
+      savePrefs(snapshotPrefs(get()));
+    },
+
+    toggleInvertedLogo(projectId) {
+      set((state) => ({
+        invertedLogosByProject: {
+          ...state.invertedLogosByProject,
+          [projectId]: !state.invertedLogosByProject[projectId],
+        },
+      }));
+      savePrefs(snapshotPrefs(get()));
     },
 
     openWorkspaceSettings() {
@@ -185,7 +225,7 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>(
           [projectId]: nextList,
         };
         savePrefs({
-          showProjectLogos: state.showProjectLogos,
+          ...snapshotPrefs(state),
           starredRunsByProject: nextMap,
         });
         return { starredRunsByProject: nextMap };

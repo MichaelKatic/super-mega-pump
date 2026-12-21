@@ -84,6 +84,8 @@ export const ProviderBrandIcon: React.FC<{
   size?: "xs" | "sm" | "md";
   framed?: boolean;
   working?: boolean;
+  /** Finished while you were elsewhere: keep the color wash (no jumping) until read. */
+  unread?: boolean;
   title?: string;
 }> = ({
   origin,
@@ -92,6 +94,7 @@ export const ProviderBrandIcon: React.FC<{
   size = "sm",
   framed = false,
   working = false,
+  unread = false,
   title,
 }) => {
   const brand = resolveAiBrand({ origin, provider, model });
@@ -103,9 +106,9 @@ export const ProviderBrandIcon: React.FC<{
 
   const safeMaskUrl = `url("${meta.src.replace(/"/g, '\\"')}")`;
 
-  const iconVisual = working ? (
+  const iconVisual = working || unread ? (
     <span
-      className={`smp-working-icon-jump relative inline-flex shrink-0 items-center justify-center ${imgSize}`}
+      className={`${working ? "smp-working-icon-jump" : ""} relative inline-flex shrink-0 items-center justify-center ${imgSize}`}
     >
       <img
         src={meta.src}
@@ -173,17 +176,25 @@ export const OriginIcon: React.FC<{
   origin: OriginTool;
   showLabel?: boolean;
   working?: boolean;
-}> = ({ origin, showLabel = false, working = false }) => {
+  unread?: boolean;
+}> = ({ origin, showLabel = false, working = false, unread = false }) => {
   const label = ORIGIN_LABELS[origin] ?? "Super Mega Pump";
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1.5"
-      title={working ? `${label} — working…` : `Originated in ${label}`}
+      title={
+        working
+          ? `${label} — working…`
+          : unread
+            ? `${label} — finished, unread`
+            : `Originated in ${label}`
+      }
     >
       <ProviderBrandIcon
         origin={origin}
         size="xs"
         working={working}
+        unread={unread}
         title={working ? `${label} — working…` : `Originated in ${label}`}
       />
       {showLabel && (

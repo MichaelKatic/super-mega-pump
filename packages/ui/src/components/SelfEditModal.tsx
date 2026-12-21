@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { PauseCircle, Send, Sparkles, Wrench, X } from "lucide-react";
+import { PauseCircle, Play, Sparkles, Wrench, X } from "lucide-react";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 export const SelfEditModal: React.FC = () => {
   const {
@@ -23,6 +24,10 @@ export const SelfEditModal: React.FC = () => {
     });
   }, [selfEditModalOpen, transport]);
 
+  const backdrop = useModalLayer(selfEditModalOpen, () =>
+    setSelfEditModalOpen(false),
+  );
+
   if (!selfEditModalOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -38,7 +43,10 @@ export const SelfEditModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      {...backdrop}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    >
       <div className="w-full max-w-xl rounded-xl border bg-[#0d1117] shadow-2xl">
         <div className="flex items-center justify-between border-b px-5 py-3.5">
           <div>
@@ -111,7 +119,7 @@ export const SelfEditModal: React.FC = () => {
               disabled={!prompt.trim() || loading}
               className="inline-flex items-center gap-1.5 rounded-md bg-violet-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-40"
             >
-              <Send className="h-3.5 w-3.5" />
+              <Play className="h-3.5 w-3.5 fill-current" />
               {loading ? "Starting..." : "Start Self-Edit Chat"}
             </button>
           </div>

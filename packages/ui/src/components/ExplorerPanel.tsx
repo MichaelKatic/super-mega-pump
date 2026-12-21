@@ -56,12 +56,14 @@ export const ExplorerPanel: React.FC = memo(() => {
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [dirRenderLimits, setDirRenderLimits] = useState<Record<string, number>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [dirErrors, setDirErrors] = useState<Record<string, string>>({});
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   // Reset expanded subdirectories when switching projects so only top-level root items load initially
   useEffect(() => {
     setExpandedDirs({});
     setDirRenderLimits({});
+    setDirErrors({});
     setLoadError(null);
   }, [activeProjectId]);
 
@@ -122,12 +124,25 @@ export const ExplorerPanel: React.FC = memo(() => {
     if (!activeProjectId) return;
     const isExpanded = Boolean(expandedDirs[relPath]);
     setExpandedDirs((prev) => ({ ...prev, [relPath]: !isExpanded }));
-    if (!isExpanded) {
-      const key = fileTabKey(activeProjectId, relPath);
-      if (!fsEntriesByKey[key]) {
-        void loadDirectory(activeProjectId, relPath).catch(() => {});
-      }
-    }
+    if (!isExpanded) reloadDir(relPath);
+  };
+
+  // Always re-read on expand: cached results can be stale (or empty from an
+  // earlier failed read), and failures must be shown rather than as "Empty".
+  const reloadDir = (relPath: string) => {
+    if (!activeProjectId) return;
+    setDirErrors((prev) => {
+      if (!(relPath in prev)) return prev;
+      const next = { ...prev };
+      delete next[relPath];
+      return next;
+    });
+    void loadDirectory(activeProjectId, relPath).catch((err: unknown) => {
+      setDirErrors((prev) => ({
+        ...prev,
+        [relPath]: err instanceof Error ? err.message : String(err),
+      }));
+    });
   };
 
   const handleRefresh = () => {
@@ -159,7 +174,9 @@ export const ExplorerPanel: React.FC = memo(() => {
           if (entry.kind === "directory") {
             const isExpanded = Boolean(expandedDirs[entry.relativePath]);
             const childKey = fileTabKey(activeProjectId, entry.relativePath);
-            const childEntries = fsEntriesByKey[childKey] ?? [];
+            const loadedEntries = fsEntriesByKey[childKey];
+            const childEntries = loadedEntries ?? [];
+            const dirError = dirErrors[entry.relativePath];
             const isLoading = Boolean(fsLoadingByKey[childKey]);
 
             return (
@@ -189,7 +206,29 @@ export const ExplorerPanel: React.FC = memo(() => {
                 </button>
                 {isExpanded && (
                   <div>
-                    {childEntries.length === 0 && !isLoading ? (
+                    {loadedEntries === undefined && dirError ? (
+                      <div
+                        style={{ paddingLeft: `${26 + depth * 12}px` }}
+                        className="py-0.5 text-[11px] text-rose-300"
+                      >
+                        Couldn't read this folder.{" "}
+                        <button
+                          type="button"
+                          onClick={() => reloadDir(entry.relativePath)}
+                          title={dirError}
+                          className="underline hover:text-rose-200"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : loadedEntries === undefined ? (
+                      <div
+                        style={{ paddingLeft: `${26 + depth * 12}px` }}
+                        className="py-0.5 text-[11px] italic text-slate-500"
+                      >
+                        Loading…
+                      </div>
+                    ) : childEntries.length === 0 ? (
                       <div
                         style={{ paddingLeft: `${26 + depth * 12}px` }}
                         className="py-0.5 text-[11px] italic text-slate-600"

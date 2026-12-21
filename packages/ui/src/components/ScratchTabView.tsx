@@ -38,6 +38,13 @@ export const ScratchTabView: React.FC<{
     () => (value ? value.split("\n").length : 1),
     [value],
   );
+  const maxLineLen = useMemo(
+    () =>
+      value
+        .split("\n")
+        .reduce((m, l) => Math.max(m, l.replace(/\t/g, "    ").length), 1),
+    [value],
+  );
 
   const handleCopy = async () => {
     try {
@@ -170,25 +177,40 @@ export const ScratchTabView: React.FC<{
         </form>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-auto font-mono text-[12px] leading-[1.6]">
+      <div className="min-h-0 flex-1 overflow-auto font-mono text-[12px]">
         <div
-          aria-hidden
-          className="select-none border-r border-slate-800/70 bg-[#0b0f17]/60 px-3 py-3 text-right text-[11px] text-slate-600"
+          className="flex"
+          style={{ minHeight: "100%", width: "max-content", minWidth: "100%" }}
         >
-          {Array.from({ length: lineCount }, (_, idx) => (
-            <div key={idx}>{idx + 1}</div>
-          ))}
+          <div
+            aria-hidden
+            className="sticky left-0 z-10 shrink-0 select-none self-stretch border-r border-slate-800/70 bg-[#0b0f17] px-3 py-3 text-right text-[11px] text-slate-600"
+            style={{ lineHeight: "19.2px" }}
+          >
+            {Array.from({ length: lineCount }, (_, idx) => (
+              <div key={idx}>{idx + 1}</div>
+            ))}
+          </div>
+          <div
+            className="relative flex-1"
+            style={{
+              minHeight: lineCount * 19.2 + 24,
+              minWidth: `calc(${maxLineLen}ch + 2rem)`,
+            }}
+          >
+            <textarea
+              autoFocus
+              value={value}
+              spellCheck={false}
+              wrap="off"
+              placeholder="Start typing notes, code, prompts, or snippets… (Ctrl+S to save into your project)"
+              onChange={(e) => updateScratchContent(tabId, e.target.value)}
+              onKeyDown={handleKeyDown}
+              className="absolute inset-0 h-full w-full resize-none overflow-hidden whitespace-pre bg-transparent px-4 py-3 font-mono text-[12px] text-slate-200 placeholder:text-slate-600 outline-none selection:bg-cyan-500/30"
+              style={{ lineHeight: "19.2px" }}
+            />
+          </div>
         </div>
-        <textarea
-          autoFocus
-          value={value}
-          spellCheck={false}
-          placeholder="Start typing notes, code, prompts, or snippets… (Ctrl+S to save into your project)"
-          onChange={(e) => updateScratchContent(tabId, e.target.value)}
-          onKeyDown={handleKeyDown}
-          rows={Math.max(lineCount, 24)}
-          className="min-h-full w-full flex-1 resize-none bg-transparent px-4 py-3 font-mono text-[12px] leading-[1.6] text-slate-200 placeholder:text-slate-600 outline-none selection:bg-cyan-500/30"
-        />
       </div>
     </div>
   );

@@ -4,6 +4,7 @@ import {
   Check,
   FolderGit2,
   FolderSearch,
+  Contrast,
   Image as ImageIcon,
   Loader2,
   RefreshCw,
@@ -16,7 +17,9 @@ import {
 import type { Project } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
+import { ProjectLogoImage } from "./ProjectLogoImage.js";
 import { SmpBrandText } from "./SettingsModal.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 export const WorkspaceSettingsModal: React.FC = memo(() => {
   const { transport, projects } = usePumpStore(
@@ -28,6 +31,10 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
   const {
     open,
     showProjectLogos,
+    monochromeLogos,
+    invertedLogosByProject,
+    setMonochromeLogos,
+    toggleInvertedLogo,
     logosByProject,
     scanningLogos,
     setShowProjectLogos,
@@ -39,6 +46,10 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
     useShallow((s) => ({
       open: s.workspaceSettingsOpen,
       showProjectLogos: s.showProjectLogos,
+      monochromeLogos: s.monochromeLogos,
+      invertedLogosByProject: s.invertedLogosByProject,
+      setMonochromeLogos: s.setMonochromeLogos,
+      toggleInvertedLogo: s.toggleInvertedLogo,
       logosByProject: s.logosByProject,
       scanningLogos: s.scanningLogos,
       setShowProjectLogos: s.setShowProjectLogos,
@@ -59,13 +70,32 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
   const [loadingImages, setLoadingImages] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [naming, setNaming] = useState<{
+    autoRenameImported: boolean;
+    morphingNames: boolean;
+  } | null>(null);
   const uploadTargetProjectRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (open && transport) {
       void loadAllLogos(transport);
+      void transport
+        .call("settings.getChatNaming", {})
+        .then(setNaming)
+        .catch(() => setNaming(null));
     }
   }, [open, transport, loadAllLogos]);
+
+  const updateNaming = (
+    patch: Partial<{ autoRenameImported: boolean; morphingNames: boolean }>,
+  ) => {
+    if (!transport) return;
+    setNaming((prev) => (prev ? { ...prev, ...patch } : prev));
+    void transport
+      .call("settings.setChatNaming", patch)
+      .then(setNaming)
+      .catch(() => {});
+  };
 
   useEffect(() => {
     if (!browsingProjectId || !transport) return;
@@ -92,6 +122,12 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
       clearTimeout(timer);
     };
   }, [browsingProjectId, imageQuery, transport]);
+
+  const backdrop = useModalLayer(open, close);
+  const pickerBackdrop = useModalLayer(open && !!browsingProjectId, () => {
+    setBrowsingProjectId(null);
+    setImageQuery("");
+  });
 
   if (!open) return null;
 
@@ -132,7 +168,7 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
     <div
       data-report-ignore=""
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={close}
+      {...backdrop}
     >
       <input
         ref={uploadInputRef}
@@ -163,6 +199,49 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+          {/* Conversation naming */}
+          <div className="space-y-3 rounded-xl border border-slate-800 bg-[#090b10] p-4">
+            <div className="text-xs font-semibold text-slate-100">
+              Conversation names
+            </div>
+            <label className="flex cursor-pointer items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-slate-200">
+                  Auto-rename imported AI chats
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Name chats imported from other tools from what they contain.
+                  Turning this on also names your recent imported chats.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={naming?.autoRenameImported ?? false}
+                disabled={!naming}
+                onChange={(e) => updateNaming({ autoRenameImported: e.target.checked })}
+                className="mt-0.5 h-4 w-4 accent-cyan-500"
+              />
+            </label>
+            <label className="flex cursor-pointer items-start justify-between gap-3 border-t border-slate-800/80 pt-3">
+              <div>
+                <div className="text-xs font-medium text-slate-200">
+                  Morphing names
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Keep updating each chat's name from its whole history as it
+                  grows. Names you set yourself are never changed.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={naming?.morphingNames ?? false}
+                disabled={!naming}
+                onChange={(e) => updateNaming({ morphingNames: e.target.checked })}
+                className="mt-0.5 h-4 w-4 accent-cyan-500"
+              />
+            </label>
+          </div>
+
           {/* Toggle: Per-project logo icons */}
           <div className="rounded-xl border border-slate-800 bg-[#090b10] p-4">
             <label className="flex cursor-pointer items-start justify-between gap-3">
@@ -182,6 +261,27 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
                 className="mt-0.5 h-4 w-4 accent-cyan-500"
               />
             </label>
+
+            {showProjectLogos && (
+              <label className="mt-3 flex cursor-pointer items-start justify-between gap-3 border-t border-slate-800/80 pt-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">
+                    Maximize contrast (icon shape only)
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Render all project icons as a single-color silhouette with
+                    white areas made transparent. Use the Invert button on a
+                    project to flip it.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={monochromeLogos}
+                  onChange={(e) => setMonochromeLogos(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-cyan-500"
+                />
+              </label>
+            )}
 
             {showProjectLogos && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
@@ -211,12 +311,35 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
 
           {/* Searchable project file image picker */}
           {browsingProject && (
-            <div className="rounded-xl border border-cyan-500/40 bg-[#090b10] p-4">
+            <div
+              className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+              {...pickerBackdrop}
+            >
+            <div
+              className="flex max-h-[80vh] w-full max-w-xl flex-col rounded-2xl border border-cyan-500/40 bg-[#090b10] p-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="mb-2.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-cyan-200">
                   <ImageIcon className="h-3.5 w-3.5 text-cyan-400" />
                   <span>Select logo from {browsingProject.name} files</span>
                 </div>
+                <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void selectLogo(transport, {
+                      projectId: browsingProject.id,
+                      clear: true,
+                    });
+                    setBrowsingProjectId(null);
+                    setImageQuery("");
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-slate-800 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  <FolderGit2 className="h-3 w-3" />
+                  <span>Use default icon</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -227,6 +350,7 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
+                </div>
               </div>
               <div className="relative mb-3">
                 <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
@@ -248,7 +372,7 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
                   No matching images found in this project.
                 </p>
               ) : (
-                <div className="grid max-h-56 grid-cols-3 gap-2 overflow-y-auto sm:grid-cols-4">
+                <div className="grid min-h-0 flex-1 grid-cols-3 gap-2 overflow-y-auto sm:grid-cols-4">
                   {projectImages.map((img) => (
                     <button
                       key={img.relativePath}
@@ -276,6 +400,7 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
                 </div>
               )}
             </div>
+            </div>
           )}
 
           {/* Per-project logos list */}
@@ -295,9 +420,11 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2.5">
                         {logoState?.selectedLogoDataUrl ? (
-                          <img
+                          <ProjectLogoImage
                             src={logoState.selectedLogoDataUrl}
                             alt={proj.name}
+                            mono={monochromeLogos}
+                            invert={!!invertedLogosByProject[proj.id]}
                             className="h-6 w-6 shrink-0 rounded object-contain bg-slate-900/60 p-0.5"
                           />
                         ) : (
@@ -349,6 +476,37 @@ export const WorkspaceSettingsModal: React.FC = memo(() => {
                           <Upload className="h-3 w-3" />
                           <span>Upload</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void selectLogo(transport, {
+                              projectId: proj.id,
+                              clear: true,
+                            })
+                          }
+                          disabled={!logoState?.selectedLogoDataUrl}
+                          title="Use the default folder icon"
+                          className="inline-flex items-center gap-1 rounded border border-slate-800 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                        >
+                          <FolderGit2 className="h-3 w-3" />
+                          <span>Default</span>
+                        </button>
+                        {monochromeLogos && (
+                          <button
+                            type="button"
+                            onClick={() => toggleInvertedLogo(proj.id)}
+                            disabled={!logoState?.selectedLogoDataUrl}
+                            title="Invert this icon (swap light and dark areas)"
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] hover:bg-slate-800 disabled:opacity-40 ${
+                              invertedLogosByProject[proj.id]
+                                ? "border-cyan-500/60 bg-cyan-500/15 text-cyan-200"
+                                : "border-slate-800 text-slate-300 hover:text-white"
+                            }`}
+                          >
+                            <Contrast className="h-3 w-3" />
+                            <span>Invert</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 

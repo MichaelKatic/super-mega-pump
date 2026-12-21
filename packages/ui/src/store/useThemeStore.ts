@@ -1,8 +1,20 @@
 import { create } from "zustand";
 import type { IssueHighlight } from "@pump/shared";
+import {
+  FOLLOW_APP_SYNTAX,
+  SYNTAX_THEMES,
+  resolveSyntaxTheme,
+} from "../lib/syntaxThemes.js";
 
 export type ColorMode = "dark" | "light";
 export type ColorThemeId =
+  | "super-mega-pump"
+  | "high-contrast"
+  | "color-blind"
+  | "terminal"
+  | "claude"
+  | "antigravity"
+  | "chatgpt"
   | "turbo-prism"
   | "midnight-cyan"
   | "emerald-forge"
@@ -10,7 +22,13 @@ export type ColorThemeId =
   | "royal-violet"
   | "slate-mono";
 
-export type SettingsCategoryId = "display" | "issues" | "links" | "info";
+export type SettingsCategoryId =
+  | "display"
+  | "chat"
+  | "code"
+  | "issues"
+  | "links"
+  | "info";
 
 export interface ColorThemeDefinition {
   id: ColorThemeId;
@@ -23,6 +41,10 @@ export interface ColorThemeDefinition {
     border: string;
     accent: string;
     accentSecondary: string;
+    accentTertiary?: string;
+    /** Sparing warm highlights (yellow / orange from "Super" & "Mega") */
+    warmYellow?: string;
+    warmOrange?: string;
     text: string;
     muted: string;
   };
@@ -33,12 +55,209 @@ export interface ColorThemeDefinition {
     border: string;
     accent: string;
     accentSecondary: string;
+    accentTertiary?: string;
+    /** Sparing warm highlights (yellow / orange from "Super" & "Mega") */
+    warmYellow?: string;
+    warmOrange?: string;
     text: string;
     muted: string;
   };
 }
 
 export const COLOR_THEMES: ColorThemeDefinition[] = [
+  {
+    id: "super-mega-pump",
+    name: "Super Mega Pump",
+    tagline: "The PUMP gradient: electric cyan, violet & hot pink",
+    dark: {
+      bg: "#0a0713",
+      panel: "#100b1e",
+      surface: "#1a1230",
+      border: "#2d2150",
+      accent: "#2ee6ff",
+      accentSecondary: "#b66bff",
+      accentTertiary: "#ff4fa3",
+      warmYellow: "#ffd23f",
+      warmOrange: "#ff8a3d",
+      text: "#eee9ff",
+      muted: "#a79cc9",
+    },
+    light: {
+      bg: "#f7f4fe",
+      panel: "#ffffff",
+      surface: "#eee8fb",
+      border: "#d8cbf2",
+      accent: "#0a7c9c",
+      accentSecondary: "#7c3aed",
+      accentTertiary: "#d81b78",
+      warmYellow: "#b88400",
+      warmOrange: "#d4550a",
+      text: "#1a1030",
+      muted: "#5b4b7e",
+    },
+  },
+  {
+    id: "high-contrast",
+    name: "High Contrast",
+    tagline: "Pure black & white with bold yellow focus",
+    dark: {
+      bg: "#000000",
+      panel: "#000000",
+      surface: "#0d0d0d",
+      border: "#ffffff",
+      accent: "#ffee00",
+      accentSecondary: "#00e5ff",
+      accentTertiary: "#ff6bd5",
+      text: "#ffffff",
+      muted: "#e0e0e0",
+    },
+    light: {
+      bg: "#ffffff",
+      panel: "#ffffff",
+      surface: "#f2f2f2",
+      border: "#000000",
+      accent: "#0000cc",
+      accentSecondary: "#7a0099",
+      accentTertiary: "#b00020",
+      text: "#000000",
+      muted: "#1a1a1a",
+    },
+  },
+  {
+    id: "color-blind",
+    name: "Color-blind Friendly",
+    tagline: "Okabe-Ito palette: blue & orange, no red/green reliance",
+    dark: {
+      bg: "#0b0f14",
+      panel: "#10161d",
+      surface: "#17202a",
+      border: "#2a3948",
+      accent: "#56b4e9",
+      accentSecondary: "#e69f00",
+      accentTertiary: "#cc79a7",
+      text: "#eef3f8",
+      muted: "#9fb0c3",
+    },
+    light: {
+      bg: "#f5f8fb",
+      panel: "#ffffff",
+      surface: "#e9f0f7",
+      border: "#c7d5e3",
+      accent: "#0072b2",
+      accentSecondary: "#b45300",
+      accentTertiary: "#a02d78",
+      text: "#0f1b28",
+      muted: "#43566b",
+    },
+  },
+  {
+    id: "terminal",
+    name: "Terminal",
+    tagline: "Classic green phosphor on black, monospace everywhere",
+    dark: {
+      bg: "#000000",
+      panel: "#020a02",
+      surface: "#061406",
+      border: "#0f5a0f",
+      accent: "#33ff66",
+      accentSecondary: "#b6ff00",
+      accentTertiary: "#00ffaa",
+      text: "#33ff33",
+      muted: "#1fb81f",
+    },
+    light: {
+      bg: "#e8f5e8",
+      panel: "#f2fbf2",
+      surface: "#d9edd9",
+      border: "#2e7d32",
+      accent: "#0a6b0a",
+      accentSecondary: "#2e6b00",
+      accentTertiary: "#0b6b4f",
+      text: "#063b06",
+      muted: "#2c6b2c",
+    },
+  },
+  {
+    id: "claude",
+    name: "Claude",
+    tagline: "Warm charcoal with Claude's terracotta orange",
+    dark: {
+      bg: "#1f1e1d",
+      panel: "#262624",
+      surface: "#30302e",
+      border: "#3d3c39",
+      accent: "#d97757",
+      accentSecondary: "#e8a27c",
+      accentTertiary: "#8fb573",
+      text: "#f0eee6",
+      muted: "#a8a69c",
+    },
+    light: {
+      bg: "#faf9f5",
+      panel: "#ffffff",
+      surface: "#f0eee6",
+      border: "#e3dacc",
+      accent: "#b9532f",
+      accentSecondary: "#c6613f",
+      accentTertiary: "#4f7a37",
+      text: "#1f1e1d",
+      muted: "#66645c",
+    },
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    tagline: "Near-black canvas with Gemini blue & teal",
+    dark: {
+      bg: "#0b0b0c",
+      panel: "#121214",
+      surface: "#1a1a1d",
+      border: "#27272b",
+      accent: "#4d8dff",
+      accentSecondary: "#34d1c3",
+      accentTertiary: "#8ab4ff",
+      text: "#ebebed",
+      muted: "#8b8b93",
+    },
+    light: {
+      bg: "#f6f7fb",
+      panel: "#ffffff",
+      surface: "#eceef6",
+      border: "#d9dcea",
+      accent: "#1f5fd6",
+      accentSecondary: "#0b8f86",
+      accentTertiary: "#3b6fd6",
+      text: "#14151a",
+      muted: "#555a6b",
+    },
+  },
+  {
+    id: "chatgpt",
+    name: "ChatGPT",
+    tagline: "Neutral graphite with OpenAI blue & green",
+    dark: {
+      bg: "#212121",
+      panel: "#181818",
+      surface: "#2f2f2f",
+      border: "#3b3b3b",
+      accent: "#4a8bf5",
+      accentSecondary: "#10a37f",
+      accentTertiary: "#b4b4b4",
+      text: "#ececec",
+      muted: "#9b9b9b",
+    },
+    light: {
+      bg: "#ffffff",
+      panel: "#f9f9f9",
+      surface: "#f0f0f0",
+      border: "#e3e3e3",
+      accent: "#1a5fd8",
+      accentSecondary: "#0b7a5e",
+      accentTertiary: "#5d5d5d",
+      text: "#0d0d0d",
+      muted: "#5d5d5d",
+    },
+  },
   {
     id: "turbo-prism",
     name: "Turbo Prism",
@@ -197,6 +416,7 @@ interface PersistedThemePrefs {
   mode: ColorMode;
   themeId: ColorThemeId;
   showSelectionReporter: boolean;
+  syntaxThemeId: string;
 }
 
 function loadPrefs(): PersistedThemePrefs {
@@ -209,14 +429,24 @@ function loadPrefs(): PersistedThemePrefs {
       const themeId: ColorThemeId =
         parsed.themeId && validIds.has(parsed.themeId)
           ? parsed.themeId
-          : "turbo-prism";
+          : "super-mega-pump";
       const showSelectionReporter = parsed.showSelectionReporter !== false;
-      return { mode, themeId, showSelectionReporter };
+      const syntaxThemeId =
+        parsed.syntaxThemeId === FOLLOW_APP_SYNTAX ||
+        SYNTAX_THEMES.some((t) => t.id === parsed.syntaxThemeId)
+          ? (parsed.syntaxThemeId as string)
+          : FOLLOW_APP_SYNTAX;
+      return { mode, themeId, showSelectionReporter, syntaxThemeId };
     }
   } catch {
     // ignore storage errors
   }
-  return { mode: "dark", themeId: "turbo-prism", showSelectionReporter: true };
+  return {
+    mode: "dark",
+    themeId: "super-mega-pump",
+    showSelectionReporter: true,
+    syntaxThemeId: FOLLOW_APP_SYNTAX,
+  };
 }
 
 function savePrefs(prefs: PersistedThemePrefs): void {
@@ -230,6 +460,7 @@ function savePrefs(prefs: PersistedThemePrefs): void {
 export function applyThemeToDocument(
   themeId: ColorThemeId,
   mode: ColorMode,
+  syntaxThemeId: string = FOLLOW_APP_SYNTAX,
 ): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -243,14 +474,33 @@ export function applyThemeToDocument(
   root.style.setProperty("--smp-border", palette.border);
   root.style.setProperty("--smp-accent", palette.accent);
   root.style.setProperty("--smp-accent-2", palette.accentSecondary);
+  root.style.setProperty(
+    "--smp-accent-3",
+    palette.accentTertiary ?? palette.accentSecondary,
+  );
+  root.style.setProperty(
+    "--smp-warm-yellow",
+    palette.warmYellow ?? palette.accent,
+  );
+  root.style.setProperty(
+    "--smp-warm-orange",
+    palette.warmOrange ?? palette.accentSecondary,
+  );
   root.style.setProperty("--smp-text", palette.text);
   root.style.setProperty("--smp-muted", palette.muted);
   root.style.colorScheme = mode;
+
+  const syn = resolveSyntaxTheme(syntaxThemeId, themeId);
+  const synPalette = mode === "light" ? syn.light : syn.dark;
+  for (const [token, color] of Object.entries(synPalette)) {
+    root.style.setProperty(`--smp-syn-${token}`, color);
+  }
 }
 
 interface ThemeStoreState {
   mode: ColorMode;
   themeId: ColorThemeId;
+  syntaxThemeId: string;
   showSelectionReporter: boolean;
   settingsModalOpen: boolean;
   settingsCategory: SettingsCategoryId;
@@ -260,6 +510,7 @@ interface ThemeStoreState {
   openIssueCount: number;
   setMode: (mode: ColorMode) => void;
   setThemeId: (themeId: ColorThemeId) => void;
+  setSyntaxThemeId: (syntaxThemeId: string) => void;
   setShowSelectionReporter: (show: boolean) => void;
   openSettingsModal: (category?: SettingsCategoryId) => void;
   closeSettingsModal: () => void;
@@ -275,11 +526,12 @@ interface ThemeStoreState {
 }
 
 const initial = loadPrefs();
-applyThemeToDocument(initial.themeId, initial.mode);
+applyThemeToDocument(initial.themeId, initial.mode, initial.syntaxThemeId);
 
 export const useThemeStore = create<ThemeStoreState>((set, get) => ({
   mode: initial.mode,
   themeId: initial.themeId,
+  syntaxThemeId: initial.syntaxThemeId,
   showSelectionReporter: initial.showSelectionReporter,
   settingsModalOpen: false,
   settingsCategory: "display",
@@ -289,31 +541,46 @@ export const useThemeStore = create<ThemeStoreState>((set, get) => ({
   openIssueCount: 0,
 
   setMode(mode) {
-    const themeId = get().themeId;
-    applyThemeToDocument(themeId, mode);
+    const { themeId, syntaxThemeId } = get();
+    applyThemeToDocument(themeId, mode, syntaxThemeId);
     savePrefs({
       mode,
       themeId,
+      syntaxThemeId,
       showSelectionReporter: get().showSelectionReporter,
     });
     set({ mode });
   },
 
   setThemeId(themeId) {
-    const mode = get().mode;
-    applyThemeToDocument(themeId, mode);
+    const { mode, syntaxThemeId } = get();
+    applyThemeToDocument(themeId, mode, syntaxThemeId);
     savePrefs({
       mode,
       themeId,
+      syntaxThemeId,
       showSelectionReporter: get().showSelectionReporter,
     });
     set({ themeId });
+  },
+
+  setSyntaxThemeId(syntaxThemeId) {
+    const { mode, themeId } = get();
+    applyThemeToDocument(themeId, mode, syntaxThemeId);
+    savePrefs({
+      mode,
+      themeId,
+      syntaxThemeId,
+      showSelectionReporter: get().showSelectionReporter,
+    });
+    set({ syntaxThemeId });
   },
 
   setShowSelectionReporter(show) {
     savePrefs({
       mode: get().mode,
       themeId: get().themeId,
+      syntaxThemeId: get().syntaxThemeId,
       showSelectionReporter: show,
     });
     set({ showSelectionReporter: show });

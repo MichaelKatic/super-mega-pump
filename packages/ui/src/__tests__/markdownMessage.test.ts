@@ -25,6 +25,8 @@ describe("MarkdownMessage", () => {
     expect(html).toContain("Walmart items:");
     expect(html).toContain("<em");
     expect(html).toContain("inline code");
-    expect(html).toContain("const x = 42;");
+    // Code is syntax highlighted into spans, so compare the plain text content
+    expect(html.replace(/<[^>]+>/g, "")).toContain("const x = 42;");
+    expect(html).toContain("smp-syn-kw");
   });
 });

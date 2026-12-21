@@ -21,6 +21,7 @@ import {
 import { openLinkWithMode } from "../store/useLinkPrefsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { useThemeStore } from "../store/useThemeStore.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 function collapseWs(s: string): string {
   return s.replace(/\s+/g, " ").trim();
@@ -161,6 +162,8 @@ export const IssueReporter: React.FC = memo(() => {
       setOpenIssueCount: s.setOpenIssueCount,
     })),
   );
+
+  const backdrop = useModalLayer(open, closeIssueModal);
 
   // Floating selection flag state
   const [flagPos, setFlagPos] = useState<{ left: number; top: number } | null>(
@@ -437,7 +440,7 @@ export const IssueReporter: React.FC = memo(() => {
         <div
           data-report-ignore=""
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-          onClick={closeIssueModal}
+          {...backdrop}
         >
           <div
             className="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border bg-[#0d1117] shadow-2xl"

@@ -19,13 +19,21 @@ import {
   Flame,
   GitBranch,
   Loader2,
+  Bold,
+  Code,
+  Italic,
+  List,
+  ListOrdered,
   Mic,
   MicOff,
+  Quote,
   Paperclip,
   Pencil,
+  Reply,
   Play,
+  ChevronsUp,
+  Merge,
   RotateCcw,
-  Send,
   ShieldAlert,
   Sparkles,
   Square,
@@ -41,6 +49,22 @@ import type {
   OriginTool,
   ProviderId,
 } from "@pump/shared";
+import {
+  EMPTY_IMAGES,
+  useChatImageDraftsStore,
+  type AttachedImageDraft,
+} from "../store/useChatImageDraftsStore.js";
+import { collectChatImages } from "../lib/chatImages.js";
+import { useImageViewerStore } from "../store/useImageViewerStore.js";
+import { useChatPrefsStore } from "../store/useChatPrefsStore.js";
+import type { MarkdownFormat } from "../lib/composerMarkdown.js";
+import { RichComposer, type RichComposerHandle } from "./RichComposer.js";
+import {
+  encodeQuotes,
+  parseQuotes,
+  scrollToMessage,
+  type MessageQuote,
+} from "../lib/messageQuotes.js";
 import { useChatDraftsStore } from "../store/useChatDraftsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
 import {
@@ -49,18 +73,10 @@ import {
 } from "./DecisionPromptCard.js";
 import { MarkdownMessage } from "./MarkdownMessage.js";
 import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 const EMPTY_EVENTS: JournalEvent[] = [];
 const INITIAL_VISIBLE_MESSAGES = 60;
-
-interface AttachedImageDraft {
-  id: string;
-  name: string;
-  mimeType: string;
-  dataUrl: string;
-  thumbnailDataUrl: string;
-  base64: string;
-}
 
 const imagePreviewCache = new Map<string, string>();
 
@@ -101,7 +117,138 @@ function createImageThumbnail(
   });
 }
 
-const MessageImagePreview: React.FC<{ img: MessageImageView }> = memo(({ img }) => {
+const MARKDOWN_TOOLS: Array<{
+  format: MarkdownFormat;
+  label: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { format: "bold", label: "Bold", Icon: Bold },
+  { format: "italic", label: "Italic", Icon: Italic },
+  { format: "code", label: "Code", Icon: Code },
+  { format: "quote", label: "Quote", Icon: Quote },
+  { format: "bullet", label: "Bulleted list", Icon: List },
+  { format: "numbered", label: "Numbered list", Icon: ListOrdered },
+];
+
+const COLLAPSED_USER_LINES = 20;
+
+/** Reply quote shown above a message; click to jump back to the original. */
+const QuoteBox: React.FC<{ quote: MessageQuote; onRemove?: () => void }> = memo(
+  ({ quote, onRemove }) => {
+    const label = quote.role === "assistant" ? "AI" : "You";
+    const jumpable = quote.seq !== null;
+    return (
+      <div className="relative">
+        <button
+          type="button"
+          disabled={!jumpable && !onRemove}
+          onClick={() => scrollToMessage(quote.seq)}
+          title={jumpable ? "Jump to the original message" : undefined}
+          className={`flex w-full items-start gap-2 rounded-lg border border-slate-600/50 border-l-[3px] border-l-cyan-400 bg-black/30 px-2.5 py-1.5 text-left transition ${
+            jumpable ? "cursor-pointer hover:bg-black/45" : "cursor-default"
+          }`}
+        >
+          <Reply className="mt-0.5 h-3 w-3 shrink-0 text-cyan-300" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-[10px] font-semibold uppercase tracking-wide text-cyan-300">
+              {label}
+            </span>
+            <span className="line-clamp-3 whitespace-pre-wrap break-words text-xs text-slate-300">
+              {quote.text}
+            </span>
+          </span>
+        </button>
+        {onRemove && (
+          <button
+            type="button"
+            onClick={onRemove}
+            title="Remove quote"
+            aria-label="Remove quote"
+            className="absolute right-1 top-1 rounded p-0.5 text-slate-500 hover:bg-slate-700/70 hover:text-white"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+    );
+  },
+);
+
+/** User message body, rendered as markdown (lists, quotes, code, bold, ...). */
+const UserTextBody: React.FC<{ text: string }> = memo(({ text }) => (
+  <MarkdownMessage
+    text={text}
+    className="space-y-1.5 text-sm text-slate-100"
+  />
+));
+
+/** User message text that collapses to its first 20 lines with a toggle. */
+const CollapsibleUserText: React.FC<{ text: string }> = memo(({ text: rawText }) => {
+  const { quotes, body: text } = useMemo(() => parseQuotes(rawText), [rawText]);
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      if (expanded) return;
+      setOverflowing(el.scrollHeight > el.clientHeight + 1);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, expanded]);
+
+  return (
+    <div>
+      {quotes.length > 0 && (
+        <div className="mb-2 space-y-1.5">
+          {quotes.map((q, i) => (
+            <QuoteBox key={i} quote={q} />
+          ))}
+        </div>
+      )}
+      <div className="relative">
+        <div
+          ref={ref}
+          className="whitespace-pre-wrap break-words leading-relaxed"
+          style={
+            expanded
+              ? undefined
+              : {
+                  maxHeight: `calc(${COLLAPSED_USER_LINES} * 1.625em)`,
+                  overflow: "hidden",
+                  ...(overflowing
+                    ? {
+                        maskImage:
+                          "linear-gradient(to bottom, #000 80%, transparent)",
+                        WebkitMaskImage:
+                          "linear-gradient(to bottom, #000 80%, transparent)",
+                      }
+                    : {}),
+                }
+          }
+        >
+          <UserTextBody text={text} />
+        </div>
+      </div>
+      {(overflowing || expanded) && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-cyan-300 hover:text-cyan-200"
+        >
+          {expanded ? "Show less" : "Show full message"}
+        </button>
+      )}
+    </div>
+  );
+});
+
+const MessageImagePreview: React.FC<{ img: MessageImageView; viewerId?: string }> = memo(({ img, viewerId }) => {
   const cached = img.savedPath ? imagePreviewCache.get(img.savedPath) : undefined;
   const [resolvedSrc, setResolvedSrc] = useState<string>(
     img.dataUrl || cached || "",
@@ -146,13 +293,21 @@ const MessageImagePreview: React.FC<{ img: MessageImageView }> = memo(({ img }) 
 
   return (
     <div
-      className="self-start overflow-hidden rounded-lg border border-cyan-500/30 bg-[#090b10]"
+      className={`self-start overflow-hidden rounded-lg border border-cyan-500/30 bg-[#090b10] ${
+        viewerId ? "cursor-zoom-in" : ""
+      }`}
       title={img.savedPath || img.name}
+      onClick={
+        viewerId
+          ? () => useImageViewerStore.getState().openChat(viewerId)
+          : undefined
+      }
     >
       {resolvedSrc && !failed ? (
         <img
           src={resolvedSrc}
           alt={img.name}
+          data-smp-message-image=""
           onError={() => setFailed(true)}
           className="block max-h-48 max-w-[260px] object-contain"
         />
@@ -360,18 +515,38 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
         break;
       }
 
-      case "question_prompt":
+      case "question_prompt": {
         flushStream(`q-${ev.seq}`);
+        const questionText = String(p.question ?? "Input needed:");
+        const questionOptions = Array.isArray(p.options)
+          ? (p.options as Array<{ label: string; description?: string }>)
+          : [];
+        const promptId = String(p.promptId ?? ev.seq);
+        // Claude reports an AskUserQuestion twice: once as the assistant's tool call
+        // and once as the permission request that can actually be answered. Show a
+        // single card, tied to the later (answerable) id.
+        const optionsKey = JSON.stringify(questionOptions);
+        const recent = items.slice(-4);
+        const dup = recent.find(
+          (x) =>
+            x.kind === "question" &&
+            !x.resolution &&
+            x.question === questionText &&
+            JSON.stringify(x.options) === optionsKey,
+        );
+        if (dup && dup.kind === "question") {
+          dup.promptId = promptId;
+          break;
+        }
         items.push({
           kind: "question",
           key: `ev-${ev.seq}`,
-          promptId: String(p.promptId ?? ev.seq),
-          question: String(p.question ?? "Input needed:"),
-          options: Array.isArray(p.options)
-            ? (p.options as Array<{ label: string; description?: string }>)
-            : [],
+          promptId,
+          question: questionText,
+          options: questionOptions,
         });
         break;
+      }
 
       case "approval_request":
         flushStream(`a-${ev.seq}`);
@@ -1220,7 +1395,8 @@ const MessageItemRow: React.FC<{
     text: string,
   ) => void;
   onRequestRewind?: (seq: number, role: "user" | "assistant", text: string) => void;
-  onEditLatestUserMessage?: (seq: number, newText: string) => void;
+  onQuoteReply?: (quote: MessageQuote) => void;
+  onEditUserMessage?: (seq: number, text: string) => void;
 }> = memo(({
   item,
   isLastItem,
@@ -1232,78 +1408,49 @@ const MessageItemRow: React.FC<{
   onQuickReply,
   onStartSideChat,
   onRequestRewind,
-  onEditLatestUserMessage,
+  onQuoteReply,
+  onEditUserMessage,
 }) => {
   const [customAnswer, setCustomAnswer] = useState("");
-  const [editingMsg, setEditingMsg] = useState(false);
-  const [editDraft, setEditDraft] = useState("");
 
   if (item.kind === "user") {
     return (
-      <div className="group flex flex-col items-end gap-1">
+      <div className="group flex flex-col items-end gap-1" data-msg-seq={item.seq}>
         <div className="flex max-w-2xl items-start gap-2.5 rounded-xl bg-cyan-600/20 px-4 py-2.5 text-sm text-slate-100 ring-1 ring-cyan-500/30">
           <div className="min-w-0 flex-1 space-y-2">
             {item.images && item.images.length > 0 && (
               <div className="flex flex-wrap items-start gap-2">
                 {item.images.map((img, idx) => (
-                  <MessageImagePreview key={`${img.savedPath || img.name}-${idx}`} img={img} />
+                  <MessageImagePreview
+                    key={`${img.savedPath || img.name}-${idx}`}
+                    img={img}
+                    viewerId={`${item.key}:u${idx}`}
+                  />
                 ))}
               </div>
             )}
-            {editingMsg ? (
-              <div className="min-w-[280px] space-y-2">
-                <textarea
-                  autoFocus
-                  rows={3}
-                  value={editDraft}
-                  onChange={(e) => setEditDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      const trimmed = editDraft.trim();
-                      if (trimmed && item.seq && onEditLatestUserMessage) {
-                        setEditingMsg(false);
-                        onEditLatestUserMessage(item.seq, trimmed);
-                      }
-                    } else if (e.key === "Escape") {
-                      setEditingMsg(false);
-                    }
-                  }}
-                  className="w-full resize-none rounded-md border border-cyan-500/60 bg-[#090b10] p-2 text-xs text-slate-100 focus:outline-none"
-                />
-                <div className="flex justify-end gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setEditingMsg(false)}
-                    className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const trimmed = editDraft.trim();
-                      if (trimmed && item.seq && onEditLatestUserMessage) {
-                        setEditingMsg(false);
-                        onEditLatestUserMessage(item.seq, trimmed);
-                      }
-                    }}
-                    className="rounded bg-cyan-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-cyan-500"
-                  >
-                    Save &amp; Resend
-                  </button>
-                </div>
-              </div>
-            ) : (
-              item.text && (
-                <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
-              )
-            )}
+            {item.text && <CollapsibleUserText text={item.text} />}
           </div>
           <User className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
         </div>
-        {(onRequestRewind || (isLatestUserMessage && onEditLatestUserMessage) || onStartSideChat) && (
+        {(onRequestRewind || onEditUserMessage || onStartSideChat || onQuoteReply) && (
           <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+            {onQuoteReply && item.text.trim() && (
+              <button
+                type="button"
+                onClick={() =>
+                  onQuoteReply({
+                    role: "user",
+                    seq: item.seq ?? null,
+                    text: item.text,
+                  })
+                }
+                title="Reply: quote this message in your next message"
+                className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-cyan-300"
+              >
+                <Reply className="h-3.5 w-3.5" />
+              </button>
+            )}
             {onRequestRewind && typeof item.seq === "number" && (
               <button
                 type="button"
@@ -1314,13 +1461,10 @@ const MessageItemRow: React.FC<{
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
             )}
-            {isLatestUserMessage && onEditLatestUserMessage && typeof item.seq === "number" && (
+            {onEditUserMessage && typeof item.seq === "number" && (
               <button
                 type="button"
-                onClick={() => {
-                  setEditDraft(item.text);
-                  setEditingMsg(true);
-                }}
+                onClick={() => onEditUserMessage(item.seq!, item.text)}
                 title="Edit and resend this message"
                 className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-cyan-300"
               >
@@ -1360,7 +1504,7 @@ const MessageItemRow: React.FC<{
                   ? "Ollama (Local)"
                   : "Claude");
     return (
-      <div className="group flex items-start gap-3">
+      <div className="group flex items-start gap-3" data-msg-seq={item.seq}>
         <div className="mt-0.5 shrink-0">
           <ProviderBrandIcon
             origin={sessionOrigin}
@@ -1382,15 +1526,42 @@ const MessageItemRow: React.FC<{
               </div>
             </details>
           )}
-          <MarkdownMessage text={item.text} />
-          {isLastItem && !sessionRunning && onQuickReply && (() => {
-            const decision = extractDecisionPrompt(item.text);
-            return decision ? (
-              <DecisionPromptCard decision={decision} onSelect={onQuickReply} />
-            ) : null;
+          {(() => {
+            const decision =
+              isLastItem && !sessionRunning && onQuickReply
+                ? extractDecisionPrompt(item.text)
+                : null;
+            return (
+              <>
+                <MarkdownMessage
+                  text={item.text}
+                  imageIdPrefix={item.key}
+                  emphasizeText={decision?.question}
+                />
+                {decision && onQuickReply && (
+                  <DecisionPromptCard decision={decision} onSelect={onQuickReply} />
+                )}
+              </>
+            );
           })()}
-          {(onRequestRewind || onStartSideChat) && item.text.trim() && (
+          {(onRequestRewind || onStartSideChat || onQuoteReply) && item.text.trim() && (
             <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+              {onQuoteReply && item.text.trim() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                  onQuoteReply({
+                    role: "assistant",
+                    seq: item.seq ?? null,
+                    text: item.text,
+                  })
+                }
+                  title="Reply: quote this message in your next message"
+                  className="rounded p-1 text-slate-500 transition hover:bg-slate-800/80 hover:text-cyan-300"
+                >
+                  <Reply className="h-3.5 w-3.5" />
+                </button>
+              )}
               {onRequestRewind && typeof item.seq === "number" && (
                 <button
                   type="button"
@@ -1628,6 +1799,7 @@ export const SessionCanvas: React.FC = memo(() => {
       ? `project:${activeProjectId}`
       : "global";
   const draft = useChatDraftsStore((s) => s.drafts[draftKey] ?? "");
+  const autoCorrectSpelling = useChatPrefsStore((s) => s.autoCorrectSpelling);
   const setStoredDraft = useChatDraftsStore((s) => s.setDraft);
   const clearStoredDraft = useChatDraftsStore((s) => s.clearDraft);
   const setDraft = useCallback(
@@ -1640,7 +1812,18 @@ export const SessionCanvas: React.FC = memo(() => {
     },
     [draftKey, setStoredDraft, clearStoredDraft],
   );
-  const [attachedImages, setAttachedImages] = useState<AttachedImageDraft[]>([]);
+  const attachedImages = useChatImageDraftsStore(
+    (s) => s.images[draftKey] ?? EMPTY_IMAGES,
+  );
+  const setStoredImages = useChatImageDraftsStore((s) => s.setImages);
+  const setAttachedImages = useCallback(
+    (
+      value:
+        | AttachedImageDraft[]
+        | ((prev: AttachedImageDraft[]) => AttachedImageDraft[]),
+    ) => setStoredImages(draftKey, value),
+    [draftKey, setStoredImages],
+  );
   const [selectedModelId, setSelectedModelId] = useState<string>("auto");
   const [permissionMode, setPermissionMode] = useState<PermissionModeValue>(
     () => loadSavedPermissionMode(),
@@ -1650,6 +1833,14 @@ export const SessionCanvas: React.FC = memo(() => {
   const [audioHint, setAudioHint] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [editingMessageSeq, setEditingMessageSeq] = useState<number | null>(
+    null,
+  );
+  // Composer contents saved while a past message is being edited
+  const stashedComposerRef = useRef<{
+    draft: string;
+    images: typeof attachedImages;
+  } | null>(null);
   const [editingQueuedItemId, setEditingQueuedItemId] = useState<string | null>(
     null,
   );
@@ -1660,11 +1851,26 @@ export const SessionCanvas: React.FC = memo(() => {
   } | null>(null);
   const [rewindRevertFiles, setRewindRevertFiles] = useState(true);
   const [rewinding, setRewinding] = useState(false);
+  const rewindBackdrop = useModalLayer(
+    !!rewindTarget && !!activeSessionId,
+    () => {
+      if (!rewinding) setRewindTarget(null);
+    },
+  );
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const cursorRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
-  const interimRangeRef = useRef<{ start: number; length: number } | null>(null);
-  const programmaticSelectionRef = useRef(false);
+  const composerRef = useRef<RichComposerHandle | null>(null);
+  // Dictation's interim slice lives inside the editor now; assigning null locks it in.
+  const interimRangeRef = useMemo(
+    () => ({
+      get current(): null {
+        return null;
+      },
+      set current(_value: null) {
+        composerRef.current?.lockDictation();
+      },
+    }),
+    [],
+  );
   const recordingActiveRef = useRef(false);
   const nativeSpeechUnsubRef = useRef<(() => void) | null>(null);
   const recognitionRef = useRef<{
@@ -1706,14 +1912,6 @@ export const SessionCanvas: React.FC = memo(() => {
     [events],
   );
 
-  // Auto-resize the composer textarea from 1 line tall up to max 160px as lines are added
-  useLayoutEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [draft]);
-
   // Reset message window when switching conversations
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_MESSAGES);
@@ -1726,6 +1924,11 @@ export const SessionCanvas: React.FC = memo(() => {
     () => (hiddenCount > 0 ? items.slice(hiddenCount) : items),
     [items, hiddenCount],
   );
+
+  // Keep the image viewer's "whole chat" list in sync with this conversation
+  useEffect(() => {
+    useImageViewerStore.getState().setChatImages(collectChatImages(items));
+  }, [items]);
 
   // Preserve viewport position when older messages are prepended above the user
   useLayoutEffect(() => {
@@ -1817,10 +2020,56 @@ export const SessionCanvas: React.FC = memo(() => {
       };
       reader.readAsDataURL(file);
     }
+  }, [setAttachedImages]);
+
+  // Copying a selection that includes message image attachments stashes those
+  // images on the clipboard so pasting into the composer restores them too.
+  useEffect(() => {
+    const onCopy = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && /^(INPUT|TEXTAREA)$/.test(target.tagName)) return;
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const imgs = Array.from(
+        document.querySelectorAll<HTMLImageElement>("img[data-smp-message-image]"),
+      ).filter((img) => sel.containsNode(img, true) && img.src.startsWith("data:"));
+      if (imgs.length === 0 || !e.clipboardData) return;
+      const wrapper = document.createElement("div");
+      wrapper.appendChild(sel.getRangeAt(0).cloneContents());
+      e.clipboardData.setData("text/plain", sel.toString());
+      e.clipboardData.setData("text/html", wrapper.innerHTML);
+      e.clipboardData.setData(
+        "application/x-smp-images",
+        JSON.stringify(imgs.map((img) => ({ name: img.alt || "image", dataUrl: img.src }))),
+      );
+      e.preventDefault();
+    };
+    document.addEventListener("copy", onCopy);
+    return () => document.removeEventListener("copy", onCopy);
   }, []);
 
   const handlePaste = useCallback(
-    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    (e: Pick<ClipboardEvent, "clipboardData" | "preventDefault">): void => {
+      const smpImages = e.clipboardData?.getData("application/x-smp-images");
+      if (smpImages) {
+        try {
+          const list = JSON.parse(smpImages) as Array<{ name: string; dataUrl: string }>;
+          void Promise.all(
+            list.map(async (it) => {
+              const blob = await (await fetch(it.dataUrl)).blob();
+              return new File([blob], it.name || "image.png", {
+                type: blob.type || "image/png",
+              });
+            }),
+          ).then((files) => addImageFiles(files));
+          // Plain text (if any) still pastes normally; only block the paste
+          // when there is nothing else to insert.
+          if (!e.clipboardData?.getData("text/plain")) e.preventDefault();
+          return;
+        } catch {
+          // fall through to the normal paste handling
+        }
+      }
       const isImageFile = (f: File) =>
         f.type.startsWith("image/") ||
         /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name);
@@ -1844,7 +2093,47 @@ export const SessionCanvas: React.FC = memo(() => {
 
   useEffect(() => {
     setEditingQueuedItemId(null);
+    setEditingMessageSeq(null);
+    stashedComposerRef.current = null;
   }, [activeSessionId]);
+
+  // Pasting while focus is somewhere else in the chat (a message, a button, the
+  // empty background) sends the content to the message box instead of dropping it.
+  useEffect(() => {
+    const onDocPaste = (e: ClipboardEvent) => {
+      const composer = composerRef.current;
+      if (!composer || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)
+      ) {
+        return;
+      }
+      // Only when the paste happens inside this chat view
+      if (target && !composer.dom()?.closest("form")?.parentElement?.contains(target)) return;
+      const data = e.clipboardData;
+      if (!data) return;
+      const images = Array.from(data.files ?? []).filter((f) =>
+        f.type.startsWith("image/"),
+      );
+      const text = data.getData("text/plain");
+      if (images.length === 0 && !text) return;
+      e.preventDefault();
+      composer.focus();
+      if (images.length > 0) addImageFiles(images);
+      if (text) composer.insertText(text);
+    };
+    document.addEventListener("paste", onDocPaste);
+    return () => document.removeEventListener("paste", onDocPaste);
+  }, [addImageFiles]);
+
+  const restoreStashedComposer = () => {
+    const stash = stashedComposerRef.current;
+    stashedComposerRef.current = null;
+    setDraft(stash?.draft ?? "");
+    setAttachedImages(stash?.images ?? []);
+  };
 
   const queuedItems = useMemo(() => {
     if (!activeSession) return [];
@@ -1859,20 +2148,82 @@ export const SessionCanvas: React.FC = memo(() => {
     return [];
   }, [activeSession]);
 
+  // Hold the queued-follow-ups panel back for a moment so a fast double-Enter
+  // (queue, then send now) never flashes it. Hides immediately once empty.
+  const hasQueued = queuedItems.length > 0;
+  const [queuePanelVisible, setQueuePanelVisible] = useState(false);
+  useEffect(() => {
+    if (!hasQueued) {
+      setQueuePanelVisible(false);
+      return;
+    }
+    const timer = setTimeout(() => setQueuePanelVisible(true), 250);
+    return () => clearTimeout(timer);
+  }, [hasQueued, activeSession?.id]);
+
+  const [pendingQuotes, setPendingQuotes] = useState<MessageQuote[]>([]);
+  // Quotes belong to the composer of the session they were made in
+  useEffect(() => {
+    setPendingQuotes([]);
+  }, [activeSessionId]);
+
+  /** Attach a message to the next send as a quote box. */
+  const handleQuoteReply = useCallback((quote: MessageQuote) => {
+    setPendingQuotes((prev) =>
+      prev.some((q) => q.seq !== null && q.seq === quote.seq)
+        ? prev
+        : [...prev, quote],
+    );
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, []);
+
+  /** Load a sent message back into the composer for editing (quotes become chips). */
+  const loadDraftWithQuotes = (text: string) => {
+    const { quotes, body } = parseQuotes(text);
+    setPendingQuotes(quotes);
+    setDraft(body);
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const text = draft.trim();
+    const typed = draft.trim();
+    const text = typed ? `${encodeQuotes(pendingQuotes)}${typed}` : "";
 
     // If editing a queued follow-up message, save it back into its queue slot
     if (editingQueuedItemId && activeSession) {
       const targetId = editingQueuedItemId;
+      // The turn may have finished while you were editing, which sends the queued
+      // message on its own. Then there is no slot left to save into.
+      const stillQueued = (
+        usePumpStore.getState().sessions.find((x) => x.id === activeSession.id)
+          ?.queuedPrompts ?? []
+      ).some((i) => i.id === targetId);
       setEditingQueuedItemId(null);
-      setDraft("");
-      if (text) {
-        await updateQueuedPrompt(activeSession.id, "edit", targetId, text);
-      } else {
-        await updateQueuedPrompt(activeSession.id, "remove", targetId);
+      if (stillQueued) {
+        setPendingQuotes([]);
+        setDraft("");
+        if (text) {
+          await updateQueuedPrompt(activeSession.id, "edit", targetId, text);
+        } else {
+          await updateQueuedPrompt(activeSession.id, "remove", targetId);
+        }
+        return;
       }
+      // Fall through: send your edited text as a normal message instead of losing it.
+    }
+
+    // If editing an earlier chat message, rewind to it and resend the edit
+    if (editingMessageSeq !== null && activeSession) {
+      if (!text) return;
+      const seq = editingMessageSeq;
+      setEditingMessageSeq(null);
+      setPendingQuotes([]);
+      restoreStashedComposer();
+      await rewindSession(activeSession.id, seq, {
+        includeTarget: false,
+        revertFiles: false,
+        editedPrompt: text,
+      });
       return;
     }
 
@@ -1883,6 +2234,7 @@ export const SessionCanvas: React.FC = memo(() => {
       thumbnailDataUrl: img.thumbnailDataUrl,
     }));
     if (!text && imagesToSend.length === 0) return;
+    setPendingQuotes([]);
     setDraft("");
     setAttachedImages([]);
 
@@ -1897,6 +2249,13 @@ export const SessionCanvas: React.FC = memo(() => {
       await createSession(provider, accId);
     }
 
+    if (
+      activeSession?.status === "running" ||
+      activeSession?.status === "waiting_input"
+    ) {
+      lastQueuedAtRef.current = Date.now();
+    }
+
     const sendPromise = sendPrompt(
       text,
       permissionMode,
@@ -1909,76 +2268,45 @@ export const SessionCanvas: React.FC = memo(() => {
     await sendPromise;
   };
 
-  const syncCursorFromTextarea = useCallback(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    cursorRef.current = {
-      start: el.selectionStart ?? el.value.length,
-      end: el.selectionEnd ?? el.value.length,
-    };
-  }, []);
+  // Enter shortcuts for queued follow-ups (see composer onKeyDown)
+  const lastQueuedAtRef = useRef(0);
+  const lastEmptyEnterAtRef = useRef(0);
+  const QUICK_SEND_WINDOW_MS = 3000;
+  const DOUBLE_ENTER_WINDOW_MS = 450;
 
-  // Insert dictated text right at the user's current cursor position,
-  // preserving any edits the user makes while still recording.
+  const mergeAllQueued = async () => {
+    if (!activeSession) return;
+    if (editingQueuedItemId) {
+      setEditingQueuedItemId(null);
+      setDraft("");
+    }
+    await updateQueuedPrompt(activeSession.id, "merge_all", "all");
+  };
+
+  /** Merge every queued follow-up into one message and send it right now. */
+  const mergeAllAndSend = async () => {
+    if (!activeSession) return;
+    const sessionId = activeSession.id;
+    // Include text typed in the composer as the newest queued message
+    if (draft.trim() || attachedImages.length > 0) {
+      await handleSend();
+    }
+    const readQueue = () =>
+      usePumpStore.getState().sessions.find((s) => s.id === sessionId)
+        ?.queuedPrompts ?? [];
+    if (readQueue().length === 0) return;
+    // One atomic daemon action: merge everything, then interrupt and send it
+    await updateQueuedPrompt(sessionId, "merge_and_send", "all");
+    requestAnimationFrame(() => {
+      endRef.current?.scrollIntoView({ behavior: "smooth" });
+    });
+  };
+
+  // Insert dictated text at the caret, preserving any edits the user makes while
+  // still recording. Interim results replace the previous interim slice.
   const insertDictatedText = useCallback(
     (rawText: string, mode: "final" | "interim") => {
-      const cleaned = rawText.trim();
-      if (!cleaned && mode === "final") {
-        // Clear any leftover interim slice
-        const range = interimRangeRef.current;
-        if (range) {
-          interimRangeRef.current = null;
-          setDraft((prev) => prev.slice(0, range.start) + prev.slice(range.start + range.length));
-        }
-        return;
-      }
-
-      setDraft((prev) => {
-        const range = interimRangeRef.current;
-        const replaceStart = range
-          ? Math.min(range.start, prev.length)
-          : Math.min(cursorRef.current.start, prev.length);
-        const replaceEnd = range
-          ? Math.min(range.start + range.length, prev.length)
-          : Math.min(cursorRef.current.end, prev.length);
-
-        const before = prev.slice(0, replaceStart);
-        const after = prev.slice(replaceEnd);
-
-        const needsLeadingSpace =
-          cleaned.length > 0 && before.length > 0 && !/\s$/.test(before);
-        const needsTrailingSpace =
-          cleaned.length > 0 && after.length > 0 && !/^\s/.test(after);
-
-        const inserted =
-          (needsLeadingSpace ? " " : "") +
-          cleaned +
-          (needsTrailingSpace ? " " : "");
-
-        const nextValue = before + inserted + after;
-        const nextCaret = before.length + inserted.length;
-
-        cursorRef.current = { start: nextCaret, end: nextCaret };
-        if (mode === "interim") {
-          interimRangeRef.current =
-            inserted.length > 0
-              ? { start: before.length, length: inserted.length }
-              : null;
-        } else {
-          interimRangeRef.current = null;
-        }
-
-        requestAnimationFrame(() => {
-          const el = composerRef.current;
-          if (el && document.activeElement === el) {
-            programmaticSelectionRef.current = true;
-            el.selectionStart = nextCaret;
-            el.selectionEnd = nextCaret;
-          }
-        });
-
-        return nextValue;
-      });
+      composerRef.current?.dictate(rawText.trim(), mode === "final");
     },
     [],
   );
@@ -2455,6 +2783,7 @@ export const SessionCanvas: React.FC = memo(() => {
                 });
               }}
               onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
+              onQuoteReply={handleQuoteReply}
               onRequestRewind={
                 activeSessionId
                   ? (seq, role, text) => {
@@ -2463,13 +2792,34 @@ export const SessionCanvas: React.FC = memo(() => {
                     }
                   : undefined
               }
-              onEditLatestUserMessage={
+              onEditUserMessage={
                 activeSessionId
-                  ? (seq, newText) => {
-                      void rewindSession(activeSessionId, seq, {
-                        includeTarget: false,
-                        revertFiles: false,
-                        editedPrompt: newText,
+                  ? (seq, text) => {
+                      // Editing the latest message while the AI is still working on it
+                      // cancels that run: the edit replaces it anyway.
+                      const latestUser = [...items]
+                        .reverse()
+                        .find((it) => it.kind === "user");
+                      if (
+                        latestUser?.kind === "user" &&
+                        latestUser.seq === seq &&
+                        (activeSession?.status === "running" ||
+                          activeSession?.status === "waiting_input")
+                      ) {
+                        void abortSession(activeSessionId);
+                      }
+                      setEditingQueuedItemId(null);
+                      if (editingMessageSeq === null) {
+                        stashedComposerRef.current = {
+                          draft,
+                          images: attachedImages,
+                        };
+                      }
+                      setEditingMessageSeq(seq);
+                      setAttachedImages([]);
+                      loadDraftWithQuotes(text);
+                      requestAnimationFrame(() => {
+                        composerRef.current?.moveCaretToEnd();
                       });
                     }
                   : undefined
@@ -2496,11 +2846,33 @@ export const SessionCanvas: React.FC = memo(() => {
           onSubmit={(e) => void handleSend(e)}
           className="shrink-0 border-t bg-[#0d1117] p-3"
         >
-          {queuedItems.length > 0 && activeSession && (
+          {queuedItems.length > 0 && queuePanelVisible && activeSession && (
             <div className="mb-2 space-y-1.5">
               <div className="flex items-center justify-between px-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">
                 <span>Queued follow-ups ({queuedItems.length})</span>
-                <span className="normal-case tracking-normal text-slate-500">
+                <span className="flex items-center gap-2 normal-case tracking-normal text-slate-500">
+                  {queuedItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => void mergeAllQueued()}
+                      title="Combine all queued follow-ups into one message"
+                      className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/20"
+                    >
+                      <Merge className="h-3 w-3" />
+                      Merge all
+                    </button>
+                  )}
+                  {queuedItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => void mergeAllAndSend()}
+                      title="Merge and send now · Enter ×2"
+                      className="inline-flex items-center gap-1 rounded border border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+                    >
+                      <Play className="h-3 w-3 fill-current" />
+                      Merge all &amp; send
+                    </button>
+                  )}
                   Sends automatically when current turn finishes
                 </span>
               </div>
@@ -2532,7 +2904,19 @@ export const SessionCanvas: React.FC = memo(() => {
                                   <img
                                     src={img.dataUrl}
                                     alt={img.name}
-                                    className="block h-10 w-10 object-cover"
+                                    onClick={() =>
+                                      useImageViewerStore.getState().open(
+                                        (qItem.images ?? []).map((q, qi) => ({
+                                          id: `${qItem.id}:${qi}`,
+                                          name: q.name,
+                                          dataUrl: q.dataUrl,
+                                          path: q.savedPath,
+                                          caption: "Queued",
+                                        })),
+                                        imgIdx,
+                                      )
+                                    }
+                                    className="block h-10 w-10 cursor-zoom-in object-cover"
                                   />
                                 ) : (
                                   <span className="block px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
@@ -2545,7 +2929,7 @@ export const SessionCanvas: React.FC = memo(() => {
                         )}
                         {qItem.text && (
                           <span className="block line-clamp-2 whitespace-pre-wrap break-words leading-relaxed">
-                            {qItem.text}
+                            {parseQuotes(qItem.text).body || "(quoted reply)"}
                           </span>
                         )}
                       </div>
@@ -2570,13 +2954,13 @@ export const SessionCanvas: React.FC = memo(() => {
                         title="Send now (interrupts current worker)"
                         className="rounded p-1 text-emerald-400 transition hover:bg-emerald-500/15 hover:text-emerald-300"
                       >
-                        <Send className="h-3 w-3" />
+                        <Play className="h-3 w-3 fill-current" />
                       </button>
                       <button
                         type="button"
                         onClick={() => {
                           setEditingQueuedItemId(qItem.id);
-                          setDraft(qItem.text);
+                          loadDraftWithQuotes(qItem.text);
                           requestAnimationFrame(() => {
                             composerRef.current?.focus();
                           });
@@ -2608,6 +2992,24 @@ export const SessionCanvas: React.FC = memo(() => {
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {editingMessageSeq !== null && (
+            <div className="mb-1.5 flex items-center justify-between rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] text-cyan-200">
+              <span>
+                Editing message — sending replaces this message and everything after it
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingMessageSeq(null);
+                  restoreStashedComposer();
+                }}
+                className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+              >
+                Cancel
+              </button>
             </div>
           )}
 
@@ -2644,6 +3046,19 @@ export const SessionCanvas: React.FC = memo(() => {
             }}
             className="rounded-xl border bg-[#090b10] p-2.5 focus-within:border-cyan-500/60"
           >
+            {pendingQuotes.length > 0 && (
+              <div className="mb-2 space-y-1.5">
+                {pendingQuotes.map((q, i) => (
+                  <QuoteBox
+                    key={`${q.seq ?? "x"}-${i}`}
+                    quote={q}
+                    onRemove={() =>
+                      setPendingQuotes((prev) => prev.filter((_, j) => j !== i))
+                    }
+                  />
+                ))}
+              </div>
+            )}
             {attachedImages.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-2">
                 {attachedImages.map((img) => (
@@ -2655,7 +3070,18 @@ export const SessionCanvas: React.FC = memo(() => {
                     <img
                       src={img.dataUrl}
                       alt={img.name}
-                      className="h-16 w-16 object-cover"
+                      onClick={() =>
+                        useImageViewerStore.getState().open(
+                          attachedImages.map((a) => ({
+                            id: a.id,
+                            name: a.name,
+                            dataUrl: a.dataUrl,
+                            caption: "Attached",
+                          })),
+                          attachedImages.findIndex((a) => a.id === img.id),
+                        )
+                      }
+                      className="h-16 w-16 cursor-zoom-in object-cover"
                     />
                     <button
                       type="button"
@@ -2673,48 +3099,56 @@ export const SessionCanvas: React.FC = memo(() => {
                 ))}
               </div>
             )}
-            <textarea
+            <RichComposer
               ref={composerRef}
-              rows={1}
               value={draft}
-              onChange={(e) => {
-                // Any manual edit locks in existing text so live dictation never overwrites user edits
-                interimRangeRef.current = null;
-                setDraft(e.target.value);
-                cursorRef.current = {
-                  start: e.target.selectionStart ?? e.target.value.length,
-                  end: e.target.selectionEnd ?? e.target.value.length,
-                };
-              }}
-              onSelect={() => {
-                if (programmaticSelectionRef.current) {
-                  programmaticSelectionRef.current = false;
-                  return;
-                }
-                interimRangeRef.current = null;
-                syncCursorFromTextarea();
-              }}
-              onClick={() => {
-                interimRangeRef.current = null;
-                syncCursorFromTextarea();
-              }}
-              onKeyUp={syncCursorFromTextarea}
+              onChange={setDraft}
+              autoCorrect={autoCorrectSpelling}
               onPaste={handlePaste}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
               placeholder={
                 activeSession?.status === "running"
                   ? "Queue a follow-up message..."
                   : "Ask anything..."
               }
-              className="max-h-40 w-full resize-none overflow-y-auto bg-transparent text-sm leading-6 text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && e.ctrlKey && queuedItems.length > 0) {
+                  // Ctrl+Enter with queued follow-ups: merge them all and send now
+                  e.preventDefault();
+                  void mergeAllAndSend();
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  const composerEmpty =
+                    !draft.trim() &&
+                    attachedImages.length === 0 &&
+                    editingQueuedItemId === null &&
+                    editingMessageSeq === null;
+                  if (composerEmpty && activeSession && queuedItems.length > 0) {
+                    const now = Date.now();
+                    if (now - lastQueuedAtRef.current < QUICK_SEND_WINDOW_MS) {
+                      // Just queued a message: Enter again interrupts and sends it
+                      // together with everything else that is queued
+                      lastQueuedAtRef.current = 0;
+                      lastEmptyEnterAtRef.current = 0;
+                      void mergeAllAndSend();
+                      return;
+                    }
+                    if (now - lastEmptyEnterAtRef.current < DOUBLE_ENTER_WINDOW_MS) {
+                      // Queued for a while: double Enter merges everything and sends
+                      lastEmptyEnterAtRef.current = 0;
+                      void mergeAllAndSend();
+                      return;
+                    }
+                    lastEmptyEnterAtRef.current = now;
+                    return;
+                  }
+                  void handleSend();
+                }
+              }}
             />
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="mt-2 grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-t pt-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                 <ComposerModelOverridePicker
                   value={selectedModelId}
                   catalog={modelCatalog}
@@ -2734,7 +3168,26 @@ export const SessionCanvas: React.FC = memo(() => {
                 />
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center justify-center gap-0.5">
+                {MARKDOWN_TOOLS.map(({ format, label, Icon }) => (
+                  <button
+                    key={format}
+                    type="button"
+                    tabIndex={-1}
+                    title={label}
+                    aria-label={label}
+                    onMouseDown={(ev) => ev.preventDefault()}
+                    onClick={() => {
+                      composerRef.current?.applyFormat(format);
+                    }}
+                    className="rounded p-1 text-slate-600 transition hover:bg-slate-800/70 hover:text-slate-300"
+                  >
+                    <Icon className="h-3 w-3" />
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
                 {audioHint && (
                   <span className="max-w-xs truncate text-[11px] text-amber-300" title={audioHint}>
                     {audioHint}
@@ -2778,7 +3231,16 @@ export const SessionCanvas: React.FC = memo(() => {
                   )}
                   {transcribing ? "Transcribing..." : recording ? "Stop" : ""}
                 </button>
-                {editingQueuedItemId ? (
+                {editingMessageSeq !== null ? (
+                  <button
+                    type="submit"
+                    disabled={!draft.trim()}
+                    title="Send edited message"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-emerald-600 text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-40"
+                  >
+                    <ChevronsUp className="h-4 w-4" />
+                  </button>
+                ) : editingQueuedItemId ? (
                   <button
                     type="submit"
                     disabled={!draft.trim() && attachedImages.length === 0}
@@ -2794,10 +3256,11 @@ export const SessionCanvas: React.FC = memo(() => {
                       <button
                         type="submit"
                         title="Queue follow-up message"
-                        className="inline-flex items-center gap-1 rounded-md border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                        aria-label="Queue follow-up message"
+                        style={{ backgroundColor: "#6b7280", color: "#ffffff" }}
+                        className="flex h-8 w-8 items-center justify-center rounded-full shadow-sm transition hover:brightness-110"
                       >
-                        <Send className="h-3 w-3" />
-                        Queue
+                        <Play className="h-3.5 w-3.5 fill-current" />
                       </button>
                     )}
                     <button
@@ -2829,9 +3292,7 @@ export const SessionCanvas: React.FC = memo(() => {
       {rewindTarget && activeSessionId && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !rewinding) setRewindTarget(null);
-          }}
+          {...rewindBackdrop}
         >
           <div className="w-full max-w-md rounded-xl border border-slate-700/80 bg-[#0d1117] shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">

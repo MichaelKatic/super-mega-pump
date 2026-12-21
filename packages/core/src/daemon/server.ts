@@ -11,6 +11,7 @@ import {
   type RpcErrorEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
+  Session,
 } from "@pump/shared";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
@@ -46,6 +47,13 @@ import {
   selectProjectLogo,
 } from "../projects/projectLogoScanner.js";
 import {
+  SessionTitler,
+  defaultTitleFromMessages,
+} from "../sessions/sessionTitler.js";
+import { installProviderCli } from "../providers/cliInstaller.js";
+import { collectProjectMedia } from "../projects/projectMedia.js";
+import {
+  collectAllFileActivity,
   getCachedOrCollectProjectOverview,
   prewarmAllProjectOverviews,
 } from "../projects/projectOverview.js";
@@ -184,9 +192,13 @@ export async function startPumpDaemon(options?: {
     autoResumeOnBoot: getAutoResume(),
   });
 
-  const collector = new MultiToolCollector(store, (session) =>
-    broadcast({ event: "session.updated", data: session }),
-  );
+  const emitSessionUpdated = (session: Session) =>
+    broadcast({ event: "session.updated", data: session });
+  const titler = new SessionTitler(store, emitSessionUpdated);
+  runner.onTurnCompleted = (sessionId) => titler.onTurnCompleted(sessionId);
+
+  const collector = new MultiToolCollector(store, emitSessionUpdated);
+  collector.onSessionImported = (session) => titler.onImported(session);
 
   const server = http.createServer((req, res) => {
     if (req.url === "/health") {
@@ -318,6 +330,20 @@ export async function startPumpDaemon(options?: {
         )) as DaemonMethodMap[M]["result"];
       }
 
+      case "projects.getMedia": {
+        const p = params as DaemonMethodMap["projects.getMedia"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return collectProjectMedia(store, project) as DaemonMethodMap[M]["result"];
+      }
+
+      case "projects.listFileActivity": {
+        const p = params as DaemonMethodMap["projects.listFileActivity"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return collectAllFileActivity(store, project) as DaemonMethodMap[M]["result"];
+      }
+
       case "projects.recordFileActivity": {
         const p = params as DaemonMethodMap["projects.recordFileActivity"]["params"];
         store.recordProjectFileActivity(p.projectId, p.relativePath, p.action);
@@ -430,6 +456,36 @@ export async function startPumpDaemon(options?: {
         });
         broadcast({ event: "session.updated", data: updated });
         return updated as DaemonMethodMap[M]["result"];
+      }
+
+      case "sessions.resetTitle": {
+        const p = params as DaemonMethodMap["sessions.resetTitle"]["params"];
+        const session = store.getSession(p.sessionId);
+        if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+        const msgs: Array<{ role: "user" | "assistant"; text: string }> = [];
+        for (const ev of store.getEvents(session.id)) {
+          if (ev.type === "user_message" && typeof ev.payload.text === "string") {
+            msgs.push({ role: "user", text: ev.payload.text });
+          }
+        }
+        const updated = store.updateSession(session.id, {
+          title: defaultTitleFromMessages(msgs),
+          titleCustom: false,
+          updatedAt: session.updatedAt,
+        });
+        // Imported chats get their tool's own title back, if it has one
+        if (session.source !== "pump") collector.syncClientMetadata(session.projectId);
+        const final = store.getSession(session.id) ?? updated;
+        broadcast({ event: "session.updated", data: final });
+        return final as DaemonMethodMap[M]["result"];
+      }
+
+      case "settings.getChatNaming":
+        return titler.getSettings() as DaemonMethodMap[M]["result"];
+
+      case "settings.setChatNaming": {
+        const p = params as DaemonMethodMap["settings.setChatNaming"]["params"];
+        return titler.setSettings(p) as DaemonMethodMap[M]["result"];
       }
 
       case "sessions.move": {
@@ -868,6 +924,18 @@ export async function startPumpDaemon(options?: {
         return modelRouter.listPlans(cliStatuses) as DaemonMethodMap[M]["result"];
       }
 
+      case "providers.installCli": {
+        const p = params as DaemonMethodMap["providers.installCli"]["params"];
+        return (await installProviderCli(p.provider)) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.refreshPlans": {
+        const cliStatuses = await runner.checkProviders();
+        return (await modelRouter.refreshPlanUsage(
+          cliStatuses,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
       case "models.updatePlan": {
         const p = params as DaemonMethodMap["models.updatePlan"]["params"];
         const cliStatuses = await runner.checkProviders();
@@ -993,10 +1061,20 @@ export async function startPumpDaemon(options?: {
         const entries = dirents.map((d) => {
           const full = path.join(target, d.name);
           const relPath = path.relative(root, full).replaceAll("\\", "/");
+          // Symlinks / junctions (e.g. pnpm's node_modules) report as neither
+          // file nor directory: follow them to find out what they point to.
+          let isDir = d.isDirectory();
+          if (!isDir && d.isSymbolicLink()) {
+            try {
+              isDir = fs.statSync(full).isDirectory();
+            } catch {
+              isDir = false;
+            }
+          }
           return {
             name: d.name,
             relativePath: relPath,
-            kind: d.isDirectory() ? ("directory" as const) : ("file" as const),
+            kind: isDir ? ("directory" as const) : ("file" as const),
           };
         });
         entries.sort((a, b) => {

@@ -85,6 +85,17 @@ export {
   ModelRoutingManager,
 } from "./models/modelRouter.js";
 export {
+  combineUsage,
+  describeClaudePlan,
+  describeCodexPlan,
+  fetchClaudeUsage,
+  findLastCodexRateLimits,
+  parseClaudeUsage,
+  parseCodexRateLimits,
+  readCodexUsage,
+  type ProviderUsageResult,
+} from "./models/planUsage.js";
+export {
   AiNotesManager,
   MASTER_NOTES_FILENAME,
   discoverProjectInstructionFiles,

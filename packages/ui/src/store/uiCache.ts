@@ -174,6 +174,13 @@ export function scheduleUiCacheSave(
   if (pendingTimer !== null) clearTimeout(pendingTimer);
   pendingTimer = setTimeout(() => {
     pendingTimer = null;
-    saveUiCacheNow(getSnapshot());
+    // Serializing the snapshot is synchronous: do it when the UI is idle
+    const ric = (
+      window as unknown as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void;
+      }
+    ).requestIdleCallback;
+    if (ric) ric(() => saveUiCacheNow(getSnapshot()), { timeout: 2000 });
+    else saveUiCacheNow(getSnapshot());
   }, delayMs);
 }

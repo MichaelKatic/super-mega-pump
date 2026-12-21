@@ -10,7 +10,8 @@ import {
   Square,
   Users,
 } from "lucide-react";
-import type { OriginTool } from "@pump/shared";
+import { SMP_VERSION, type OriginTool } from "@pump/shared";
+import { ChangelogModal } from "./ChangelogModal.js";
 import smpLogo from "../assets/logo-smp.png";
 import { usePumpStore } from "../store/usePumpStore.js";
 
@@ -57,6 +58,7 @@ export const TopToolbar: React.FC = memo(() => {
     })),
   );
 
+  const [changelogOpen, setChangelogOpen] = useState(false);
   const [originToast, setOriginToast] = useState<{
     ok: boolean;
     text: string;
@@ -157,9 +159,6 @@ export const TopToolbar: React.FC = memo(() => {
           draggable={false}
           className="h-[19px] w-auto select-none object-contain drop-shadow-[0_0_6px_rgba(168,85,247,0.35)]"
         />
-        <span className="text-xs font-semibold tracking-tight text-slate-100">
-          Super Mega Pump
-        </span>
         {daemonStatus && (
           <span
             title={`Local daemon PID ${daemonStatus.pid} on port ${daemonStatus.port}`}
@@ -169,6 +168,15 @@ export const TopToolbar: React.FC = memo(() => {
             Offline Ready
           </span>
         )}
+        <button
+          type="button"
+          onClick={() => setChangelogOpen(true)}
+          title="View changelog"
+          className="app-no-drag inline-flex shrink-0 items-center rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-violet-300 transition hover:bg-violet-500/20"
+        >
+          v{SMP_VERSION}
+        </button>
+        {changelogOpen && <ChangelogModal onClose={() => setChangelogOpen(false)} />}
         {relaunchStatus.needed && (
           <button
             type="button"

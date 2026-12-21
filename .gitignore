@@ -13,3 +13,6 @@ out/
 .env.*
 SuperMegaPump.exe
 SuperMegaPump.command
+
+# transcription benchmark fixtures (audio, venv, model downloads)
+.transcription-fixtures/

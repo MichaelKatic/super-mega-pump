@@ -32,6 +32,7 @@ import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 import { useThemeStore } from "../store/useThemeStore.js";
 import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { OriginIcon } from "./OriginIcon.js";
+import { ProjectLogoImage } from "./ProjectLogoImage.js";
 import { SmpBrandText } from "./SettingsModal.js";
 
 const HISTORY_LIMIT_OPTIONS = [1, 3, 5, 10, 25, 50, 100, 250] as const;
@@ -39,12 +40,8 @@ const HISTORY_LIMIT_OPTIONS = [1, 3, 5, 10, 25, 50, 100, 250] as const;
 function StatusBadge({ status }: { status: SessionStatus }) {
   switch (status) {
     case "running":
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
-          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-          running
-        </span>
-      );
+      // Shown by the animated icon instead
+      return null;
     case "waiting_input":
       return (
         <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
@@ -86,7 +83,6 @@ function sortSessionsForFolder(list: Session[]): Session[] {
 export const Sidebar: React.FC = memo(() => {
   const {
     transport,
-    daemonStatus,
     loadingProjects,
     projects,
     folders,
@@ -104,6 +100,7 @@ export const Sidebar: React.FC = memo(() => {
     createSession,
     toggleStarSession,
     renameSession,
+    resetSessionTitle,
     deleteSession,
     moveAndReorderSession,
     createFolder,
@@ -117,7 +114,6 @@ export const Sidebar: React.FC = memo(() => {
   } = usePumpStore(
     useShallow((s) => ({
       transport: s.transport,
-      daemonStatus: s.daemonStatus,
       loadingProjects: s.loadingProjects,
       projects: s.projects,
       folders: s.folders,
@@ -135,6 +131,7 @@ export const Sidebar: React.FC = memo(() => {
       createSession: s.createSession,
       toggleStarSession: s.toggleStarSession,
       renameSession: s.renameSession,
+      resetSessionTitle: s.resetSessionTitle,
       deleteSession: s.deleteSession,
       moveAndReorderSession: s.moveAndReorderSession,
       createFolder: s.createFolder,
@@ -158,6 +155,8 @@ export const Sidebar: React.FC = memo(() => {
 
   const {
     showProjectLogos,
+    monochromeLogos,
+    invertedLogosByProject,
     logosByProject,
     openWorkspaceSettings,
     loadAllLogos,
@@ -165,6 +164,8 @@ export const Sidebar: React.FC = memo(() => {
   } = useWorkspaceSettingsStore(
     useShallow((s) => ({
       showProjectLogos: s.showProjectLogos,
+      monochromeLogos: s.monochromeLogos,
+      invertedLogosByProject: s.invertedLogosByProject,
       logosByProject: s.logosByProject,
       openWorkspaceSettings: s.openWorkspaceSettings,
       loadAllLogos: s.loadAllLogos,
@@ -286,8 +287,10 @@ export const Sidebar: React.FC = memo(() => {
     expandedProjects[projectId] ?? projectId === activeProjectId;
 
   // Folder/session actions operate on the active project, so switch first.
+  // Switching projects also refreshes git status, runners and notes, which can be
+  // slow. Don't make a chat click wait for any of that: kick it off and go on.
   const ensureProjectActive = async (projectId: string) => {
-    if (projectId !== activeProjectId) await selectProject(projectId);
+    if (projectId !== activeProjectId) void selectProject(projectId);
   };
 
   const handleProjectClick = async (projectId: string) => {
@@ -544,7 +547,7 @@ export const Sidebar: React.FC = memo(() => {
             await selectSession(session.id, { pin: true });
           })();
         }}
-        className={`group flex cursor-pointer items-start justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
+        className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
           isDropTarget
             ? "border-t-2 border-cyan-400 bg-slate-800/60"
             : active
@@ -552,7 +555,11 @@ export const Sidebar: React.FC = memo(() => {
               : "text-slate-400 hover:bg-slate-800/40 hover:text-slate-200"
         }`}
       >
-        <div className={`min-w-0 flex-1 ${isRevertedBranch ? "opacity-55" : ""}`}>
+        <div
+          className={`min-w-0 flex-1 ${
+            isRevertedBranch ? "opacity-55" : ""
+          } ${isRenaming ? "" : "group-hover:pr-[66px]"}`}
+        >
           <div className="flex items-center gap-1.5">
             {options?.isSideChat &&
               (isRevertedBranch ? (
@@ -563,8 +570,9 @@ export const Sidebar: React.FC = memo(() => {
             <OriginIcon
               origin={session.originTool}
               working={session.status === "running"}
+              unread={!active && Boolean(unreadSessionIds[session.id])}
             />
-            {isRenaming ? (
+            {isRenaming && (
               <input
                 autoFocus
                 value={renamingSessionTitle}
@@ -583,7 +591,24 @@ export const Sidebar: React.FC = memo(() => {
                 }}
                 className="min-w-0 flex-1 rounded border border-cyan-500/60 bg-[#090b10] px-1.5 py-0.5 text-xs font-medium text-white outline-none"
               />
-            ) : (
+            )}
+            {isRenaming && session.titleCustom && (
+              <button
+                type="button"
+                // Keep focus in the input so the blur-to-save doesn't fire first
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRenamingSessionId(null);
+                  void resetSessionTitle(session.id);
+                }}
+                title="Clear: go back to the default name"
+                className="shrink-0 rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-cyan-300"
+              >
+                <RotateCcw className="h-3 w-3" />
+              </button>
+            )}
+            {!isRenaming && (
               <span
                 className={`truncate text-xs font-medium ${
                   isRevertedBranch ? "italic text-slate-500" : ""
@@ -595,11 +620,15 @@ export const Sidebar: React.FC = memo(() => {
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
             <StatusBadge status={session.status} />
+            {session.starred && (
+              <Star className="h-2.5 w-2.5 shrink-0 text-amber-400" fill="currentColor" />
+            )}
             {acc && <span className="truncate">{acc.label}</span>}
           </div>
         </div>
 
-        <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+        {!isRenaming && (
+        <div className="absolute right-1.5 top-1.5 hidden items-center gap-0.5 group-hover:flex">
           <button
             type="button"
             onClick={(e) => {
@@ -608,7 +637,7 @@ export const Sidebar: React.FC = memo(() => {
               setRenamingSessionTitle(session.title);
             }}
             title="Rename conversation"
-            className="rounded p-0.5 text-slate-600 opacity-0 transition hover:text-cyan-300 group-hover:opacity-100"
+            className="rounded p-0.5 text-slate-500 transition hover:text-cyan-300"
           >
             <Pencil className="h-3 w-3" />
           </button>
@@ -622,7 +651,7 @@ export const Sidebar: React.FC = memo(() => {
             className={`rounded p-0.5 transition ${
               session.starred
                 ? "text-amber-400"
-                : "text-slate-600 opacity-0 hover:text-amber-300 group-hover:opacity-100"
+                : "text-slate-500 hover:text-amber-300"
             }`}
           >
             <Star
@@ -637,11 +666,12 @@ export const Sidebar: React.FC = memo(() => {
               void deleteSession(session.id);
             }}
             title="Remove conversation from Super Mega Pump"
-            className="rounded p-0.5 text-slate-600 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+            className="rounded p-0.5 text-slate-500 transition hover:text-rose-400"
           >
             <Trash2 className="h-3 w-3" />
           </button>
         </div>
+        )}
       </div>
     );
 
@@ -830,17 +860,7 @@ export const Sidebar: React.FC = memo(() => {
       <div className="flex items-center justify-between border-b px-3.5 py-3">
         <div>
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-violet-500 to-cyan-500 text-xs font-bold text-white">
-              SM
-            </span>
             <SmpBrandText className="text-sm" />
-          </div>
-          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            <span>Offline Ready</span>
-            {daemonStatus && (
-              <span className="text-slate-500">· pid {daemonStatus.pid}</span>
-            )}
           </div>
         </div>
         <div className="flex items-center gap-1.5" data-report-ignore="">
@@ -849,7 +869,7 @@ export const Sidebar: React.FC = memo(() => {
             onClick={() => openIssueModal({ tab: "report", highlight: null })}
             title="Report an issue"
             aria-label="Report an issue"
-            className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#131922] px-1.5 py-1 text-slate-300 transition hover:border-rose-500/60 hover:text-white"
+            className="inline-flex h-8 min-w-8 items-center justify-center gap-1 rounded-md border border-transparent px-1.5 text-slate-300 transition hover:border-rose-500/60 hover:text-white"
           >
             <span className="smp-issue-dot inline-flex h-4 w-4 items-center justify-center rounded-full bg-rose-600 text-[11px] font-bold leading-none text-white">
               !
@@ -865,7 +885,7 @@ export const Sidebar: React.FC = memo(() => {
             onClick={() => openSettingsModal("display")}
             title="Settings & Info"
             aria-label="Settings & Info"
-            className="rounded-md border border-slate-800 bg-[#131922] p-1.5 text-slate-300 transition hover:border-cyan-500/60 hover:text-white"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-transparent text-slate-300 transition hover:border-cyan-500/60 hover:text-white"
           >
             <Settings className="h-4 w-4" />
           </button>
@@ -1338,9 +1358,10 @@ export const Sidebar: React.FC = memo(() => {
                         >
                           {showProjectLogos &&
                           logosByProject[project.id]?.selectedLogoDataUrl ? (
-                            <img
+                            <ProjectLogoImage
                               src={logosByProject[project.id]!.selectedLogoDataUrl!}
-                              alt=""
+                              mono={monochromeLogos}
+                              invert={!!invertedLogosByProject[project.id]}
                               className="h-4 w-4 shrink-0 rounded-sm object-contain"
                             />
                           ) : (

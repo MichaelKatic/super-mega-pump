@@ -1,5 +1,37 @@
-import React, { memo, useMemo, useState } from "react";
+import React, { memo, useContext, useEffect, useMemo, useState } from "react";
+import { imageRefFromSrc, markdownImageId } from "../lib/chatImages.js";
+import { resolveImageSrc } from "../lib/imageSource.js";
+import { useImageViewerStore } from "../store/useImageViewerStore.js";
 import { Check, Copy } from "lucide-react";
+import { HighlightedCode } from "./HighlightedCode.js";
+
+export const ImageIdPrefixContext = React.createContext<string>("");
+
+const MarkdownImage: React.FC<{ alt: string; src: string }> = memo(({ alt, src }) => {
+  const prefix = useContext(ImageIdPrefixContext);
+  const ref = useMemo(() => imageRefFromSrc(src), [src]);
+  const [resolved, setResolved] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void resolveImageSrc(ref).then((s) => {
+      if (!cancelled) setResolved(s);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ref]);
+  if (!resolved) {
+    return <span className="font-mono text-[11px] text-slate-400">[image: {alt || src}]</span>;
+  }
+  return (
+    <img
+      src={resolved}
+      alt={alt}
+      onClick={() => useImageViewerStore.getState().openChat(markdownImageId(prefix, src))}
+      className="my-1 block max-h-64 max-w-full cursor-zoom-in rounded-lg border border-slate-700/80 object-contain"
+    />
+  );
+});
 
 const CodeBlock: React.FC<{ lang: string; code: string }> = memo(({ lang, code }) => {
   const [copied, setCopied] = useState(false);
@@ -33,15 +65,15 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = memo(({ lang, code }
           )}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-slate-200">
-        <code>{code}</code>
+      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed smp-syn-plain">
+        <HighlightedCode code={code} lang={lang} />
       </pre>
     </div>
   );
 });
 
 const INLINE_TOKEN_SOURCE =
-  "(`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|_[^_\\n]+?_|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:)[^)\\s]+\\))";
+  "(!\\[[^\\]\\n]*\\]\\([^)\\s]+\\)|`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|_[^_\\n]+?_|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:)[^)\\s]+\\))";
 
 function renderInline(
   text: string,
@@ -64,7 +96,12 @@ function renderInline(
     const token = match[0];
     const key = `${keyPrefix}-${tokIdx++}`;
 
-    if (token.startsWith("`") && token.endsWith("`")) {
+    if (token.startsWith("![")) {
+      const close = token.indexOf("](");
+      const alt = token.slice(2, close);
+      const src = token.slice(close + 2, -1);
+      nodes.push(<MarkdownImage key={key} alt={alt} src={src} />);
+    } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
         <code
           key={key}
@@ -127,6 +164,27 @@ function renderInline(
     nodes.push(text.slice(lastIdx));
   }
   return nodes;
+}
+
+/** Wraps `question` inside plain-text nodes so it stands out in the message. */
+function emphasizeQuestion(
+  nodes: React.ReactNode[],
+  question: string | undefined,
+  keyPrefix: string,
+): React.ReactNode[] {
+  if (!question) return nodes;
+  return nodes.flatMap((node, i): React.ReactNode[] => {
+    if (typeof node !== "string") return [node];
+    const at = node.indexOf(question);
+    if (at < 0) return [node];
+    return [
+      node.slice(0, at),
+      <span key={`${keyPrefix}-q${i}`} className="smp-question">
+        {question}
+      </span>,
+      node.slice(at + question.length),
+    ];
+  });
 }
 
 type BlockNode =
@@ -278,10 +336,15 @@ function parseMarkdownBlocks(raw: string): BlockNode[] {
 export const MarkdownMessage: React.FC<{
   text: string;
   className?: string;
-}> = memo(({ text, className = "" }) => {
+  /** A sentence in the text to visually emphasize (e.g. the question being asked). */
+  emphasizeText?: string;
+  /** Unique id of the message, used to link inline images to the viewer. */
+  imageIdPrefix?: string;
+}> = memo(({ text, className = "", emphasizeText, imageIdPrefix = "" }) => {
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
 
   return (
+    <ImageIdPrefixContext.Provider value={imageIdPrefix}>
     <div className={`space-y-2 text-sm leading-relaxed text-slate-200 ${className}`}>
       {blocks.map((block, idx) => {
         const key = `b-${idx}`;
@@ -379,7 +442,11 @@ export const MarkdownMessage: React.FC<{
                 {block.lines.map((l, li) => (
                   <React.Fragment key={`${key}-${li}`}>
                     {li > 0 && <br />}
-                    {renderInline(l, `${key}-${li}`)}
+                    {emphasizeQuestion(
+                      renderInline(l, `${key}-${li}`),
+                      emphasizeText,
+                      `${key}-${li}`,
+                    )}
                   </React.Fragment>
                 ))}
               </p>
@@ -387,5 +454,6 @@ export const MarkdownMessage: React.FC<{
         }
       })}
     </div>
+    </ImageIdPrefixContext.Provider>
   );
 });

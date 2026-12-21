@@ -1,4 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -11,8 +17,11 @@ import {
   X,
 } from "lucide-react";
 import type { ModelCatalogEntry, ProviderId } from "@pump/shared";
+import { openLinkWithMode } from "../store/useLinkPrefsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { ProviderBrandIcon } from "./OriginIcon.js";
+import { PlanUsageSection } from "./PlanUsageSection.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 const COMMON_TASK_PRESETS = [
   { label: "Deep Architecture & Debugging", presetType: "debugging" },
@@ -35,6 +44,40 @@ const ModelCascadeDropdown: React.FC<{
 
   const selected = catalog.find((m) => m.id === value) ?? catalog[0];
 
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [menuStyle, setMenuStyle] = useState<React.CSSProperties>({});
+
+  // Position the menu with `fixed` so it escapes clipping ancestors, and flip
+  // upward / cap its height when there isn't enough room below the trigger.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const update = () => {
+      const rect = buttonRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const margin = 8;
+      const spaceBelow = window.innerHeight - rect.bottom - margin;
+      const spaceAbove = rect.top - margin;
+      const openUp = spaceBelow < 260 && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(160, openUp ? spaceAbove : spaceBelow);
+      const left = Math.max(
+        margin,
+        Math.min(rect.left, window.innerWidth - 256 - margin),
+      );
+      setMenuStyle(
+        openUp
+          ? { left, bottom: window.innerHeight - rect.top + 4, maxHeight }
+          : { left, top: rect.bottom + 4, maxHeight },
+      );
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [open, expandedProvider]);
+
   const grouped = useMemo(() => {
     const map = new Map<
       ProviderId,
@@ -54,6 +97,7 @@ const ModelCascadeDropdown: React.FC<{
   return (
     <div className="relative">
       <button
+        ref={buttonRef}
         type="button"
         onClick={() => {
           setOpen((v) => !v);
@@ -70,7 +114,12 @@ const ModelCascadeDropdown: React.FC<{
       </button>
 
       {open && (
-        <div className="absolute left-0 z-40 mt-1 w-64 rounded-lg border bg-[#0d1117] p-1.5 shadow-2xl">
+        <>
+          <div className="fixed inset-0 z-[60]" onClick={() => setOpen(false)} />
+          <div
+            style={menuStyle}
+            className="fixed z-[61] w-64 overflow-y-auto rounded-lg border bg-[#0d1117] p-1.5 shadow-2xl"
+          >
           {grouped.map(([provId, group]) => {
             const isExpanded = expandedProvider === provId;
             return (
@@ -119,7 +168,8 @@ const ModelCascadeDropdown: React.FC<{
               </div>
             );
           })}
-        </div>
+          </div>
+        </>
       )}
     </div>
   );
@@ -136,14 +186,12 @@ export const ModelRoutingModal: React.FC = () => {
     updateTaskModel,
     addTaskRule,
     removeTaskRule,
-    updateProviderPlan,
+    refreshPlanUsage,
+    planUsageRefreshing,
     previewCostEstimate,
   } = usePumpStore();
 
   const [draftModels, setDraftModels] = useState<Record<string, string>>({});
-  const [planDrafts, setPlanDrafts] = useState<
-    Record<string, { planName: string; monthlyCostUsd: number; utilizationPct: number }>
-  >({});
   const [newTaskLabel, setNewTaskLabel] = useState("");
   const [newTaskDesc, setNewTaskDesc] = useState("");
   const [newTaskPreset, setNewTaskPreset] = useState("");
@@ -153,20 +201,12 @@ export const ModelRoutingModal: React.FC = () => {
     setDraftModels({});
   }, [taskRules]);
 
+  // Pull live usage whenever the modal opens.
   useEffect(() => {
-    const next: Record<
-      string,
-      { planName: string; monthlyCostUsd: number; utilizationPct: number }
-    > = {};
-    for (const p of installedPlans) {
-      next[p.provider] = {
-        planName: p.planName,
-        monthlyCostUsd: p.monthlyCostUsd,
-        utilizationPct: p.utilizationPct,
-      };
-    }
-    setPlanDrafts(next);
-  }, [installedPlans]);
+    if (modelsModalOpen) void refreshPlanUsage();
+  }, [modelsModalOpen, refreshPlanUsage]);
+
+  const backdrop = useModalLayer(modelsModalOpen, closeModelsModal);
 
   if (!modelsModalOpen) return null;
 
@@ -211,7 +251,10 @@ export const ModelRoutingModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+    <div
+      {...backdrop}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+    >
       <div className="flex max-h-[90vh] w-full max-w-6xl flex-col rounded-xl border bg-[#0d1117] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b px-5 py-3.5">
@@ -440,117 +483,17 @@ export const ModelRoutingModal: React.FC = () => {
               )}
             </div>
 
-            {/* Installed AI Tools & Plan Pricing */}
-            <div className="rounded-lg border bg-[#090b10] p-3.5">
-              <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-slate-100">
-                <Cpu className="h-4 w-4 text-violet-400" />
-                Installed AI Tools & Subscription Plans
-              </div>
-
-              <div className="space-y-2.5">
-                {installedPlans.map((plan) => {
-                  const draft = planDrafts[plan.provider] ?? {
-                    planName: plan.planName,
-                    monthlyCostUsd: plan.monthlyCostUsd,
-                    utilizationPct: plan.utilizationPct,
-                  };
-                  const commitPlan = (next: {
-                    planName: string;
-                    monthlyCostUsd: number;
-                    utilizationPct: number;
-                  }) => {
-                    void updateProviderPlan({
-                      provider: plan.provider,
-                      ...next,
-                    });
-                  };
-                  return (
-                    <div
-                      key={plan.provider}
-                      className="rounded-md border bg-[#0d1117] p-2.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-medium text-slate-100">
-                          {plan.displayName}
-                        </span>
-                        <span
-                          className={`rounded-full px-1.5 py-0.5 text-[10px] ${
-                            plan.installed
-                              ? "bg-emerald-500/15 text-emerald-400"
-                              : "bg-slate-800 text-slate-400"
-                          }`}
-                        >
-                          {plan.installed
-                            ? plan.version || "Installed"
-                            : "Not detected"}
-                        </span>
-                      </div>
-
-                      <div className="mt-2 grid grid-cols-3 gap-1.5">
-                        <input
-                          type="text"
-                          value={draft.planName}
-                          onChange={(e) =>
-                            setPlanDrafts((prev) => ({
-                              ...prev,
-                              [plan.provider]: { ...draft, planName: e.target.value },
-                            }))
-                          }
-                          onBlur={() => commitPlan(draft)}
-                          title="Plan name"
-                          className="rounded border bg-[#090b10] px-2 py-1 text-[11px] text-slate-200"
-                        />
-                        <label className="flex items-center gap-1 rounded border bg-[#090b10] px-2 py-1 text-[11px] text-slate-400">
-                          <span>$</span>
-                          <input
-                            type="number"
-                            min={0}
-                            value={draft.monthlyCostUsd}
-                            onChange={(e) => {
-                              const next = {
-                                ...draft,
-                                monthlyCostUsd: Math.max(0, Number(e.target.value) || 0),
-                              };
-                              setPlanDrafts((prev) => ({
-                                ...prev,
-                                [plan.provider]: next,
-                              }));
-                            }}
-                            onBlur={() => commitPlan(draft)}
-                            className="w-full bg-transparent text-slate-100 focus:outline-none"
-                          />
-                          <span>/mo</span>
-                        </label>
-                        <label className="flex items-center gap-1 rounded border bg-[#090b10] px-2 py-1 text-[11px] text-slate-400">
-                          <input
-                            type="number"
-                            min={0}
-                            max={100}
-                            value={draft.utilizationPct}
-                            onChange={(e) => {
-                              const next = {
-                                ...draft,
-                                utilizationPct: Math.min(
-                                  100,
-                                  Math.max(0, Number(e.target.value) || 0),
-                                ),
-                              };
-                              setPlanDrafts((prev) => ({
-                                ...prev,
-                                [plan.provider]: next,
-                              }));
-                            }}
-                            onBlur={() => commitPlan(draft)}
-                            className="w-full bg-transparent text-slate-100 focus:outline-none"
-                          />
-                          <span>% used</span>
-                        </label>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <PlanUsageSection
+              plans={installedPlans}
+              refreshing={planUsageRefreshing}
+              onRefresh={() => void refreshPlanUsage()}
+              onInstall={(provider) => {
+                const t = usePumpStore.getState().transport;
+                if (!t) return Promise.reject(new Error("Not connected"));
+                return t.call("providers.installCli", { provider });
+              }}
+              onOpenUrl={(url) => void openLinkWithMode(url, "external")}
+            />
           </div>
         </div>
       </div>

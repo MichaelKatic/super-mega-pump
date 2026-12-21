@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   CostEstimateSummary,
   InstalledToolPlan,
@@ -9,6 +12,12 @@ import type {
   TaskModelRule,
 } from "@pump/shared";
 import type { PumpStore } from "../db/repositories.js";
+import {
+  combineUsage,
+  fetchClaudeUsage,
+  readCodexUsage,
+  type ProviderUsageResult,
+} from "./planUsage.js";
 
 export const MODEL_CATALOG: ModelCatalogEntry[] = [
   {
@@ -258,6 +267,24 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
   },
 ];
 
+/** The Antigravity desktop app (the `agy` CLI may not be installed alongside it). */
+export function detectAntigravityApp(): boolean {
+  const candidates: string[] = [];
+  const localAppData = process.env.LOCALAPPDATA;
+  if (process.platform === "win32") {
+    if (localAppData) {
+      candidates.push(path.join(localAppData, "Programs", "antigravity", "Antigravity.exe"));
+    }
+    candidates.push("C:/Program Files/Antigravity/Antigravity.exe");
+  } else if (process.platform === "darwin") {
+    candidates.push("/Applications/Antigravity.app");
+  } else {
+    candidates.push("/usr/bin/antigravity", "/opt/Antigravity/antigravity");
+  }
+  if (candidates.some((c) => fs.existsSync(c))) return true;
+  return fs.existsSync(path.join(os.homedir(), ".gemini", "antigravity"));
+}
+
 const DEFAULT_PLANS: Array<{
   provider: ProviderId;
   planName: string;
@@ -302,6 +329,11 @@ const DEFAULT_TASK_WEIGHTS: Record<string, number> = {
 };
 
 export class ModelRoutingManager {
+  private usageCache = new Map<
+    ProviderId,
+    ProviderUsageResult & { checkedAt: number }
+  >();
+
   constructor(private readonly store: PumpStore) {
     this.ensureSeeded();
   }
@@ -426,6 +458,9 @@ export class ModelRoutingManager {
       const p = saved.get(provider);
       return {
         provider,
+        ...(provider === "agy" && !(cli?.installed ?? false) && detectAntigravityApp()
+          ? { appInstalled: true }
+          : {}),
         displayName: cli?.displayName ?? displayName,
         installed: cli?.installed ?? provider === "ollama",
         executablePath: cli?.executablePath,
@@ -433,8 +468,90 @@ export class ModelRoutingManager {
         planName: p?.planName ?? "Free / Pay-as-you-go",
         monthlyCostUsd: p?.monthlyCostUsd ?? 0,
         utilizationPct: p?.utilizationPct ?? 0,
+        ...this.usageFields(provider, cli?.installed ?? provider === "ollama"),
       };
     });
+  }
+
+  private usageFields(
+    provider: ProviderId,
+    installed: boolean,
+  ): Partial<InstalledToolPlan> {
+    const u = this.usageCache.get(provider);
+    if (u) {
+      return {
+        planDetected: !!u.planName,
+        usageStatus: u.status,
+        usageNote: u.note,
+        usageLimits: u.limits,
+        usageCheckedAt: u.checkedAt,
+      };
+    }
+    if (provider === "agy" || provider === "ollama") {
+      return {
+        usageStatus: "unavailable",
+        usageNote: this.unavailableNote(provider, installed),
+        usageLimits: [],
+      };
+    }
+    return {};
+  }
+
+  private unavailableNote(provider: ProviderId, installed: boolean): string {
+    if (provider === "ollama") {
+      return "Runs locally, so there are no usage limits to track.";
+    }
+    return installed
+      ? "Antigravity does not expose usage or quota data to the CLI, so none is shown."
+      : "Antigravity CLI not detected.";
+  }
+
+  /**
+   * Re-queries each provider's local data for live plan usage, updates the
+   * detected plan name/price, and persists the combined % for cost estimates.
+   */
+  async refreshPlanUsage(
+    cliStatuses: ProviderCliStatus[],
+  ): Promise<InstalledToolPlan[]> {
+    this.ensureSeeded();
+    const installed = new Map(cliStatuses.map((s) => [s.provider, s.installed]));
+    const now = Date.now();
+    const results = new Map<ProviderId, ProviderUsageResult>();
+    const [claude] = await Promise.all([fetchClaudeUsage().catch(() => null)]);
+    if (claude) results.set("claude", claude);
+    try {
+      results.set("codex", readCodexUsage());
+    } catch {
+      // ignore
+    }
+    results.set("agy", {
+      status: "unavailable",
+      limits: [],
+      note: this.unavailableNote("agy", installed.get("agy") ?? false),
+    });
+    results.set("ollama", {
+      status: "unavailable",
+      limits: [],
+      note: this.unavailableNote("ollama", true),
+    });
+
+    const saved = new Map(
+      this.store.listProviderPlans().map((p) => [p.provider, p]),
+    );
+    for (const [provider, r] of results) {
+      this.usageCache.set(provider, { ...r, checkedAt: now });
+      const prev = saved.get(provider);
+      const detectedName = r.planName;
+      const live = r.status === "live";
+      if (!prev && !detectedName && !live) continue;
+      this.store.upsertProviderPlan({
+        provider,
+        planName: detectedName ?? prev?.planName ?? "Free / Pay-as-you-go",
+        monthlyCostUsd: r.monthlyCostUsd ?? prev?.monthlyCostUsd ?? 0,
+        utilizationPct: live ? combineUsage(r.limits) : prev?.utilizationPct ?? 0,
+      });
+    }
+    return this.listPlans(cliStatuses);
   }
 
   updatePlan(

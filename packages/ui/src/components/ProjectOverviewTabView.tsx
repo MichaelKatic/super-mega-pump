@@ -31,6 +31,7 @@ import { usePumpStore } from "../store/usePumpStore.js";
 import { useThemeStore } from "../store/useThemeStore.js";
 import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
+import { ProjectMediaSections } from "./ProjectMediaSections.js";
 import { RunnerIcon } from "./RunnerIcon.js";
 import { SmpBrandText } from "./SettingsModal.js";
 
@@ -673,6 +674,13 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                   )}
                 </div>
               </div>
+
+              <ProjectMediaSections
+                projectId={projectId}
+                onOpenFile={(relativePath) =>
+                  void openFileTab(projectId, relativePath, { pin: false })
+                }
+              />
 
               {/* SMP-Only: User-Submitted Issues Section (GitHub Issues) */}
               {project?.isSelfRepo && (

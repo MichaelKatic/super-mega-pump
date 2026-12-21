@@ -1,13 +1,15 @@
-import React, { memo } from "react";
+import React, { memo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   AlertCircle,
   AppWindow,
   Check,
+  Code2,
   ExternalLink,
   Globe,
   Info,
   Link2,
+  MessageSquare,
   Moon,
   Palette,
   Settings,
@@ -31,6 +33,16 @@ import {
   type ColorMode,
   type SettingsCategoryId,
 } from "../store/useThemeStore.js";
+import { HighlightedCode } from "./HighlightedCode.js";
+import { SAMPLE_CODE, SYNTAX_LANGUAGES } from "../lib/syntaxHighlight.js";
+import {
+  FOLLOW_APP_SYNTAX,
+  SYNTAX_THEMES,
+  resolveSyntaxTheme,
+} from "../lib/syntaxThemes.js";
+import { useChatPrefsStore } from "../store/useChatPrefsStore.js";
+import { autoCorrectAvailable } from "../lib/autoCorrect.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 /** Reusable branded "Super Mega Pump" wordmark with logo coloring:
  *  Super = yellow, Mega = orange, Pump = SMP prism gradient
@@ -38,9 +50,14 @@ import {
 export const SmpBrandText: React.FC<{ className?: string }> = memo(
   ({ className = "" }) => (
     <span className={`inline-flex items-baseline gap-1 font-bold tracking-tight ${className}`}>
-      <span className="text-yellow-400">Super</span>
-      <span className="text-orange-400">Mega</span>
-      <span className="bg-gradient-to-r from-cyan-400 via-violet-400 to-pink-400 bg-clip-text text-transparent">
+      <span style={{ color: "#facc15" }}>Super</span>
+      <span style={{ color: "#fb923c" }}>Mega</span>
+      <span
+        className="bg-clip-text text-transparent"
+        style={{
+          backgroundImage: "linear-gradient(to right, #22d3ee, #a78bfa, #f472b6)",
+        }}
+      >
         Pump
       </span>
     </span>
@@ -142,6 +159,8 @@ const CATEGORIES: Array<{
   icon: React.ReactNode;
 }> = [
   { id: "display", label: "Display", icon: <Palette className="h-4 w-4" /> },
+  { id: "chat", label: "Chat", icon: <MessageSquare className="h-4 w-4" /> },
+  { id: "code", label: "Code", icon: <Code2 className="h-4 w-4" /> },
   {
     id: "issues",
     label: "Issue Reporter",
@@ -183,9 +202,11 @@ export const SettingsModal: React.FC = memo(() => {
     category,
     mode,
     themeId,
+    syntaxThemeId,
     showSelectionReporter,
     setMode,
     setThemeId,
+    setSyntaxThemeId,
     setShowSelectionReporter,
     setCategory,
     close,
@@ -196,9 +217,11 @@ export const SettingsModal: React.FC = memo(() => {
       category: s.settingsCategory,
       mode: s.mode,
       themeId: s.themeId,
+      syntaxThemeId: s.syntaxThemeId,
       showSelectionReporter: s.showSelectionReporter,
       setMode: s.setMode,
       setThemeId: s.setThemeId,
+      setSyntaxThemeId: s.setSyntaxThemeId,
       setShowSelectionReporter: s.setShowSelectionReporter,
       setCategory: s.setSettingsCategory,
       close: s.closeSettingsModal,
@@ -206,8 +229,13 @@ export const SettingsModal: React.FC = memo(() => {
     })),
   );
 
+  const autoCorrectSpelling = useChatPrefsStore((s) => s.autoCorrectSpelling);
+  const setAutoCorrectSpelling = useChatPrefsStore((s) => s.setAutoCorrectSpelling);
   const defaultLinkMode = useLinkPrefsStore((s) => s.defaultLinkAction);
   const setDefaultLinkMode = useLinkPrefsStore((s) => s.setDefaultLinkAction);
+
+  const backdrop = useModalLayer(open, close);
+  const [previewLang, setPreviewLang] = useState<string>("typescript");
 
   if (!open) return null;
 
@@ -218,7 +246,7 @@ export const SettingsModal: React.FC = memo(() => {
     <div
       data-report-ignore=""
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={close}
+      {...backdrop}
     >
       <div
         className="flex h-[560px] max-h-[88vh] w-full max-w-3xl overflow-hidden rounded-2xl border bg-[#0d1117] shadow-2xl"
@@ -269,6 +297,8 @@ export const SettingsModal: React.FC = memo(() => {
               <p className="text-[11px] text-slate-400">
                 {category === "display" &&
                   "Customize appearance mode and color theme across Super Mega Pump"}
+                {category === "code" &&
+                  "Syntax highlighting theme for code in chat, files and diffs"}
                 {category === "issues" &&
                   "Configure highlight-to-report and GitHub Issues integration"}
                 {category === "links" &&
@@ -380,6 +410,120 @@ export const SettingsModal: React.FC = memo(() => {
                     })}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {category === "code" && (
+              <div className="space-y-6">
+                {/* Code syntax highlighting theme + live sample */}
+                <div>
+                  <h3 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    Code Syntax Highlighting
+                  </h3>
+                  <div className="mb-3 flex flex-wrap items-center gap-3">
+                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                      <span>Syntax theme</span>
+                      <select
+                        value={syntaxThemeId}
+                        onChange={(e) => setSyntaxThemeId(e.target.value)}
+                        className="rounded-md border border-slate-700 bg-[#090b10] px-2 py-1 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                      >
+                        <option value={FOLLOW_APP_SYNTAX}>
+                          Follow app theme ({resolveSyntaxTheme(FOLLOW_APP_SYNTAX, themeId).name})
+                        </option>
+                        {SYNTAX_THEMES.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                      <span>Sample language</span>
+                      <select
+                        value={previewLang}
+                        onChange={(e) => setPreviewLang(e.target.value)}
+                        className="rounded-md border border-slate-700 bg-[#090b10] px-2 py-1 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                      >
+                        {SYNTAX_LANGUAGES.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {SYNTAX_THEMES.map((t) => {
+                      const pal = mode === "light" ? t.light : t.dark;
+                      const selected =
+                        resolveSyntaxTheme(syntaxThemeId, themeId).id === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setSyntaxThemeId(t.id)}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition ${
+                            selected
+                              ? "border-cyan-500 bg-cyan-500/10"
+                              : "border-slate-800 bg-[#090b10] hover:border-slate-700"
+                          }`}
+                        >
+                          <span className="truncate font-medium text-slate-100">
+                            {t.name}
+                          </span>
+                          <span className="flex shrink-0 gap-0.5">
+                            {[pal.kw, pal.str, pal.fn, pal.typ, pal.num].map(
+                              (c, i) => (
+                                <span
+                                  key={i}
+                                  className="h-2.5 w-2.5 rounded-full"
+                                  style={{ backgroundColor: c }}
+                                />
+                              ),
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <pre className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-[#090b10] p-3 font-mono text-xs leading-relaxed">
+                    <HighlightedCode
+                      code={SAMPLE_CODE[previewLang] ?? ""}
+                      lang={previewLang}
+                    />
+                  </pre>
+                </div>
+              </div>
+            )}
+
+            {category === "chat" && (
+              <div className="space-y-4">
+                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-800 bg-[#090b10] p-4 transition hover:border-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={autoCorrectSpelling}
+                    onChange={(e) => setAutoCorrectSpelling(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-cyan-500"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      Auto-correct spelling errors
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      When you finish a word in the chat box, a misspelled word
+                      is replaced with the top dictionary suggestion. Press
+                      Ctrl+Z right after to undo a correction. Words in code,
+                      paths, ALL CAPS or camelCase are left alone. You can also
+                      toggle this by right-clicking a misspelled word.
+                    </p>
+                    {!autoCorrectAvailable() && (
+                      <p className="mt-1 text-[11px] text-amber-300">
+                        Spell checking is only available in the desktop app.
+                      </p>
+                    )}
+                  </div>
+                </label>
               </div>
             )}
 

@@ -90,36 +90,76 @@
   ],
   "versions": [
     {
-      "version": "1.0.0",
-      "title": "Initial public release — Themes, GitHub Issues & Starred Runs",
+      "version": "0.1.0",
+      "title": "First release — the complete Super Mega Pump platform",
       "since": "2026-12-18",
       "date": "2026-12-21",
       "lastCommit": "1607e04",
       "changes": [
         {
           "type": "feature",
-          "component": "themes-settings",
-          "text": "Added Settings & Info modal with color themes, light/dark mode previews, and version info."
-        },
-        {
-          "type": "feature",
-          "component": "issues",
-          "text": "Added GitHub-backed issue tracker with highlight-to-report and local AI issue summarization."
+          "component": "sidebar",
+          "text": "Project tree with custom groups, folders, search, an activity view, project logos, and a New Chat button on each project."
         },
         {
           "type": "feature",
           "component": "chat",
-          "text": "Added conversation rewind with per-message git checkpoints, inline edit, queued follow-ups with Send Now interrupt, and Brave mode."
+          "text": "Chat composer with streaming responses, queued follow-ups with Send Now interrupt, inline edit, per-message rewind with git checkpoints, voice input, image attachments, and Brave mode."
         },
         {
           "type": "feature",
-          "component": "run-terminal",
-          "text": "Added starred run operations pinned to the top of Run and surfaced on Project Dashboards."
+          "component": "chat",
+          "text": "Decision prompts and AI session titling so long-running agent work stays easy to follow and find."
         },
         {
           "type": "feature",
           "component": "tabs",
-          "text": "Added drag-and-drop tab reordering, split panes, embedded web tabs, and configurable link opening."
+          "text": "Workspace tabs with drag-and-drop reordering, split panes, scratch pads, embedded web tabs, and configurable link opening."
+        },
+        {
+          "type": "feature",
+          "component": "explorer",
+          "text": "File Explorer with lazy directory loading, file-type icons, syntax-highlighted preview and an in-app editor."
+        },
+        {
+          "type": "feature",
+          "component": "run-terminal",
+          "text": "Detected run shortcuts per project, starred runs, a live process log drawer, and an embedded terminal."
+        },
+        {
+          "type": "feature",
+          "component": "changes-pr",
+          "text": "Git diff viewer, staging, quick review panel, and pull request creation."
+        },
+        {
+          "type": "feature",
+          "component": "dashboard",
+          "text": "Project dashboards with overview stats, recent activity, project media, starred runs, and the SMP issues panel."
+        },
+        {
+          "type": "feature",
+          "component": "models-tools",
+          "text": "Model routing across providers, permission modes, CLI and MCP tool permissions, multi-account management, plan-usage display, and one-click CLI installers."
+        },
+        {
+          "type": "feature",
+          "component": "daemon",
+          "text": "Detached background daemon with a SQLite journal, external chat sync from Claude, Codex, Gemini and Antigravity, graceful drain and auto-resume, and relaunch-on-change."
+        },
+        {
+          "type": "feature",
+          "component": "themes-settings",
+          "text": "Settings & Info modal with color themes, light/dark mode, link preferences, version info, and an in-app changelog."
+        },
+        {
+          "type": "feature",
+          "component": "issues",
+          "text": "GitHub-backed issue tracker with highlight-to-report and local AI issue summarization."
+        },
+        {
+          "type": "feature",
+          "component": "installer",
+          "text": "Windows installer with desktop shortcuts and taskbar branding."
         }
       ]
     }

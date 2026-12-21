@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { CheckCircle2, Plus, Star, Terminal, Trash2, X, XCircle } from "lucide-react";
 import type { ProviderId } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 export const AccountsModal: React.FC = () => {
   const {
@@ -18,6 +19,10 @@ export const AccountsModal: React.FC = () => {
   const [provider, setProvider] = useState<ProviderId>("claude");
   const [label, setLabel] = useState("");
 
+  const backdrop = useModalLayer(accountsModalOpen, () =>
+    setAccountsModalOpen(false),
+  );
+
   if (!accountsModalOpen) return null;
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -28,7 +33,10 @@ export const AccountsModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      {...backdrop}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    >
       <div className="w-full max-w-2xl rounded-xl border bg-[#0d1117] shadow-2xl">
         <div className="flex items-center justify-between border-b px-5 py-3.5">
           <div>

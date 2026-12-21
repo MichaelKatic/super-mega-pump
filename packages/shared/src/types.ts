@@ -96,6 +96,24 @@ export interface QueuedPromptItem {
   createdAt: number;
 }
 
+/** Merge queued follow-ups into one item (texts joined by a blank line). */
+export function mergeQueuedItems(items: QueuedPromptItem[]): QueuedPromptItem[] {
+  if (items.length <= 1) return items;
+  const text = items
+    .map((i) => i.text.trim())
+    .filter(Boolean)
+    .join("\n\n");
+  const images = items.flatMap((i) => i.images ?? []);
+  return [
+    {
+      id: items[0]!.id,
+      createdAt: items[0]!.createdAt,
+      text,
+      ...(images.length > 0 ? { images } : {}),
+    },
+  ];
+}
+
 export interface Session {
   id: string;
   projectId: string;
@@ -341,15 +359,36 @@ export interface TaskModelRule {
   sortOrder: number;
 }
 
+export interface PlanUsageLimit {
+  id: string;
+  label: string;
+  /** Window/group, e.g. "5-hour", "Weekly". */
+  window: string;
+  usedPct: number;
+  /** Epoch ms when this limit resets, if known. */
+  resetsAt?: number;
+}
+
+export type PlanUsageStatus = "live" | "unavailable" | "error";
+
 export interface InstalledToolPlan {
   provider: ProviderId;
   displayName: string;
   installed: boolean;
+  /** The provider's desktop app is installed even though its CLI is not. */
+  appInstalled?: boolean;
   executablePath?: string;
   version?: string;
   planName: string;
   monthlyCostUsd: number;
+  /** Combined usage: the highest individual limit (the binding constraint). */
   utilizationPct: number;
+  /** True when the plan name came from the provider's local credentials. */
+  planDetected?: boolean;
+  usageStatus?: PlanUsageStatus;
+  usageNote?: string;
+  usageLimits?: PlanUsageLimit[];
+  usageCheckedAt?: number;
 }
 
 export interface TaskCostBreakdown {
@@ -441,6 +480,24 @@ export interface FsFileContent {
   size: number;
   isBinary: boolean;
   truncated: boolean;
+}
+
+export interface ProjectMediaImage {
+  id: string;
+  /** "user" = attached by you; "ai" = generated/written/embedded by the AI */
+  source: "user" | "ai";
+  name: string;
+  /** Absolute path on disk, when the image lives in a file */
+  path?: string;
+  dataUrl?: string;
+  url?: string;
+  sessionId: string;
+  sessionTitle: string;
+  createdAt: number;
+}
+
+export interface ProjectMediaResult {
+  images: ProjectMediaImage[];
 }
 
 export interface ProjectFileActivityStat {

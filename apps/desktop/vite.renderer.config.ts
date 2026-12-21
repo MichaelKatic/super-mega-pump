@@ -21,6 +21,8 @@ export default defineConfig({
   server: {
     port: 5197,
     strictPort: true,
+    // Errors are shown by src/devErrorToast.ts instead of the full-screen overlay
+    hmr: { overlay: false },
     fs: {
       allow: [path.resolve(__dirname, "../..")],
     },

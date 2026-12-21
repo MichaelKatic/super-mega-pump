@@ -1,4 +1,5 @@
-import React, { memo } from "react";
+import React, { memo, useState } from "react";
+import { createPortal } from "react-dom";
 import { ArrowRight, Check, Sparkles, X } from "lucide-react";
 
 export interface ExtractedDecisionOption {
@@ -12,6 +13,8 @@ export interface ExtractedDecisionOption {
 export interface ExtractedDecision {
   kind: "options" | "confirm";
   prompt?: string;
+  /** The final question sentence, used to emphasize it in the message text. */
+  question?: string;
   options: ExtractedDecisionOption[];
 }
 
@@ -20,6 +23,14 @@ const QUESTION_CUE_RE =
 
 const CONFIRM_CUE_RE =
   /(want\s+me\s+to|would\s+you\s+like\s+me\s+to|should\s+i|shall\s+i|do\s+you\s+want\s+me\s+to|ready\s+for\s+me\s+to)\b[^?\n]{3,160}\?\s*$/i;
+
+/** Last sentence of a line that ends with a question mark. */
+export function lastQuestionSentence(line: string): string | undefined {
+  const plain = stripMarkdown(line).trim();
+  if (!plain.endsWith("?")) return undefined;
+  const parts = plain.split(/(?<=[.!?])\s+/);
+  return (parts[parts.length - 1] ?? plain).trim() || undefined;
+}
 
 function stripMarkdown(s: string): string {
   return s
@@ -104,6 +115,7 @@ export function extractDecisionPrompt(rawText: string): ExtractedDecision | null
       return {
         kind: "options",
         prompt,
+        question: lastQuestionSentence(lastLine),
         options: parsedOptions.map((o) => ({
           index: o.index,
           label: o.label,
@@ -122,6 +134,7 @@ export function extractDecisionPrompt(rawText: string): ExtractedDecision | null
     return {
       kind: "confirm",
       prompt: stripMarkdown(lastLine),
+      question: lastQuestionSentence(lastLine),
       options: [
         {
           index: 1,
@@ -141,6 +154,113 @@ export function extractDecisionPrompt(rawText: string): ExtractedDecision | null
   return null;
 }
 
+const CursorPopup: React.FC<{
+  x: number;
+  y: number;
+  question?: string;
+  title: string;
+  body: string;
+}> = ({ x, y, question, title, body }) => {
+  const width = 320;
+  const left = Math.min(x + 16, window.innerWidth - width - 12);
+  const flipUp = y > window.innerHeight - 220;
+  return createPortal(
+    <div
+      data-report-ignore=""
+      style={{
+        position: "fixed",
+        left: Math.max(8, left),
+        ...(flipUp ? { bottom: window.innerHeight - y + 14 } : { top: y + 18 }),
+        width,
+      }}
+      className="pointer-events-none z-[90] rounded-lg border border-cyan-500/40 bg-[#0d1117] p-3 shadow-2xl"
+    >
+      {question && (
+        <div className="mb-1.5 text-[11px] font-semibold leading-snug text-cyan-200">
+          {question}
+        </div>
+      )}
+      <div className="text-xs font-semibold text-slate-100">{title}</div>
+      <div className="mt-1 text-[11px] leading-relaxed text-slate-300">
+        {body}
+      </div>
+    </div>,
+    document.body,
+  );
+};
+
+function useCursorPopup() {
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  return {
+    pos,
+    handlers: {
+      onMouseEnter: (e: React.MouseEvent) => setPos({ x: e.clientX, y: e.clientY }),
+      onMouseMove: (e: React.MouseEvent) => setPos({ x: e.clientX, y: e.clientY }),
+      onMouseLeave: () => setPos(null),
+    },
+  };
+}
+
+function describeOptionOutcome(
+  decision: ExtractedDecision,
+  opt: ExtractedDecisionOption,
+): { title: string; body: string } {
+  if (decision.kind === "confirm") {
+    if (opt.index === 1) {
+      return {
+        title: "Yes — proceed",
+        body: `Sends “${opt.replyText}” as your reply. The agent will go ahead and carry out what it just proposed${
+          decision.question ? ` (${decision.question.replace(/\?$/, "")})` : ""
+        }, then report back.`,
+      };
+    }
+    return {
+      title: "No — hold off",
+      body: `Sends “${opt.replyText}” as your reply. The agent will not do it and will wait for your next instruction.`,
+    };
+  }
+  return {
+    title: `Option ${opt.index}: ${opt.label}${opt.recommended ? " (recommended)" : ""}`,
+    body: `Sends “${opt.replyText}” as your reply. The agent will proceed with this option${
+      opt.description ? `: ${opt.description}` : "."
+    }`,
+  };
+}
+
+const DecisionChoiceButton: React.FC<{
+  decision: ExtractedDecision;
+  opt: ExtractedDecisionOption;
+  onSelect: (replyText: string) => void;
+  className: string;
+  children: React.ReactNode;
+}> = ({ decision, opt, onSelect, className, children }) => {
+  const { pos, handlers } = useCursorPopup();
+  const outcome = describeOptionOutcome(decision, opt);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          onSelect(opt.replyText);
+        }}
+        className={className}
+        {...handlers}
+      >
+        {children}
+      </button>
+      {pos && (
+        <CursorPopup
+          x={pos.x}
+          y={pos.y}
+          question={decision.question ?? decision.prompt}
+          title={outcome.title}
+          body={outcome.body}
+        />
+      )}
+    </>
+  );
+};
+
 export const DecisionPromptCard: React.FC<{
   decision: ExtractedDecision;
   onSelect: (replyText: string) => void;
@@ -148,22 +268,24 @@ export const DecisionPromptCard: React.FC<{
   if (decision.kind === "confirm") {
     return (
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => onSelect(decision.options[0]!.replyText)}
+        <DecisionChoiceButton
+          decision={decision}
+          opt={decision.options[0]!}
+          onSelect={onSelect}
           className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-500/25"
         >
           <Check className="h-3.5 w-3.5 text-cyan-300" />
           <span>{decision.options[0]!.label}</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onSelect(decision.options[1]!.replyText)}
+        </DecisionChoiceButton>
+        <DecisionChoiceButton
+          decision={decision}
+          opt={decision.options[1]!}
+          onSelect={onSelect}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0d1117] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white"
         >
           <X className="h-3.5 w-3.5 text-slate-400" />
           <span>{decision.options[1]!.label}</span>
-        </button>
+        </DecisionChoiceButton>
       </div>
     );
   }
@@ -182,10 +304,11 @@ export const DecisionPromptCard: React.FC<{
 
       <div className="space-y-1.5">
         {decision.options.map((opt) => (
-          <button
+          <DecisionChoiceButton
             key={opt.index}
-            type="button"
-            onClick={() => onSelect(opt.replyText)}
+            decision={decision}
+            opt={opt}
+            onSelect={onSelect}
             className={`group flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
               opt.recommended
                 ? "border-cyan-500/45 bg-cyan-500/10 hover:border-cyan-400 hover:bg-cyan-500/18"
@@ -217,7 +340,7 @@ export const DecisionPromptCard: React.FC<{
               )}
             </span>
             <ArrowRight className="mt-1 h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:text-cyan-300" />
-          </button>
+          </DecisionChoiceButton>
         ))}
       </div>
     </div>

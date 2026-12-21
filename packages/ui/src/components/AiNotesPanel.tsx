@@ -5,7 +5,7 @@ import {
   CheckCircle2,
   FileCode2,
   RefreshCw,
-  Send,
+  Play,
   Trash2,
 } from "lucide-react";
 import type { AiNotesChangeProposal } from "@pump/shared";
@@ -124,7 +124,7 @@ export const AiNotesPanel: React.FC = () => {
             disabled={!changeText.trim()}
             className="inline-flex items-center gap-1 rounded bg-violet-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-40"
           >
-            <Send className="h-3 w-3" />
+            <Play className="h-3 w-3 fill-current" />
             Update
           </button>
         </div>

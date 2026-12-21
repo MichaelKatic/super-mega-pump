@@ -4,6 +4,7 @@ import {
   useLinkPrefsStore,
   type LinkOpenMode,
 } from "../store/useLinkPrefsStore.js";
+import { useModalLayer } from "../hooks/useModalLayer.js";
 
 const LINK_OPTIONS: Array<{
   mode: LinkOpenMode;
@@ -39,12 +40,12 @@ export const LinkSettingsModal: React.FC = memo(() => {
   const setDefaultLinkAction = useLinkPrefsStore((s) => s.setDefaultLinkAction);
   const setLinkSettingsOpen = useLinkPrefsStore((s) => s.setLinkSettingsOpen);
 
+  const backdrop = useModalLayer(true, () => setLinkSettingsOpen(false));
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) setLinkSettingsOpen(false);
-      }}
+      {...backdrop}
     >
       <div className="w-full max-w-md rounded-xl border border-slate-700/80 bg-[#0d1117] shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">

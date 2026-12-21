@@ -1,3 +1,4 @@
+import { installThemedTooltips } from "../lib/tooltips.js";
 import React, {
   Suspense,
   lazy,
@@ -36,6 +37,7 @@ import { LinkSettingsModal } from "./LinkSettingsModal.js";
 import { IssueReporter } from "./IssueReporter.js";
 import { PausedBanner } from "./PausedBanner.js";
 import { ReviewPanel } from "./ReviewPanel.js";
+import { ImageViewerModal } from "./ImageViewerModal.js";
 import { SettingsModal } from "./SettingsModal.js";
 import { Sidebar } from "./Sidebar.js";
 import { StartupIntro } from "./StartupIntro.js";
@@ -128,6 +130,8 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
     x: number;
     y: number;
   } | null>(null);
+
+  useEffect(() => installThemedTooltips(), []);
 
   useEffect(() => {
     if (!linkMenu) return;
@@ -465,6 +469,7 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
       )}
       <SettingsModal />
       <WorkspaceSettingsModal />
+      <ImageViewerModal />
       <IssueReporter />
       <StartupIntro />
     </div>

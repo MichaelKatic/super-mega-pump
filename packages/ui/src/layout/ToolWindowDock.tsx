@@ -105,7 +105,7 @@ const ToolWindowPane: React.FC<{
           dropZone === "merge" ? "ring-1 ring-inset ring-cyan-400" : ""
         }`}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto px-0.5 py-0.5">
           {group.toolIds.map((toolId) => {
             const meta = TOOL_REGISTRY[toolId];
             const Icon = meta.icon;

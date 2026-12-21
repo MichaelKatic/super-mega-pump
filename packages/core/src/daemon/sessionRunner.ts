@@ -104,6 +104,7 @@ import type {
   QueuedPromptImage,
   Session,
 } from "@pump/shared";
+import { mergeQueuedItems } from "@pump/shared";
 import type { AccountProfileManager } from "../accounts/profileManager.js";
 import type { PumpStore } from "../db/repositories.js";
 import { ClaudeCodeAdapter } from "../providers/claudeAdapter.js";
@@ -664,6 +665,8 @@ export class SessionRunner {
           });
           this.emitSession(updated);
 
+          if (nextStatus === "completed") this.onTurnCompleted?.(sessionId);
+
           const queue = updated.queuedPrompts ?? [];
           if (
             nextStatus === "completed" &&
@@ -701,13 +704,23 @@ export class SessionRunner {
 
   async updateQueuedPrompt(
     sessionId: string,
-    action: "edit" | "remove" | "send_now",
+    action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send",
     itemId: string,
     text?: string,
   ): Promise<Session> {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
     const existing = session.queuedPrompts ?? [];
+
+    if (action === "merge_and_send") {
+      const merged = mergeQueuedItems(existing);
+      if (merged.length === 0) return session;
+      const updated = this.store.updateSession(sessionId, {
+        queuedPrompts: merged,
+      });
+      this.emitSession(updated);
+      return this.updateQueuedPrompt(sessionId, "send_now", merged[0]!.id);
+    }
 
     if (action === "send_now") {
       const target =
@@ -736,6 +749,14 @@ export class SessionRunner {
         undefined,
         target.images,
       );
+    }
+
+    if (action === "merge_all") {
+      const merged = this.store.updateSession(sessionId, {
+        queuedPrompts: mergeQueuedItems(existing),
+      });
+      this.emitSession(merged);
+      return merged;
     }
 
     const nextQueue =
@@ -926,6 +947,9 @@ export class SessionRunner {
       revertedFileCount,
     };
   }
+
+  /** Called when a turn finishes successfully (used for auto-naming). */
+  onTurnCompleted?: (sessionId: string) => void;
 
   abortSession(sessionId: string): Session {
     const active = this.activeRuns.get(sessionId);

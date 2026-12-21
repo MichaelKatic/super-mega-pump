@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { useDockLayoutStore } from "../layout/useDockLayoutStore.js";
 import { loadUiCache, scheduleUiCacheSave } from "./uiCache.js";
 import { useChatDraftsStore } from "./useChatDraftsStore.js";
+import { useChatImageDraftsStore } from "./useChatImageDraftsStore.js";
 import { useSidebarPrefsStore } from "./useSidebarPrefsStore.js";
 
 const pendingSessionCreations = new Map<string, Promise<Session | null>>();
@@ -39,6 +40,7 @@ import type {
   Session,
   TaskModelRule,
 } from "@pump/shared";
+import { mergeQueuedItems } from "@pump/shared";
 
 export type WorkspaceTab =
   | {
@@ -183,6 +185,7 @@ interface PumpState {
   modelCatalog: ModelCatalogEntry[];
   taskRules: TaskModelRule[];
   installedPlans: InstalledToolPlan[];
+  planUsageRefreshing: boolean;
   costEstimate: CostEstimateSummary | null;
   projectAiNotes: ProjectAiNotesState | null;
   processesOpen: boolean;
@@ -249,6 +252,7 @@ interface PumpState {
   ) => Promise<Session | null>;
   toggleStarSession: (sessionId: string, starred: boolean) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
+  resetSessionTitle: (sessionId: string) => Promise<void>;
   moveAndReorderSession: (
     sessionId: string,
     folderId: string | null,
@@ -278,7 +282,7 @@ interface PumpState {
   ) => Promise<void>;
   updateQueuedPrompt: (
     sessionId: string,
-    action: "edit" | "remove" | "send_now",
+    action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send",
     itemId: string,
     text?: string,
   ) => Promise<void>;
@@ -324,6 +328,7 @@ interface PumpState {
   closeModelsModal: () => void;
   setSelfEditModalOpen: (open: boolean) => void;
   refreshModelRouting: (draftAssignments?: Record<string, string>) => Promise<void>;
+  refreshPlanUsage: () => Promise<void>;
   updateTaskModel: (taskId: string, modelId: string) => Promise<void>;
   addTaskRule: (input: {
     label: string;
@@ -432,6 +437,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   modelCatalog: [],
   taskRules: [],
   installedPlans: [],
+  planUsageRefreshing: false,
   costEstimate: null,
   projectAiNotes: null,
   processesOpen: false,
@@ -561,47 +567,9 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         if (get().activeSessionId !== msg.data.sessionId) {
           useSidebarPrefsStore.getState().markSessionUnread(msg.data.sessionId);
         }
-        set((state) => {
-          const list = state.eventsBySession[msg.data.sessionId] ?? [];
-          // Ignore duplicate real events (same seq, non-optimistic)
-          if (list.some((e) => !e.payload?._optimistic && e.seq === msg.data.seq)) {
-            return state;
-          }
-          // If this is a real user_message matching an optimistic placeholder, replace it in place
-          if (msg.data.type === "user_message") {
-            const incomingResp =
-              typeof msg.data.payload?.inResponseTo === "string"
-                ? msg.data.payload.inResponseTo
-                : null;
-            const optIdx = list.findIndex((e) => {
-              if (e.type !== "user_message" || e.payload?._optimistic !== true) {
-                return false;
-              }
-              if (incomingResp) {
-                return e.payload.inResponseTo === incomingResp;
-              }
-              return (
-                String(e.payload.text ?? "") === String(msg.data.payload?.text ?? "")
-              );
-            });
-            if (optIdx >= 0) {
-              const replaced = list.slice();
-              replaced[optIdx] = msg.data;
-              return {
-                eventsBySession: {
-                  ...state.eventsBySession,
-                  [msg.data.sessionId]: replaced,
-                },
-              };
-            }
-          }
-          return {
-            eventsBySession: {
-              ...state.eventsBySession,
-              [msg.data.sessionId]: [...list, msg.data],
-            },
-          };
-        });
+        // Streaming produces dozens of events per second: batch them into one
+        // store update per frame instead of copying the whole list per event.
+        queueAppendedEvent(msg.data);
       } else if (msg.event === "pty.data") {
         get().ptyListeners.get(msg.data.ptyId)?.(msg.data.chunk);
       } else if (msg.event === "process.updated") {
@@ -1010,6 +978,9 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           draftsStore.setDraft(`session:${session.id}`, optDraft);
           draftsStore.clearDraft(`session:${optId}`);
         }
+        useChatImageDraftsStore
+          .getState()
+          .moveImages(`session:${optId}`, `session:${session.id}`);
         set((state) => {
           const optEvents = state.eventsBySession[optId];
           const nextEventsBySession = { ...state.eventsBySession };
@@ -1082,6 +1053,19 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       }));
     } catch {
       set({ sessions: prevSessions });
+    }
+  },
+
+  async resetSessionTitle(sessionId) {
+    const t = get().transport;
+    if (!t) return;
+    try {
+      const updated = await t.call("sessions.resetTitle", { sessionId });
+      set((state) => ({
+        sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+      }));
+    } catch {
+      // surfaced through the transport error proxy
     }
   },
 
@@ -1475,8 +1459,11 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const t = get().transport;
     if (!t) return;
     const prevSession = get().sessions.find((s) => s.id === sessionId);
+    const isSendNow = action === "send_now" || action === "merge_and_send";
     const targetItem =
-      action === "send_now"
+      action === "merge_and_send"
+        ? mergeQueuedItems(prevSession?.queuedPrompts ?? [])[0]
+        : action === "send_now"
         ? (prevSession?.queuedPrompts ?? []).find((i) => i.id === itemId) ??
           (itemId === "legacy-0" && prevSession?.queuedPrompt
             ? { id: "legacy-0", text: prevSession.queuedPrompt, createdAt: 0 }
@@ -1484,7 +1471,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         : undefined;
     const now = Date.now();
     const optimisticId =
-      action === "send_now" && targetItem
+      isSendNow && targetItem
         ? -(now + Math.floor(Math.random() * 1000))
         : null;
 
@@ -1493,7 +1480,11 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         if (s.id !== sessionId) return s;
         const existing = s.queuedPrompts ?? [];
         const nextQueue =
-          action === "remove" || action === "send_now"
+          action === "merge_all"
+            ? mergeQueuedItems(existing)
+            : action === "merge_and_send"
+            ? []
+            : action === "remove" || action === "send_now"
             ? existing.filter((i) => i.id !== itemId)
             : existing
                 .map((i) =>
@@ -1504,13 +1495,13 @@ export const usePumpStore = create<PumpState>((set, get) => ({
                 .filter((i) => i.text.length > 0 || (i.images && i.images.length > 0));
         return {
           ...s,
-          ...(action === "send_now" ? { status: "running" as const, updatedAt: now } : {}),
+          ...(isSendNow ? { status: "running" as const, updatedAt: now } : {}),
           queuedPrompt: nextQueue[0]?.text ?? null,
           queuedPrompts: nextQueue,
         };
       });
 
-      if (action === "send_now" && targetItem && optimisticId !== null) {
+      if (isSendNow && targetItem && optimisticId !== null) {
         const existingEvents = state.eventsBySession[sessionId] ?? [];
         const lastSeq =
           existingEvents.length > 0
@@ -1559,6 +1550,12 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       });
       set((state) => ({
         sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
+        ...(action === "merge_all" && (updated.queuedPrompts?.length ?? 0) > 1
+          ? {
+              lastError:
+                "Merge didn't apply: the background service is out of date. Restart Super Mega Pump.",
+            }
+          : {}),
       }));
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1962,6 +1959,21 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const taskRules = await t.call("models.removeTask", { taskId });
     const costEstimate = await t.call("models.estimateCost", {});
     set({ taskRules, costEstimate });
+  },
+
+  async refreshPlanUsage() {
+    const t = get().transport;
+    if (!t || get().planUsageRefreshing) return;
+    set({ planUsageRefreshing: true });
+    try {
+      const installedPlans = await t.call("models.refreshPlans", {});
+      const costEstimate = await t.call("models.estimateCost", {});
+      set({ installedPlans, costEstimate });
+    } catch {
+      // keep previous plan data on failure
+    } finally {
+      set({ planUsageRefreshing: false });
+    }
   },
 
   async updateProviderPlan(input) {
@@ -2838,6 +2850,95 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   },
 }));
 
+// ── Batched journal event appends ──────────────────────────────────────────
+const pendingAppendedEvents = new Map<string, JournalEvent[]>();
+let appendFlushScheduled = false;
+
+function applyAppendedEvents(
+  list: JournalEvent[],
+  incoming: JournalEvent[],
+): JournalEvent[] {
+  let work: JournalEvent[] | null = null;
+  const ensure = () => (work ??= list.slice());
+
+  // Newest real (non-optimistic) seq: anything above it can't be a duplicate.
+  let lastRealSeq = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!list[i]!.payload?._optimistic) {
+      lastRealSeq = list[i]!.seq;
+      break;
+    }
+  }
+  let realSeqs: Set<number> | null = null;
+
+  for (const ev of incoming) {
+    const current = work ?? list;
+    if (ev.seq <= lastRealSeq) {
+      // Rare path (overlap with a history load): do the exact duplicate check
+      if (!realSeqs) {
+        realSeqs = new Set<number>();
+        for (const e of current) {
+          if (!e.payload?._optimistic) realSeqs.add(e.seq);
+        }
+      }
+      if (realSeqs.has(ev.seq)) continue;
+    }
+    if (ev.type === "user_message") {
+      const incomingResp =
+        typeof ev.payload?.inResponseTo === "string" ? ev.payload.inResponseTo : null;
+      const optIdx = current.findIndex((e) => {
+        if (e.type !== "user_message" || e.payload?._optimistic !== true) return false;
+        if (incomingResp) return e.payload.inResponseTo === incomingResp;
+        return String(e.payload.text ?? "") === String(ev.payload?.text ?? "");
+      });
+      if (optIdx >= 0) {
+        ensure()[optIdx] = ev;
+        realSeqs?.add(ev.seq);
+        lastRealSeq = Math.max(lastRealSeq, ev.seq);
+        continue;
+      }
+    }
+    ensure().push(ev);
+    realSeqs?.add(ev.seq);
+    lastRealSeq = Math.max(lastRealSeq, ev.seq);
+  }
+  return work ?? list;
+}
+
+function flushAppendedEvents(): void {
+  appendFlushScheduled = false;
+  if (pendingAppendedEvents.size === 0) return;
+  const batch = new Map(pendingAppendedEvents);
+  pendingAppendedEvents.clear();
+  usePumpStore.setState((state) => {
+    let changed = false;
+    const nextEvents = { ...state.eventsBySession };
+    for (const [sessionId, incoming] of batch) {
+      const list = state.eventsBySession[sessionId] ?? [];
+      const merged = applyAppendedEvents(list, incoming);
+      if (merged !== list) {
+        nextEvents[sessionId] = merged;
+        changed = true;
+      }
+    }
+    return changed ? { eventsBySession: nextEvents } : state;
+  });
+}
+
+function queueAppendedEvent(ev: JournalEvent): void {
+  const list = pendingAppendedEvents.get(ev.sessionId);
+  if (list) list.push(ev);
+  else pendingAppendedEvents.set(ev.sessionId, [ev]);
+  if (appendFlushScheduled) return;
+  appendFlushScheduled = true;
+  // rAF gives one update per frame; the timeout is a fallback for hidden or
+  // minimized windows where rAF is paused. Whichever fires first flushes.
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(flushAppendedEvents);
+  }
+  setTimeout(flushAppendedEvents, 100);
+}
+
 // Stale-while-revalidate UI persistence: automatically cache projects, folders,
 // sessions, accounts, providers, open tabs, and explorer directory trees (debounced).
 usePumpStore.subscribe((state, prev) => {
@@ -2859,6 +2960,18 @@ usePumpStore.subscribe((state, prev) => {
       state.eventsBySession[state.activeSessionId] !==
         prev.eventsBySession[state.activeSessionId])
   ) {
+    const onlyEventsChanged =
+      state.projects === prev.projects &&
+      state.folders === prev.folders &&
+      state.sessions === prev.sessions &&
+      state.accounts === prev.accounts &&
+      state.providers === prev.providers &&
+      state.activeProjectId === prev.activeProjectId &&
+      state.activeSessionId === prev.activeSessionId &&
+      state.openTabs === prev.openTabs &&
+      state.activeTabId === prev.activeTabId &&
+      state.fsEntriesByKey === prev.fsEntriesByKey &&
+      state.fileContentsByKey === prev.fileContentsByKey;
     scheduleUiCacheSave(() => {
       const s = usePumpStore.getState();
       return {
@@ -2877,6 +2990,6 @@ usePumpStore.subscribe((state, prev) => {
         projectOverviewByProjectId: s.projectOverviewByProjectId,
         eventsBySession: s.eventsBySession,
       };
-    });
+    }, onlyEventsChanged ? 3000 : 250);
   }
 });

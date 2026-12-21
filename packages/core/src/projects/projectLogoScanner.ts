@@ -43,6 +43,8 @@ export interface SavedLogoCandidate {
 interface ProjectLogoManifest {
   projectId: string;
   selectedLogoId: string | null;
+  /** User explicitly chose the default icon; rescans must not auto-pick a logo. */
+  useDefault?: boolean;
   candidates: SavedLogoCandidate[];
   updatedAt: number;
 }
@@ -138,9 +140,12 @@ export function getProjectLogoView(
     })
     .filter((x): x is NonNullable<typeof x> => x !== null);
 
-  const selected =
-    candidates.find((c) => c.id === manifest.selectedLogoId) ??
-    (manifest.selectedLogoId ? null : candidates[0] ?? null);
+  // `useDefault` = the user explicitly chose the default icon: never fall back
+  // to the first detected candidate in that case.
+  const selected = manifest.useDefault
+    ? null
+    : (candidates.find((c) => c.id === manifest.selectedLogoId) ??
+      (manifest.selectedLogoId ? null : candidates[0] ?? null));
 
   return {
     selectedLogoDataUrl: selected?.dataUrl ?? null,
@@ -353,7 +358,10 @@ export async function scanProjectLogos(
   const stillValid =
     selectedLogoId && savedCandidates.some((c) => c.id === selectedLogoId);
 
-  if (!stillValid && savedCandidates.length > 0) {
+  const useDefault = existingManifest?.useDefault === true;
+  if (useDefault) selectedLogoId = null;
+
+  if (!useDefault && !stillValid && savedCandidates.length > 0) {
     let bestPath: string | null = null;
     if (useAiRanking && strongCandidates.length > 1) {
       bestPath = await pickBestLogoWithAi(project.name, strongCandidates);
@@ -367,6 +375,7 @@ export async function scanProjectLogos(
   writeManifest(paths, {
     projectId: project.id,
     selectedLogoId,
+    ...(useDefault ? { useDefault: true } : {}),
     candidates: savedCandidates,
     updatedAt: Date.now(),
   });
@@ -430,10 +439,12 @@ export function selectProjectLogo(
 
   if (params.clear) {
     manifest.selectedLogoId = null;
+    manifest.useDefault = true;
     manifest.updatedAt = Date.now();
     writeManifest(paths, manifest);
     return getProjectLogoView(paths, project.id);
   }
+  manifest.useDefault = false;
 
   if (params.candidateId) {
     if (manifest.candidates.some((c) => c.id === params.candidateId)) {

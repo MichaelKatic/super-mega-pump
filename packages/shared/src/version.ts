@@ -1,4 +1,4 @@
-export const SMP_VERSION = "1.0.0";
+export const SMP_VERSION = "0.1.0";
 export const SMP_COPYRIGHT = "© 2026 Michael Katic. All rights reserved.";
 export const SMP_GITHUB_REPO = "MichaelKatic/super-mega-pump";
 export const SMP_GITHUB_URL = `https://github.com/${SMP_GITHUB_REPO}`;

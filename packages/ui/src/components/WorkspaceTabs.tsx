@@ -12,9 +12,11 @@ import {
 } from "lucide-react";
 import { ResizeHandle } from "../layout/ResizeHandle.js";
 import { usePumpStore, type WorkspaceTab } from "../store/usePumpStore.js";
+import { TabStripScroller } from "./TabStripScroller.js";
 import { FileTabView } from "./FileTabView.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 import { OriginIcon } from "./OriginIcon.js";
+import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 import { ProjectOverviewTabView } from "./ProjectOverviewTabView.js";
 import { ScratchTabView } from "./ScratchTabView.js";
 import { SessionCanvas } from "./SessionCanvas.js";
@@ -30,6 +32,38 @@ interface WorkspaceTabPrefs {
   layout: TabLayoutMode;
   size: TabSizeMode;
   activeProjectOnly: boolean;
+  /** When true, every tab has the same fixed width (see `tabWidth`). */
+  lockTabWidth: boolean;
+  tabWidth: TabWidthMode;
+}
+
+type TabWidthMode = "small" | "medium" | "big";
+
+const TAB_WIDTH_PX: Record<TabWidthMode, number> = {
+  small: 120,
+  medium: 170,
+  big: 230,
+};
+
+const DEFAULT_TAB_PREFS: WorkspaceTabPrefs = {
+  layout: "stacked",
+  size: "small",
+  activeProjectOnly: false,
+  lockTabWidth: false,
+  tabWidth: "medium",
+};
+
+function normalizeTabPrefs(parsed: Partial<WorkspaceTabPrefs>): WorkspaceTabPrefs {
+  return {
+    layout: parsed.layout === "scrolled" ? "scrolled" : "stacked",
+    size: parsed.size === "big" ? "big" : "small",
+    activeProjectOnly: Boolean(parsed.activeProjectOnly),
+    lockTabWidth: Boolean(parsed.lockTabWidth),
+    tabWidth:
+      parsed.tabWidth === "small" || parsed.tabWidth === "big"
+        ? parsed.tabWidth
+        : "medium",
+  };
 }
 
 const TAB_PREFS_KEY = "smp-workspace-tab-prefs-v1";
@@ -37,20 +71,13 @@ const TAB_PREFS_KEY = "smp-workspace-tab-prefs-v1";
 function loadTabPrefs(): WorkspaceTabPrefs {
   try {
     if (typeof window === "undefined" || !window.localStorage) {
-      return { layout: "stacked", size: "small", activeProjectOnly: false };
+      return DEFAULT_TAB_PREFS;
     }
     const raw = window.localStorage.getItem(TAB_PREFS_KEY);
-    if (!raw) {
-      return { layout: "stacked", size: "small", activeProjectOnly: false };
-    }
-    const parsed = JSON.parse(raw) as Partial<WorkspaceTabPrefs>;
-    return {
-      layout: parsed.layout === "scrolled" ? "scrolled" : "stacked",
-      size: parsed.size === "big" ? "big" : "small",
-      activeProjectOnly: Boolean(parsed.activeProjectOnly),
-    };
+    if (!raw) return DEFAULT_TAB_PREFS;
+    return normalizeTabPrefs(JSON.parse(raw) as Partial<WorkspaceTabPrefs>);
   } catch {
-    return { layout: "stacked", size: "small", activeProjectOnly: false };
+    return DEFAULT_TAB_PREFS;
   }
 }
 
@@ -96,6 +123,7 @@ function renderTabBody(tab: WorkspaceTab | null): React.ReactNode {
 }
 
 export const WorkspaceTabs: React.FC = memo(() => {
+  const unreadSessionIds = useSidebarPrefsStore((s) => s.unreadSessionIds);
   const {
     openTabs,
     activeTabId,
@@ -161,12 +189,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
       .readUiPref(TAB_PREFS_KEY)
       .then((fromFile) => {
         if (cancelled || !fromFile || typeof fromFile !== "object") return;
-        const parsed = fromFile as Partial<WorkspaceTabPrefs>;
-        setPrefs({
-          layout: parsed.layout === "scrolled" ? "scrolled" : "stacked",
-          size: parsed.size === "big" ? "big" : "small",
-          activeProjectOnly: Boolean(parsed.activeProjectOnly),
-        });
+        setPrefs(normalizeTabPrefs(fromFile as Partial<WorkspaceTabPrefs>));
       })
       .catch(() => {});
     return () => {
@@ -369,6 +392,16 @@ export const WorkspaceTabs: React.FC = memo(() => {
             closeTab(tab.id);
           }
         }}
+        data-tab-pill=""
+        style={
+          prefs.lockTabWidth
+            ? {
+                width: TAB_WIDTH_PX[prefs.tabWidth],
+                minWidth: TAB_WIDTH_PX[prefs.tabWidth],
+                maxWidth: TAB_WIDTH_PX[prefs.tabWidth],
+              }
+            : undefined
+        }
         className={`group relative flex shrink-0 cursor-pointer select-none items-center gap-1.5 overflow-hidden rounded-t-[8px] border border-b-0 transition ${
           isBig
             ? "h-[36px] max-w-[250px] px-3 text-xs"
@@ -407,6 +440,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
             <OriginIcon
               origin={session.originTool}
               working={session.status === "running"}
+              unread={!isActive && Boolean(unreadSessionIds[session.id])}
             />
           ) : (
             <MessageSquare className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
@@ -419,11 +453,6 @@ export const WorkspaceTabs: React.FC = memo(() => {
           <Globe className="h-3.5 w-3.5 shrink-0 text-sky-400" />
         ) : (
           <FilePenLine className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-        )}
-
-        {/* Running indicator for active AI chats */}
-        {tab.kind === "chat" && session?.status === "running" && (
-          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
         )}
 
         {/* Label */}
@@ -569,6 +598,57 @@ export const WorkspaceTabs: React.FC = memo(() => {
                 </div>
               </div>
 
+              {/* Lock tab widths */}
+              <label className="mb-3 flex cursor-pointer items-center justify-between gap-2 rounded-md border border-slate-800/80 bg-[#090b10]/70 px-2.5 py-2 hover:border-slate-700">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-slate-200">
+                    Lock tab sizing
+                  </div>
+                  <div className="text-[10px] leading-tight text-slate-500">
+                    Make every tab the same width
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prefs.lockTabWidth}
+                  onClick={() => updatePrefs({ lockTabWidth: !prefs.lockTabWidth })}
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition ${
+                    prefs.lockTabWidth ? "bg-cyan-500" : "bg-slate-700"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 transform rounded-full bg-white transition ${
+                      prefs.lockTabWidth ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </label>
+
+              {prefs.lockTabWidth && (
+                <div className="mb-3 space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-300">
+                    Tab Width
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-800 bg-[#090b10] p-0.5">
+                    {(["small", "medium", "big"] as const).map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => updatePrefs({ tabWidth: w })}
+                        className={`rounded px-2 py-1 text-[11px] font-medium capitalize transition ${
+                          prefs.tabWidth === w
+                            ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {w}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Active Project Only toggle */}
               <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-slate-800/80 bg-[#090b10]/70 px-2.5 py-2 hover:border-slate-700">
                 <div className="min-w-0">
@@ -602,10 +682,10 @@ export const WorkspaceTabs: React.FC = memo(() => {
         </div>
 
         {/* Open Tabs Container */}
-        <div
-          ref={tabsScrollRef}
+        <TabStripScroller
+          innerRef={tabsScrollRef}
           onWheel={handleTabsWheel}
-          className={`flex min-w-0 flex-1 items-end gap-1 px-1.5 pt-1 ${
+          className={`flex items-end gap-1 px-1.5 pt-1 ${
             isStacked
               ? "flex-wrap content-start gap-y-1"
               : "smp-tabs-scroll flex-nowrap overflow-x-auto"
@@ -636,7 +716,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
               </button>
             )}
           </div>
-        </div>
+        </TabStripScroller>
       </div>
 
       {/* Primary Pane Body */}
@@ -667,8 +747,8 @@ export const WorkspaceTabs: React.FC = memo(() => {
           }}
           className="flex shrink-0 items-end justify-between gap-1 border-b border-slate-800/90 bg-[#0b0f17] px-1.5 pt-1"
         >
-          <div
-            className={`flex min-w-0 flex-1 items-end gap-1 ${
+          <TabStripScroller
+            className={`flex items-end gap-1 ${
               isStacked
                 ? "flex-wrap content-start gap-y-1"
                 : "smp-tabs-scroll flex-nowrap overflow-x-auto"
@@ -677,7 +757,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
             {splitTabs.map((tab) =>
               renderTabPill(tab, tab.id === activeSplitTabObj?.id, "split"),
             )}
-          </div>
+          </TabStripScroller>
           <button
             type="button"
             onClick={closeSplitPane}

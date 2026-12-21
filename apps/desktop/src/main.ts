@@ -552,6 +552,7 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
+      spellcheck: true,
     },
   });
 
@@ -581,6 +582,75 @@ function createWindow(): void {
   };
 
   applySmpWindowBranding(mainWindow);
+
+  // Spellcheck: enable the Chromium spellchecker and offer a native right-click
+  // menu (suggestions, add to dictionary, clipboard actions) on editable fields.
+  // Renderer-handled context menus (e.g. link menu) call preventDefault, which
+  // suppresses this event, so they are unaffected.
+  try {
+    const ses = mainWindow.webContents.session;
+    ses.setSpellCheckerEnabled(true);
+    const available = ses.availableSpellCheckerLanguages;
+    const wanted = [app.getLocale(), "en-US"].filter((l, i, a) => a.indexOf(l) === i);
+    const langs = wanted.filter((l) => available.includes(l));
+    if (langs.length > 0) ses.setSpellCheckerLanguages(langs);
+  } catch (err) {
+    console.error("[desktop] spellchecker setup failed:", err);
+  }
+
+  mainWindow.webContents.on("context-menu", (_event, params) => {
+    const wc = mainWindow?.webContents;
+    if (!wc) return;
+    const hasSelection = params.selectionText.trim().length > 0;
+    if (!params.isEditable && !hasSelection) return;
+
+    const template: Electron.MenuItemConstructorOptions[] = [];
+    const autoCorrectOn = readAllUiPrefs()["chat.autoCorrectSpelling"] === true;
+    if (params.isEditable && params.misspelledWord) {
+      if (params.dictionarySuggestions.length > 0) {
+        for (const suggestion of params.dictionarySuggestions) {
+          template.push({
+            label: suggestion,
+            click: () => wc.replaceMisspelling(suggestion),
+          });
+        }
+      } else {
+        template.push({ label: "No suggestions", enabled: false });
+      }
+      template.push({
+        label: "Add to dictionary",
+        click: () => wc.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+      });
+      template.push({ type: "separator" });
+      template.push({
+        label: "Auto-correct spelling errors",
+        type: "checkbox",
+        checked: autoCorrectOn,
+        click: () => {
+          writeUiPrefKey("chat.autoCorrectSpelling", !autoCorrectOn);
+          wc.send("pump:chatPrefsChanged", { autoCorrectSpelling: !autoCorrectOn });
+        },
+      });
+      template.push({ type: "separator" });
+    }
+    if (params.isEditable) {
+      template.push(
+        { role: "undo", enabled: params.editFlags.canUndo },
+        { role: "redo", enabled: params.editFlags.canRedo },
+        { type: "separator" },
+        { role: "cut", enabled: params.editFlags.canCut },
+      );
+    }
+    template.push({ role: "copy", enabled: params.editFlags.canCopy });
+    if (params.isEditable) {
+      template.push(
+        { role: "paste", enabled: params.editFlags.canPaste },
+        { type: "separator" },
+        { role: "selectAll", enabled: params.editFlags.canSelectAll },
+      );
+    }
+    Menu.buildFromTemplate(template).popup({ window: mainWindow ?? undefined });
+  });
 
   // Ensure any child browser popup opened via target="_blank" or window.open gets the SMP lightning P icon
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

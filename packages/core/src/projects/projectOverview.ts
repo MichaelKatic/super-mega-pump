@@ -372,3 +372,36 @@ export async function prewarmAllProjectOverviews(
     await new Promise((r) => setTimeout(r, 120));
   }
 }
+
+/** Every tracked file with its user/AI activity (the overview only keeps the top 10). */
+export function collectAllFileActivity(
+  store: PumpStore,
+  project: Project,
+): ProjectFileActivityStat[] {
+  const fileMap = new Map<string, ProjectFileActivityStat>();
+  for (const row of store.getProjectFileStats(project.id)) {
+    fileMap.set(row.relativePath, { ...row });
+  }
+  for (const s of store.listSessions(project.id)) {
+    for (const rawFile of s.touchedFiles) {
+      const normalized = rawFile.replaceAll("\\", "/").replace(/^\/+/, "");
+      if (!normalized) continue;
+      const existing = fileMap.get(normalized);
+      if (existing) {
+        existing.aiEditCount = Math.max(existing.aiEditCount, 0) + 1;
+        existing.lastTouchedAt = Math.max(existing.lastTouchedAt, s.updatedAt);
+      } else {
+        fileMap.set(normalized, {
+          relativePath: normalized,
+          userOpenCount: 0,
+          userEditCount: 0,
+          aiEditCount: 1,
+          lastTouchedAt: s.updatedAt,
+        });
+      }
+    }
+  }
+  return Array.from(fileMap.values()).sort(
+    (a, b) => b.lastTouchedAt - a.lastTouchedAt,
+  );
+}

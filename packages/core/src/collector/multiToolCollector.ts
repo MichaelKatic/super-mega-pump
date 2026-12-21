@@ -1057,7 +1057,25 @@ export class MultiToolCollector {
     return updatedCount;
   }
 
+  /** Set by the daemon: called after a chat was imported or gained new messages. */
+  onSessionImported?: (session: Session) => void;
+
   private async ingestParsed(
+    parsed: ParsedExternalConversation,
+    explicitProject?: Project,
+  ): Promise<"imported" | "updated" | "skipped"> {
+    const result = await this.ingestParsedInner(parsed, explicitProject);
+    if (result !== "skipped" && this.onSessionImported) {
+      const session = this.store.findSessionByOriginId(
+        parsed.originTool,
+        parsed.externalSessionId,
+      );
+      if (session) this.onSessionImported(session);
+    }
+    return result;
+  }
+
+  private async ingestParsedInner(
     parsed: ParsedExternalConversation,
     explicitProject?: Project,
   ): Promise<"imported" | "updated" | "skipped"> {
