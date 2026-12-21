@@ -44,8 +44,18 @@ export async function ensureSelfProject(
   store: PumpStore,
   customPath?: string,
 ): Promise<Project> {
+  store.deduplicateProjectsByRootPath();
   const existing = store.getSelfProject();
   if (!customPath && existing && fs.existsSync(existing.rootPath)) {
+    if (existing.name !== "Super Mega Pump") {
+      return store.upsertProject({
+        name: "Super Mega Pump",
+        rootPath: existing.rootPath,
+        gitRemote: existing.gitRemote,
+        defaultBranch: existing.defaultBranch,
+        isSelfRepo: true,
+      });
+    }
     return existing;
   }
 
@@ -60,11 +70,13 @@ export async function ensureSelfProject(
   }
 
   const info = await inspectGitRepo(targetPath);
-  return store.upsertProject({
-    name: "Super Mega Pump (Self)",
+  const proj = store.upsertProject({
+    name: "Super Mega Pump",
     rootPath: info.rootPath,
     gitRemote: info.gitRemote,
     defaultBranch: info.defaultBranch,
     isSelfRepo: true,
   });
+  store.deduplicateProjectsByRootPath();
+  return store.getProject(proj.id) ?? proj;
 }

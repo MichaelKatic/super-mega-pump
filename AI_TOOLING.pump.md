@@ -9,6 +9,10 @@
   - **Keep daemon startup and RPCs fast.** Defer non-essential background work (file watchers, pruning, catalog scans) until after `/health` and `daemon.json` are ready.
   - **Cache UI state (stale-while-revalidate).** Persist projects, folders, sessions, accounts, providers, open tabs, and Explorer directory trees in `packages/ui/src/store/uiCache.ts` so the workspace hydrates in 0ms on launch while revalidating against the daemon in the background.
   - **Guard against performance regressions with automated tests.** Any change to store actions, list rendering, or SQLite hot paths must pass the timed performance regression suites in `packages/ui/src/__tests__/performance.test.ts` and `packages/core/src/__tests__/performance.test.ts` (`pnpm test`).
+- **Versioning & Pull Requests (`changelog.json` + `packages/shared/src/version.ts`):**
+  - **Always ask the user if they want to cut a new version when creating a Pull Request in GitHub.**
+  - When cutting a version, update `changelog.json` (newest first, grouping changes by `type` and `component`, and linking resolved GitHub issue numbers in `issues`) and bump `SMP_VERSION` in `packages/shared/src/version.ts` to match `versions[0].version`.
+  - When modifying Super Mega Pump itself, never kill or disrupt currently running background daemon sessions — use graceful pause/drain (`daemon.gracefulDrain`) and auto-resume (`auto_resume_on_boot`) before relaunching.
 
 ## Referenced Instruction Files (0)
 - _No external instruction files detected in repository._

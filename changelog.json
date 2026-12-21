@@ -1,0 +1,127 @@
+{
+  "types": [
+    {
+      "id": "feature",
+      "label": "Feature",
+      "description": "New user-facing capability"
+    },
+    {
+      "id": "improvement",
+      "label": "Improvement",
+      "description": "Existing capability works better or faster"
+    },
+    {
+      "id": "bug",
+      "label": "Bug Fix",
+      "description": "Something broken now works correctly"
+    },
+    {
+      "id": "docs",
+      "label": "Docs",
+      "description": "Documentation and AI notes updates"
+    },
+    {
+      "id": "maintenance",
+      "label": "Maintenance",
+      "description": "Refactor, cleanup, tests, or build tooling"
+    }
+  ],
+  "components": [
+    {
+      "id": "sidebar",
+      "label": "Sidebar & Projects",
+      "description": "Project tree, custom groups, activity view, folders, search"
+    },
+    {
+      "id": "chat",
+      "label": "Chat & Composer",
+      "description": "Conversation timeline, streaming, queued follow-ups, rewind, voice, images"
+    },
+    {
+      "id": "tabs",
+      "label": "Tabs & Split Panes",
+      "description": "Workspace tabs, drag-and-drop reorder, split panes, web tabs"
+    },
+    {
+      "id": "explorer",
+      "label": "File Explorer & Editor",
+      "description": "Project file tree, file preview/editor, lazy directory loading"
+    },
+    {
+      "id": "run-terminal",
+      "label": "Run & Terminal",
+      "description": "Detected run shortcuts, starred runs, live process logs, embedded terminal"
+    },
+    {
+      "id": "changes-pr",
+      "label": "Changes & PR",
+      "description": "Git diffs, staging, quick review, PR creation"
+    },
+    {
+      "id": "dashboard",
+      "label": "Project Dashboard",
+      "description": "Project overview stats, activity, starred runs, SMP issues panel"
+    },
+    {
+      "id": "models-tools",
+      "label": "Models, Tools & Accounts",
+      "description": "Model routing, Brave/permission modes, CLI/MCP tool permissions, accounts"
+    },
+    {
+      "id": "daemon",
+      "label": "Daemon & Sync",
+      "description": "Detached pump-daemon, SQLite journal, external chat sync, relaunch"
+    },
+    {
+      "id": "themes-settings",
+      "label": "Themes & Settings",
+      "description": "Color themes, dark/light mode, settings modal, link preferences"
+    },
+    {
+      "id": "issues",
+      "label": "Issue Tracker",
+      "description": "Highlight-to-report, AI issue summarization, GitHub Issues integration"
+    },
+    {
+      "id": "installer",
+      "label": "Installer & Packaging",
+      "description": "Windows/Mac installers, desktop shortcuts, taskbar branding"
+    }
+  ],
+  "versions": [
+    {
+      "version": "1.0.0",
+      "title": "Initial public release — Themes, GitHub Issues & Starred Runs",
+      "since": "2026-12-18",
+      "date": "2026-12-21",
+      "lastCommit": "1607e04",
+      "changes": [
+        {
+          "type": "feature",
+          "component": "themes-settings",
+          "text": "Added Settings & Info modal with color themes, light/dark mode previews, and version info."
+        },
+        {
+          "type": "feature",
+          "component": "issues",
+          "text": "Added GitHub-backed issue tracker with highlight-to-report and local AI issue summarization."
+        },
+        {
+          "type": "feature",
+          "component": "chat",
+          "text": "Added conversation rewind with per-message git checkpoints, inline edit, queued follow-ups with Send Now interrupt, and Brave mode."
+        },
+        {
+          "type": "feature",
+          "component": "run-terminal",
+          "text": "Added starred run operations pinned to the top of Run and surfaced on Project Dashboards."
+        },
+        {
+          "type": "feature",
+          "component": "tabs",
+          "text": "Added drag-and-drop tab reordering, split panes, embedded web tabs, and configurable link opening."
+        }
+      ]
+    }
+  ]
+}

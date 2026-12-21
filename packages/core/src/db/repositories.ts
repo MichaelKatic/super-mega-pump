@@ -186,20 +186,28 @@ export class PumpStore {
     defaultBranch?: string | null;
     isSelfRepo?: boolean;
   }): Project {
-    const existing = this.database.db
-      .select()
-      .from(projects)
-      .where(eq(projects.rootPath, input.rootPath))
-      .get();
+    const normalizePathKey = (p: string) => {
+      const trimmed = p.replace(/[\\/]+$/, "");
+      return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+    };
+    const targetKey = normalizePathKey(input.rootPath);
+    const allExisting = this.database.db.select().from(projects).all();
+    const existing =
+      allExisting.find((p) => normalizePathKey(p.rootPath) === targetKey) ??
+      null;
     const now = Date.now();
     if (existing) {
+      const nextIsSelf = input.isSelfRepo ?? existing.isSelfRepo;
+      const cleanName = nextIsSelf
+        ? "Super Mega Pump"
+        : input.name;
       this.database.db
         .update(projects)
         .set({
-          name: input.name,
+          name: cleanName,
           gitRemote: input.gitRemote ?? existing.gitRemote,
           defaultBranch: input.defaultBranch ?? existing.defaultBranch,
-          isSelfRepo: input.isSelfRepo ?? existing.isSelfRepo,
+          isSelfRepo: nextIsSelf,
           updatedAt: now,
         })
         .where(eq(projects.id, existing.id))
@@ -209,7 +217,7 @@ export class PumpStore {
 
     const project: Project = {
       id: crypto.randomUUID(),
-      name: input.name,
+      name: input.isSelfRepo ? "Super Mega Pump" : input.name,
       rootPath: input.rootPath,
       gitRemote: input.gitRemote ?? null,
       defaultBranch: input.defaultBranch ?? null,
@@ -219,6 +227,76 @@ export class PumpStore {
     };
     this.database.db.insert(projects).values(project).run();
     return project;
+  }
+
+  /**
+   * Merge duplicate project rows pointing at the same normalized folder path
+   * (for example, case-variant Windows paths like `c:\...` vs `C:\...` for Super Mega Pump).
+   */
+  deduplicateProjectsByRootPath(): number {
+    const normalizePathKey = (p: string) => {
+      const trimmed = p.replace(/[\\/]+$/, "");
+      return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+    };
+    const all = this.database.db.select().from(projects).all();
+    const byKey = new Map<string, Project[]>();
+    for (const p of all) {
+      const key = normalizePathKey(p.rootPath);
+      const list = byKey.get(key);
+      if (list) list.push(p);
+      else byKey.set(key, [p]);
+    }
+    let mergedCount = 0;
+    for (const group of byKey.values()) {
+      if (group.length <= 1) {
+        const single = group[0]!;
+        if (single.isSelfRepo && single.name !== "Super Mega Pump") {
+          this.database.db
+            .update(projects)
+            .set({ name: "Super Mega Pump" })
+            .where(eq(projects.id, single.id))
+            .run();
+        }
+        continue;
+      }
+      // Prefer the self-repo project, or the one with the most sessions
+      const sessionCounts = new Map<string, number>();
+      for (const p of group) {
+        const row = this.database.sqlite
+          .prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ?")
+          .get(p.id) as { cnt: number };
+        sessionCounts.set(p.id, row?.cnt ?? 0);
+      }
+      group.sort((a, b) => {
+        if (a.isSelfRepo !== b.isSelfRepo) return a.isSelfRepo ? -1 : 1;
+        return (sessionCounts.get(b.id) ?? 0) - (sessionCounts.get(a.id) ?? 0);
+      });
+      const keeper = group[0]!;
+      const anySelf = group.some((p) => p.isSelfRepo);
+      if (anySelf) {
+        this.database.db
+          .update(projects)
+          .set({ isSelfRepo: true, name: "Super Mega Pump" })
+          .where(eq(projects.id, keeper.id))
+          .run();
+      }
+      for (const dup of group.slice(1)) {
+        this.database.sqlite
+          .prepare("UPDATE sessions SET project_id = ? WHERE project_id = ?")
+          .run(keeper.id, dup.id);
+        this.database.sqlite
+          .prepare("UPDATE project_folders SET project_id = ? WHERE project_id = ?")
+          .run(keeper.id, dup.id);
+        this.database.sqlite
+          .prepare("UPDATE session_fts SET project_id = ? WHERE project_id = ?")
+          .run(keeper.id, dup.id);
+        this.database.sqlite
+          .prepare("DELETE FROM projects WHERE id = ?")
+          .run(dup.id);
+        mergedCount++;
+      }
+    }
+    return mergedCount;
   }
 
   getSelfProject(): Project | null {

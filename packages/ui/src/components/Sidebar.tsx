@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   Activity,
@@ -22,17 +22,17 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  SlidersHorizontal,
-  Sparkles,
+  Settings,
   Star,
   Trash2,
-  Users,
-  Wrench,
 } from "lucide-react";
 import type { Project, ProjectFolder, Session, SessionStatus } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
+import { useThemeStore } from "../store/useThemeStore.js";
+import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { OriginIcon } from "./OriginIcon.js";
+import { SmpBrandText } from "./SettingsModal.js";
 
 const HISTORY_LIMIT_OPTIONS = [1, 3, 5, 10, 25, 50, 100, 250] as const;
 
@@ -114,10 +114,6 @@ export const Sidebar: React.FC = memo(() => {
     setSidebarHistoryLimit,
     scanActiveProjectHistory,
     discoverExternalProjects,
-    setAccountsModalOpen,
-    openToolsModal,
-    openModelsModal,
-    setSelfEditModalOpen,
   } = usePumpStore(
     useShallow((s) => ({
       transport: s.transport,
@@ -149,12 +145,46 @@ export const Sidebar: React.FC = memo(() => {
       setSidebarHistoryLimit: s.setSidebarHistoryLimit,
       scanActiveProjectHistory: s.scanActiveProjectHistory,
       discoverExternalProjects: s.discoverExternalProjects,
-      setAccountsModalOpen: s.setAccountsModalOpen,
-      openToolsModal: s.openToolsModal,
-      openModelsModal: s.openModelsModal,
-      setSelfEditModalOpen: s.setSelfEditModalOpen,
     })),
   );
+
+  const { openSettingsModal, openIssueModal, openIssueCount } = useThemeStore(
+    useShallow((s) => ({
+      openSettingsModal: s.openSettingsModal,
+      openIssueModal: s.openIssueModal,
+      openIssueCount: s.openIssueCount,
+    })),
+  );
+
+  const {
+    showProjectLogos,
+    logosByProject,
+    openWorkspaceSettings,
+    loadAllLogos,
+    scanLogos,
+  } = useWorkspaceSettingsStore(
+    useShallow((s) => ({
+      showProjectLogos: s.showProjectLogos,
+      logosByProject: s.logosByProject,
+      openWorkspaceSettings: s.openWorkspaceSettings,
+      loadAllLogos: s.loadAllLogos,
+      scanLogos: s.scanLogos,
+    })),
+  );
+
+  const autoScannedRef = useRef(false);
+  useEffect(() => {
+    if (!transport) return;
+    void loadAllLogos(transport).then(() => {
+      if (autoScannedRef.current || !showProjectLogos) return;
+      autoScannedRef.current = true;
+      const currentLogos = useWorkspaceSettingsStore.getState().logosByProject;
+      const missing = projects.some((p) => !currentLogos[p.id]);
+      if (missing && projects.length > 0) {
+        void scanLogos(transport);
+      }
+    });
+  }, [transport, showProjectLogos, projects.length, loadAllLogos, scanLogos]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<
@@ -793,9 +823,7 @@ export const Sidebar: React.FC = memo(() => {
             <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-violet-500 to-cyan-500 text-xs font-bold text-white">
               SM
             </span>
-            <span className="text-sm font-semibold tracking-tight text-slate-100">
-              Super Mega Pump
-            </span>
+            <SmpBrandText className="text-sm" />
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
@@ -805,27 +833,31 @@ export const Sidebar: React.FC = memo(() => {
             )}
           </div>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5" data-report-ignore="">
           <button
-            onClick={openModelsModal}
-            title="Model Routing, Plans & Cost Estimator"
-            className="rounded-md border bg-[#131922] p-1.5 text-slate-300 transition hover:border-cyan-500 hover:text-cyan-300"
+            type="button"
+            onClick={() => openIssueModal({ tab: "report", highlight: null })}
+            title="Report an issue"
+            aria-label="Report an issue"
+            className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#131922] px-1.5 py-1 text-slate-300 transition hover:border-rose-500/60 hover:text-white"
           >
-            <Sparkles className="h-4 w-4" />
+            <span className="smp-issue-dot inline-flex h-4 w-4 items-center justify-center rounded-full bg-rose-600 text-[11px] font-bold leading-none text-white">
+              !
+            </span>
+            {openIssueCount > 0 && (
+              <span className="font-mono text-[10px] text-slate-400">
+                {openIssueCount}
+              </span>
+            )}
           </button>
           <button
-            onClick={() => openToolsModal("global")}
-            title="Global Native, CLI & MCP Tool Permissions"
-            className="rounded-md border bg-[#131922] p-1.5 text-slate-300 transition hover:border-slate-600 hover:text-white"
+            type="button"
+            onClick={() => openSettingsModal("display")}
+            title="Settings & Info"
+            aria-label="Settings & Info"
+            className="rounded-md border border-slate-800 bg-[#131922] p-1.5 text-slate-300 transition hover:border-cyan-500/60 hover:text-white"
           >
-            <SlidersHorizontal className="h-4 w-4" />
-          </button>
-          <button
-            onClick={() => setAccountsModalOpen(true)}
-            title="Manage AI Accounts & CLIs"
-            className="rounded-md border bg-[#131922] p-1.5 text-slate-300 transition hover:border-slate-600 hover:text-white"
-          >
-            <Users className="h-4 w-4" />
+            <Settings className="h-4 w-4" />
           </button>
         </div>
       </div>
@@ -906,9 +938,19 @@ export const Sidebar: React.FC = memo(() => {
       {/* Mode Header */}
       {sidebarTab === "projects" ? (
         <div className="flex items-center justify-between px-3 pt-2 pb-1">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Workspace
-          </span>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Workspace
+            </span>
+            <button
+              type="button"
+              onClick={openWorkspaceSettings}
+              title="Workspace Settings (Project Logos & Preferences)"
+              className="rounded p-0.5 text-slate-500 transition hover:bg-slate-800 hover:text-cyan-300"
+            >
+              <Settings className="h-3 w-3" />
+            </button>
+          </div>
           <div className="flex items-center gap-1">
             <select
               value={sidebarHistoryLimit}
@@ -1281,11 +1323,26 @@ export const Sidebar: React.FC = memo(() => {
                           type="button"
                           onClick={() => void openProjectOverview(project.id, { pin: false })}
                           onDoubleClick={() => void openProjectOverview(project.id, { pin: true })}
-                          title={`Open ${project.name} overview`}
+                          title={`Open ${project.isSelfRepo ? "Super Mega Pump" : project.name} overview`}
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
-                          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                          <span className="truncate">{project.name}</span>
+                          {showProjectLogos &&
+                          logosByProject[project.id]?.selectedLogoDataUrl ? (
+                            <img
+                              src={logosByProject[project.id]!.selectedLogoDataUrl!}
+                              alt=""
+                              className="h-4 w-4 shrink-0 rounded-sm object-contain"
+                            />
+                          ) : (
+                            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                          )}
+                          {project.isSelfRepo ? (
+                            <SmpBrandText className="truncate text-xs" />
+                          ) : (
+                            <span className="truncate">
+                              {project.name.replace(/\s*\(Self\)\s*$/i, "")}
+                            </span>
+                          )}
                         </button>
                       </div>
 
@@ -1518,17 +1575,6 @@ export const Sidebar: React.FC = memo(() => {
                 </>
               );
             })()}
-      </div>
-
-      {/* Footer: Modify Super Mega Pump */}
-      <div className="border-t p-2.5">
-        <button
-          onClick={() => setSelfEditModalOpen(true)}
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs font-medium text-violet-200 transition hover:bg-violet-500/20"
-        >
-          <Wrench className="h-3.5 w-3.5 text-violet-300" />
-          Modify Super Mega Pump
-        </button>
       </div>
     </aside>
   );

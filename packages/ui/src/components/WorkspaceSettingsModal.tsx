@@ -1,0 +1,405 @@
+import React, { memo, useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import {
+  Check,
+  FolderGit2,
+  FolderSearch,
+  Image as ImageIcon,
+  Loader2,
+  RefreshCw,
+  Search,
+  Settings,
+  Sparkles,
+  Upload,
+  X,
+} from "lucide-react";
+import type { Project } from "@pump/shared";
+import { usePumpStore } from "../store/usePumpStore.js";
+import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
+import { SmpBrandText } from "./SettingsModal.js";
+
+export const WorkspaceSettingsModal: React.FC = memo(() => {
+  const { transport, projects } = usePumpStore(
+    useShallow((s) => ({
+      transport: s.transport,
+      projects: s.projects,
+    })),
+  );
+  const {
+    open,
+    showProjectLogos,
+    logosByProject,
+    scanningLogos,
+    setShowProjectLogos,
+    close,
+    loadAllLogos,
+    scanLogos,
+    selectLogo,
+  } = useWorkspaceSettingsStore(
+    useShallow((s) => ({
+      open: s.workspaceSettingsOpen,
+      showProjectLogos: s.showProjectLogos,
+      logosByProject: s.logosByProject,
+      scanningLogos: s.scanningLogos,
+      setShowProjectLogos: s.setShowProjectLogos,
+      close: s.closeWorkspaceSettings,
+      loadAllLogos: s.loadAllLogos,
+      scanLogos: s.scanLogos,
+      selectLogo: s.selectLogo,
+    })),
+  );
+
+  const [browsingProjectId, setBrowsingProjectId] = useState<string | null>(
+    null,
+  );
+  const [imageQuery, setImageQuery] = useState("");
+  const [projectImages, setProjectImages] = useState<
+    Array<{ relativePath: string; name: string; size: number; dataUrl: string }>
+  >([]);
+  const [loadingImages, setLoadingImages] = useState(false);
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadTargetProjectRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (open && transport) {
+      void loadAllLogos(transport);
+    }
+  }, [open, transport, loadAllLogos]);
+
+  useEffect(() => {
+    if (!browsingProjectId || !transport) return;
+    let cancelled = false;
+    setLoadingImages(true);
+    const timer = setTimeout(() => {
+      void transport
+        .call("logos.listProjectImages", {
+          projectId: browsingProjectId,
+          query: imageQuery.trim() || undefined,
+        })
+        .then((res) => {
+          if (!cancelled) setProjectImages(res.images);
+        })
+        .catch(() => {
+          if (!cancelled) setProjectImages([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingImages(false);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [browsingProjectId, imageQuery, transport]);
+
+  if (!open) return null;
+
+  const handleScanAll = async () => {
+    setScanMessage(null);
+    const count = await scanLogos(transport);
+    setScanMessage(`Scanned ${count} local project${count === 1 ? "" : "s"} for logos.`);
+  };
+
+  const handleUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const pid = uploadTargetProjectRef.current;
+    e.target.value = "";
+    if (!file || !pid || !transport) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const comma = dataUrl.indexOf(",");
+      if (comma < 0) return;
+      const base64 = dataUrl.slice(comma + 1);
+      void selectLogo(transport, {
+        projectId: pid,
+        customImage: {
+          name: file.name,
+          mimeType: file.type || "image/png",
+          base64,
+        },
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const browsingProject: Project | null = browsingProjectId
+    ? projects.find((p) => p.id === browsingProjectId) ?? null
+    : null;
+
+  return (
+    <div
+      data-report-ignore=""
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      onClick={close}
+    >
+      <input
+        ref={uploadInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleUploadFile}
+      />
+      <div
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border bg-[#0d1117] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Settings className="h-4 w-4 text-cyan-400" />
+            <h2 className="text-sm font-semibold text-white">
+              Workspace Settings
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={close}
+            title="Close"
+            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+          {/* Toggle: Per-project logo icons */}
+          <div className="rounded-xl border border-slate-800 bg-[#090b10] p-4">
+            <label className="flex cursor-pointer items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-slate-100">
+                  Show per-project logo icons
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Automatically scan local projects for app icons &amp; logos and
+                  display them in the workspace sidebar.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={showProjectLogos}
+                onChange={(e) => setShowProjectLogos(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-cyan-500"
+              />
+            </label>
+
+            {showProjectLogos && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
+                <button
+                  type="button"
+                  disabled={scanningLogos}
+                  onClick={() => void handleScanAll()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-cyan-500 disabled:opacity-50"
+                >
+                  {scanningLogos ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {scanningLogos
+                    ? "Scanning projects for logos…"
+                    : "Scan Local Projects for Logos"}
+                </button>
+                {scanMessage && (
+                  <span className="text-[11px] text-emerald-400">
+                    {scanMessage}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Searchable project file image picker */}
+          {browsingProject && (
+            <div className="rounded-xl border border-cyan-500/40 bg-[#090b10] p-4">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-cyan-200">
+                  <ImageIcon className="h-3.5 w-3.5 text-cyan-400" />
+                  <span>Select logo from {browsingProject.name} files</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBrowsingProjectId(null);
+                    setImageQuery("");
+                  }}
+                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="relative mb-3">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                <input
+                  type="text"
+                  value={imageQuery}
+                  onChange={(e) => setImageQuery(e.target.value)}
+                  placeholder="Search images in project (e.g. logo, icon, favicon)..."
+                  className="w-full rounded-lg border border-slate-800 bg-[#0d1117] py-1.5 pl-8 pr-3 text-xs text-slate-200 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+              {loadingImages ? (
+                <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+                  Scanning project image files…
+                </div>
+              ) : projectImages.length === 0 ? (
+                <p className="py-4 text-center text-xs text-slate-500">
+                  No matching images found in this project.
+                </p>
+              ) : (
+                <div className="grid max-h-56 grid-cols-3 gap-2 overflow-y-auto sm:grid-cols-4">
+                  {projectImages.map((img) => (
+                    <button
+                      key={img.relativePath}
+                      type="button"
+                      onClick={() => {
+                        void selectLogo(transport, {
+                          projectId: browsingProject.id,
+                          projectRelativePath: img.relativePath,
+                        });
+                        setBrowsingProjectId(null);
+                      }}
+                      title={img.relativePath}
+                      className="flex flex-col items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0d1117] p-2 text-center transition hover:border-cyan-500"
+                    >
+                      <img
+                        src={img.dataUrl}
+                        alt={img.name}
+                        className="h-10 w-10 rounded object-contain"
+                      />
+                      <span className="w-full truncate text-[10px] text-slate-300">
+                        {img.name}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Per-project logos list */}
+          {showProjectLogos && projects.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Project Logos ({projects.length})
+              </div>
+              {projects.map((proj) => {
+                const logoState = logosByProject[proj.id];
+                const candidates = logoState?.candidates ?? [];
+                return (
+                  <div
+                    key={proj.id}
+                    className="rounded-xl border border-slate-800 bg-[#090b10] p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        {logoState?.selectedLogoDataUrl ? (
+                          <img
+                            src={logoState.selectedLogoDataUrl}
+                            alt={proj.name}
+                            className="h-6 w-6 shrink-0 rounded object-contain bg-slate-900/60 p-0.5"
+                          />
+                        ) : (
+                          <FolderGit2 className="h-5 w-5 shrink-0 text-cyan-400" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-slate-100">
+                            {proj.isSelfRepo ? <SmpBrandText /> : proj.name}
+                          </div>
+                          <div className="truncate text-[10px] text-slate-500">
+                            {candidates.length > 0
+                              ? `${candidates.length} logo candidate${candidates.length === 1 ? "" : "s"} saved`
+                              : "Using default folder icon"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void scanLogos(transport, proj.id)}
+                          disabled={scanningLogos}
+                          title="Rescan this project for logos"
+                          className="rounded border border-slate-800 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBrowsingProjectId(proj.id);
+                            setImageQuery("");
+                          }}
+                          title="Search and select from project image files"
+                          className="inline-flex items-center gap-1 rounded border border-slate-800 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-cyan-300"
+                        >
+                          <FolderSearch className="h-3 w-3" />
+                          <span>From files</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            uploadTargetProjectRef.current = proj.id;
+                            uploadInputRef.current?.click();
+                          }}
+                          title="Upload custom logo image"
+                          className="inline-flex items-center gap-1 rounded border border-slate-800 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-emerald-300"
+                        >
+                          <Upload className="h-3 w-3" />
+                          <span>Upload</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Multiple detected candidates selector */}
+                    {candidates.length > 1 && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 pt-2">
+                        <span className="text-[10px] text-slate-500">
+                          Detected logos:
+                        </span>
+                        {candidates.map((cand) => {
+                          const isSelected =
+                            cand.id === logoState?.selectedLogoId;
+                          return (
+                            <button
+                              key={cand.id}
+                              type="button"
+                              onClick={() =>
+                                void selectLogo(transport, {
+                                  projectId: proj.id,
+                                  candidateId: cand.id,
+                                })
+                              }
+                              title={`${cand.label} (${cand.sourcePath})`}
+                              className={`relative rounded-lg border p-1 transition ${
+                                isSelected
+                                  ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
+                                  : "border-slate-800 bg-[#0d1117] hover:border-slate-600"
+                              }`}
+                            >
+                              <img
+                                src={cand.dataUrl}
+                                alt={cand.label}
+                                className="h-7 w-7 rounded object-contain"
+                              />
+                              {isSelected && (
+                                <span className="absolute -right-1 -top-1 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-cyan-400 text-slate-950">
+                                  <Check className="h-2.5 w-2.5" />
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});

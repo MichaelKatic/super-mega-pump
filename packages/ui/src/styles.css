@@ -2,6 +2,17 @@
 @import "@xterm/xterm/css/xterm.css";
 @source "./**/*.{ts,tsx}";
 
+:root {
+  --smp-bg: #090b10;
+  --smp-panel: #0d1117;
+  --smp-surface: #131922;
+  --smp-border: #1f2633;
+  --smp-accent: #22d3ee;
+  --smp-accent-2: #a855f7;
+  --smp-text: #e6edf3;
+  --smp-muted: #94a3b8;
+}
+
 @layer base {
   html,
   body,
@@ -9,14 +20,14 @@
     height: 100%;
     overflow: hidden;
     margin: 0;
-    background-color: #090b10;
-    color: #e6edf3;
+    background-color: var(--smp-bg);
+    color: var(--smp-text);
     font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
 
   * {
-    border-color: #1f2633;
+    border-color: var(--smp-border);
   }
 }
 
@@ -265,4 +276,125 @@
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
   animation: smp-wash-right-soft 720ms cubic-bezier(0.42, 0, 0.2, 1) forwards;
+}
+
+/* ── Theme & Light/Dark Mode Surface Mapping ─────────────────────────── */
+html[data-theme] .bg-\[\#090b10\],
+html[data-theme] .bg-\[\#090b10\]\/70,
+html[data-theme] .bg-\[\#090b10\]\/80 {
+  background-color: var(--smp-bg) !important;
+}
+
+html[data-theme] .bg-\[\#0d1117\],
+html[data-theme] .bg-\[\#0d1117\]\/60,
+html[data-theme] .bg-\[\#0d1117\]\/70,
+html[data-theme] .bg-\[\#0d1117\]\/80,
+html[data-theme] .bg-\[\#0d1117\]\/90 {
+  background-color: var(--smp-panel) !important;
+}
+
+html[data-theme] .bg-\[\#0b0e14\],
+html[data-theme] .bg-\[\#0b0f17\],
+html[data-theme] .bg-\[\#131922\] {
+  background-color: var(--smp-surface) !important;
+}
+
+html[data-theme] .border-slate-800,
+html[data-theme] .border-slate-800\/80,
+html[data-theme] .border-slate-800\/90,
+html[data-theme] .border-slate-700,
+html[data-theme] .border-slate-700\/80 {
+  border-color: var(--smp-border) !important;
+}
+
+/* Light mode readable text & subtle surface inversion */
+html[data-mode="light"] .text-white,
+html[data-mode="light"] .text-slate-100 {
+  color: var(--smp-text) !important;
+}
+
+html[data-mode="light"] .text-slate-200 {
+  color: color-mix(in srgb, var(--smp-text) 90%, var(--smp-muted)) !important;
+}
+
+html[data-mode="light"] .text-slate-300 {
+  color: color-mix(in srgb, var(--smp-text) 78%, var(--smp-muted)) !important;
+}
+
+html[data-mode="light"] .text-slate-400,
+html[data-mode="light"] .text-slate-500 {
+  color: var(--smp-muted) !important;
+}
+
+html[data-mode="light"] .bg-slate-800,
+html[data-mode="light"] .bg-slate-800\/80,
+html[data-mode="light"] .bg-slate-800\/70,
+html[data-mode="light"] .bg-slate-800\/60,
+html[data-mode="light"] .bg-slate-900,
+html[data-mode="light"] .bg-slate-900\/80 {
+  background-color: var(--smp-surface) !important;
+}
+
+html[data-mode="light"] .hover\:bg-slate-800:hover,
+html[data-mode="light"] .hover\:bg-slate-800\/80:hover,
+html[data-mode="light"] .hover\:bg-slate-800\/60:hover,
+html[data-mode="light"] .hover\:bg-slate-800\/50:hover {
+  background-color: color-mix(in srgb, var(--smp-border) 55%, transparent) !important;
+}
+
+html[data-mode="light"] ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--smp-muted) 45%, transparent);
+}
+
+/* Keep explicit bright text on solid colored buttons readable in light mode */
+html[data-mode="light"] button.bg-emerald-600,
+html[data-mode="light"] button.bg-rose-600,
+html[data-mode="light"] button.bg-cyan-600,
+html[data-mode="light"] button.bg-amber-600,
+html[data-mode="light"] .smp-issue-dot {
+  color: #ffffff !important;
+}
+
+/* ── Issue Reporter Highlight Flag & Mark ────────────────────────────── */
+@keyframes smp-issue-flag-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.smp-issue-flag {
+  position: fixed;
+  z-index: 90;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: #e11d48;
+  color: #ffffff;
+  font: 700 15px/26px system-ui, -apple-system, sans-serif;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
+  animation: smp-issue-flag-pop 140ms ease-out;
+}
+
+.smp-issue-flag:hover,
+.smp-issue-flag:focus-visible {
+  transform: scale(1.12);
+  background: #f43f5e;
+}
+
+.smp-issue-mark {
+  background: transparent;
+  color: inherit;
+  box-shadow: 0 0 0 2px #e11d48;
+  border-radius: 3px;
+  padding: 0 2px;
 }

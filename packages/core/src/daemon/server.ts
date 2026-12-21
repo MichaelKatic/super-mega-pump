@@ -2,14 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import type {
-  DaemonBroadcast,
-  DaemonMethod,
-  DaemonMethodMap,
-  DaemonStatus,
-  RpcErrorEnvelope,
-  RpcRequestEnvelope,
-  RpcResponseEnvelope,
+import {
+  SMP_VERSION,
+  type DaemonBroadcast,
+  type DaemonMethod,
+  type DaemonMethodMap,
+  type DaemonStatus,
+  type RpcErrorEnvelope,
+  type RpcRequestEnvelope,
+  type RpcResponseEnvelope,
 } from "@pump/shared";
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
@@ -29,10 +30,21 @@ import {
   stageFiles,
   unstageFiles,
 } from "../git/gitService.js";
+import {
+  createGitHubIssue,
+  listGitHubIssues,
+  updateGitHubIssueState,
+} from "../issues/githubIssues.js";
 import { ModelRoutingManager } from "../models/modelRouter.js";
 import { AiNotesManager } from "../notes/aiNotesManager.js";
 import { PtyManager } from "../pty/ptyManager.js";
 import { ProcessManager } from "../processes/processManager.js";
+import {
+  listAllProjectLogos,
+  listProjectImagesForPicker,
+  scanProjectLogos,
+  selectProjectLogo,
+} from "../projects/projectLogoScanner.js";
 import {
   getCachedOrCollectProjectOverview,
   prewarmAllProjectOverviews,
@@ -57,7 +69,7 @@ export interface PumpDaemonHandle {
   close: () => Promise<void>;
 }
 
-const DAEMON_VERSION = "0.1.0";
+const DAEMON_VERSION = SMP_VERSION;
 
 const RpcEnvelopeSchema = z.object({
   id: z.string().min(1),
@@ -139,6 +151,17 @@ export async function startPumpDaemon(options?: {
     (notesState) => broadcast({ event: "notes.updated", data: notesState }),
     (activity) => broadcast({ event: "session.activity", data: activity }),
   );
+
+  // Merge any duplicate projects pointing at the same folder (e.g. case-variant Windows paths)
+  // and ensure the Super Mega Pump self-project exists so users can modify SMP directly.
+  try {
+    store.deduplicateProjectsByRootPath();
+    if (detectSelfRepoPath()) {
+      void ensureSelfProject(store).catch(() => {});
+    }
+  } catch {
+    // Non-fatal
+  }
 
   // Reconcile any orphaned 'running' sessions from an ungraceful crash
   for (const s of store.listSessions()) {
@@ -272,6 +295,8 @@ export async function startPumpDaemon(options?: {
         } catch {
           // Non-fatal if external scraper fails
         }
+        // Auto-scan newly added project for logos in the background
+        void scanProjectLogos(paths, proj, false).catch(() => {});
         return proj as DaemonMethodMap[M]["result"];
       }
 
@@ -1053,6 +1078,69 @@ export async function startPumpDaemon(options?: {
         await fs.promises.writeFile(target, p.content, "utf8");
         const st = await fs.promises.stat(target);
         return { ok: true, size: st.size } as DaemonMethodMap[M]["result"];
+      }
+
+      case "issues.list": {
+        const p = params as DaemonMethodMap["issues.list"]["params"];
+        return (await listGitHubIssues(p)) as DaemonMethodMap[M]["result"];
+      }
+
+      case "issues.create": {
+        const p = params as DaemonMethodMap["issues.create"]["params"];
+        return (await createGitHubIssue(p)) as DaemonMethodMap[M]["result"];
+      }
+
+      case "issues.updateState": {
+        const p = params as DaemonMethodMap["issues.updateState"]["params"];
+        return (await updateGitHubIssueState(p)) as DaemonMethodMap[M]["result"];
+      }
+
+      case "logos.listAll": {
+        return listAllProjectLogos(
+          paths,
+          store.listProjects(),
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "logos.scan": {
+        const p = params as DaemonMethodMap["logos.scan"]["params"];
+        const allProjects = store.listProjects();
+        const targets = p.projectId
+          ? allProjects.filter((proj) => proj.id === p.projectId)
+          : allProjects;
+        let scannedCount = 0;
+        for (const proj of targets) {
+          try {
+            await scanProjectLogos(paths, proj, targets.length <= 3);
+            scannedCount++;
+          } catch {
+            // Skip unreadable project
+          }
+        }
+        return {
+          scannedCount,
+          logosByProject: listAllProjectLogos(paths, allProjects),
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "logos.listProjectImages": {
+        const p = params as DaemonMethodMap["logos.listProjectImages"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return {
+          images: listProjectImagesForPicker(project, p.query),
+        } as DaemonMethodMap[M]["result"];
+      }
+
+      case "logos.select": {
+        const p = params as DaemonMethodMap["logos.select"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const view = selectProjectLogo(paths, project, p);
+        return {
+          projectId: project.id,
+          ...view,
+        } as DaemonMethodMap[M]["result"];
       }
     }
   };

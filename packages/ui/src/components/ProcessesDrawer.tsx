@@ -9,9 +9,11 @@ import {
   RotateCw,
   Server,
   Square,
+  Star,
   Trash2,
 } from "lucide-react";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { RunnerIcon } from "./RunnerIcon.js";
 
 export const ProcessesDrawer: React.FC = memo(() => {
@@ -48,6 +50,15 @@ export const ProcessesDrawer: React.FC = memo(() => {
   const [scope, setScope] = useState<"all" | "project">("all");
   const [customCmd, setCustomCmd] = useState("");
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const { starredRunsByProject, toggleStarredRun } = useWorkspaceSettingsStore(
+    useShallow((s) => ({
+      starredRunsByProject: s.starredRunsByProject,
+      toggleStarredRun: s.toggleStarredRun,
+    })),
+  );
+  const starredSet = new Set(
+    activeProjectId ? (starredRunsByProject[activeProjectId] ?? []) : [],
+  );
 
   const selectedProc =
     processes.find((p) => p.id === activeProcessId) ?? processes[0] ?? null;
@@ -64,11 +75,14 @@ export const ProcessesDrawer: React.FC = memo(() => {
   );
 
   const shortcuts = runnersSnapshot?.shortcuts ?? [];
-  const serverShortcuts = shortcuts.filter((s) => s.category === "server");
-  const testShortcuts = shortcuts.filter((s) => s.category === "test");
-  const otherShortcuts = shortcuts.filter(
-    (s) => s.category === "build" || s.category === "other",
-  );
+  const orderedShortcuts = [...shortcuts].sort((a, b) => {
+    const aStar = starredSet.has(a.id) ? 1 : 0;
+    const bStar = starredSet.has(b.id) ? 1 : 0;
+    if (aStar !== bStar) return bStar - aStar;
+    const catRank = (c: string) =>
+      c === "server" ? 0 : c === "test" ? 1 : 2;
+    return catRank(a.category) - catRank(b.category);
+  });
 
   const handleRunCustom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -135,47 +149,61 @@ export const ProcessesDrawer: React.FC = memo(() => {
         </div>
       </div>
 
-      {/* Auto-detected Shortcut Buttons + Custom Command */}
+      {/* Auto-detected Shortcut Buttons + Custom Command (Starred first) */}
       {activeProjectId && (
         <div className="flex flex-wrap items-center gap-1.5 border-b bg-[#0b0e14] px-3.5 py-2">
-          {serverShortcuts.map((s) => (
-            <button
-              key={s.id}
-              onClick={() => void runShortcut(s)}
-              title={s.commandLine}
-              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
-            >
-              <RunnerIcon kind={s.runnerKind} />
-              <Play className="h-3 w-3 text-emerald-400" />
-              <span>{s.label}</span>
-            </button>
-          ))}
-
-          {testShortcuts.map((s) => (
-            <button
-              key={s.id}
-              onClick={() => void runShortcut(s)}
-              title={s.commandLine}
-              className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20"
-            >
-              <RunnerIcon kind={s.runnerKind} />
-              <FlaskConical className="h-3 w-3 text-cyan-400" />
-              <span>{s.label}</span>
-            </button>
-          ))}
-
-          {otherShortcuts.map((s) => (
-            <button
-              key={s.id}
-              onClick={() => void runShortcut(s)}
-              title={s.commandLine}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-[#131922] px-2 py-1 text-[11px] text-slate-200 hover:border-slate-500"
-            >
-              <RunnerIcon kind={s.runnerKind} />
-              <Hammer className="h-3 w-3 text-slate-400" />
-              <span>{s.label}</span>
-            </button>
-          ))}
+          {orderedShortcuts.map((s) => {
+            const isStarred = starredSet.has(s.id);
+            const pillStyle =
+              s.category === "server"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                : s.category === "test"
+                  ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
+                  : "border-slate-700/80 bg-[#131922] text-slate-200 hover:border-slate-500";
+            return (
+              <div
+                key={s.id}
+                className={`inline-flex items-center rounded-md border text-[11px] font-medium transition ${pillStyle} ${
+                  isStarred ? "ring-1 ring-amber-400/40" : ""
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleStarredRun(activeProjectId, s.id)}
+                  title={
+                    isStarred
+                      ? "Unstar run operation"
+                      : "Star run operation (pins to front and shows on Project Dashboard)"
+                  }
+                  className={`rounded-l-md px-1.5 py-1 transition ${
+                    isStarred
+                      ? "text-amber-400 hover:text-amber-300"
+                      : "text-slate-500 hover:text-amber-300"
+                  }`}
+                >
+                  <Star
+                    className={`h-3 w-3 ${isStarred ? "fill-amber-400" : ""}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runShortcut(s)}
+                  title={s.commandLine}
+                  className="inline-flex items-center gap-1.5 rounded-r-md py-1 pl-0.5 pr-2"
+                >
+                  <RunnerIcon kind={s.runnerKind} />
+                  {s.category === "server" ? (
+                    <Play className="h-3 w-3 text-emerald-400" />
+                  ) : s.category === "test" ? (
+                    <FlaskConical className="h-3 w-3 text-cyan-400" />
+                  ) : (
+                    <Hammer className="h-3 w-3 text-slate-400" />
+                  )}
+                  <span>{s.label}</span>
+                </button>
+              </div>
+            );
+          })}
 
           <form
             onSubmit={(e) => void handleRunCustom(e)}

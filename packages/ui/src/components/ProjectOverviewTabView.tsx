@@ -1,8 +1,9 @@
-import React, { memo, useEffect } from "react";
+import React, { memo, useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   BookOpen,
   Calendar,
+  ExternalLink,
   Eye,
   FileCode2,
   FolderGit2,
@@ -15,12 +16,23 @@ import {
   Play,
   RefreshCw,
   Sparkles,
+  Square,
+  Star,
   Users,
 } from "lucide-react";
-import type { ProjectFileActivityStat } from "@pump/shared";
+import type {
+  GitHubIssueItem,
+  ProjectFileActivityStat,
+  ProjectRunnersSnapshot,
+} from "@pump/shared";
 import { useDockLayoutStore } from "../layout/useDockLayoutStore.js";
+import { openLinkWithMode } from "../store/useLinkPrefsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
+import { useThemeStore } from "../store/useThemeStore.js";
+import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
+import { RunnerIcon } from "./RunnerIcon.js";
+import { SmpBrandText } from "./SettingsModal.js";
 
 function formatDate(ts: number | null): string {
   if (!ts) return "—";
@@ -61,29 +73,91 @@ function originLabel(origin: string): string {
 export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
   ({ projectId }) => {
     const {
+      transport,
       projects,
       overview,
       loading,
       connected,
+      processes,
+      runShortcut,
+      stopProcess,
       refreshProjectOverview,
       openFileTab,
     } = usePumpStore(
       useShallow((s) => ({
+        transport: s.transport,
         projects: s.projects,
         overview: s.projectOverviewByProjectId[projectId] ?? null,
         loading: Boolean(s.projectOverviewLoadingById[projectId]),
         connected: s.connected,
+        processes: s.processes,
+        runShortcut: s.runShortcut,
+        stopProcess: s.stopProcess,
         refreshProjectOverview: s.refreshProjectOverview,
         openFileTab: s.openFileTab,
       })),
     );
 
+    const openIssueModal = useThemeStore((s) => s.openIssueModal);
+    const { starredRunsByProject, toggleStarredRun } =
+      useWorkspaceSettingsStore(
+        useShallow((s) => ({
+          starredRunsByProject: s.starredRunsByProject,
+          toggleStarredRun: s.toggleStarredRun,
+        })),
+      );
+
     const project = projects.find((p) => p.id === projectId) ?? null;
+    const [projectRunners, setProjectRunners] =
+      useState<ProjectRunnersSnapshot | null>(null);
+    const [smpIssues, setSmpIssues] = useState<GitHubIssueItem[]>([]);
+    const [loadingSmpIssues, setLoadingSmpIssues] = useState(false);
 
     useEffect(() => {
       if (!connected || overview || loading) return;
       void refreshProjectOverview(projectId);
     }, [connected, overview, loading, projectId, refreshProjectOverview]);
+
+    useEffect(() => {
+      if (!transport || !connected) return;
+      let cancelled = false;
+      void transport
+        .call("processes.shortcuts", { projectId })
+        .then((snap) => {
+          if (!cancelled) setProjectRunners(snap);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [transport, connected, projectId]);
+
+    useEffect(() => {
+      if (!transport || !connected || !project?.isSelfRepo) return;
+      let cancelled = false;
+      setLoadingSmpIssues(true);
+      void transport
+        .call("issues.list", { state: "all" })
+        .then((res) => {
+          if (!cancelled) setSmpIssues(res.issues);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setLoadingSmpIssues(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [transport, connected, project?.isSelfRepo]);
+
+    const starredRunIds = new Set(starredRunsByProject[projectId] ?? []);
+    const projectProcesses = processes.filter((p) => p.projectId === projectId);
+    const starredShortcuts = (projectRunners?.shortcuts ?? []).filter((s) =>
+      starredRunIds.has(s.id),
+    );
+    const activeProjectProcesses = projectProcesses.filter(
+      (p) => p.status === "running",
+    );
 
     const renderFileList = (
       title: string,
@@ -147,7 +221,14 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
             <div className="flex items-center gap-2">
               <FolderGit2 className="h-4 w-4 shrink-0 text-cyan-400" />
               <h1 className="truncate text-sm font-semibold text-white">
-                {overview?.projectName ?? project?.name ?? "Project Overview"}
+                {project?.isSelfRepo ? (
+                  <SmpBrandText />
+                ) : (
+                  (overview?.projectName ?? project?.name ?? "Project Overview").replace(
+                    /\s*\(Self\)\s*$/i,
+                    "",
+                  )
+                )}
               </h1>
               {overview?.defaultBranch && (
                 <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
@@ -458,21 +539,123 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                   )}
                 </div>
 
-                {/* Run Commands History */}
+                {/* Runs Section: Starred & Active Runs + Recent History */}
                 <div className="rounded-xl border border-slate-800/90 bg-[#0d1117] p-4">
                   <div className="mb-3 flex items-center justify-between">
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                      <FileCode2 className="h-3.5 w-3.5 text-cyan-400" />
-                      <span>Run Commands ({overview.runs.totalCommands})</span>
+                      <Play className="h-3.5 w-3.5 text-emerald-400" />
+                      <span>Runs ({overview.runs.totalCommands})</span>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => useDockLayoutStore.getState().openTool("run")}
+                      className="text-[11px] text-cyan-400 hover:underline"
+                    >
+                      Open Run tab →
+                    </button>
                   </div>
-                  {overview.runs.recentCommands.length === 0 ? (
-                    <p className="text-[11px] text-slate-500">
-                      No run commands executed from Super Mega Pump yet.
-                    </p>
-                  ) : (
+
+                  {/* Starred Run Operations */}
+                  <div className="mb-3">
+                    <div className="mb-1.5 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-amber-300/90">
+                      <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
+                      <span>Starred Runs</span>
+                    </div>
+                    {starredShortcuts.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-slate-800 px-2.5 py-2 text-[11px] text-slate-500">
+                        Star run operations in the Run tab to pin them here and at the top of Run.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {starredShortcuts.map((sc) => {
+                          const runningProc = activeProjectProcesses.find(
+                            (p) =>
+                              p.command === sc.commandLine || p.label === sc.label,
+                          );
+                          return (
+                            <div
+                              key={sc.id}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleStarredRun(projectId, sc.id)}
+                                  title="Unstar run operation"
+                                  className="text-amber-400 hover:text-amber-300"
+                                >
+                                  <Star className="h-3 w-3 fill-amber-400" />
+                                </button>
+                                <RunnerIcon kind={sc.runnerKind} />
+                                <span className="truncate font-medium text-slate-200">
+                                  {sc.label}
+                                </span>
+                                {runningProc && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-400">
+                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                                    running
+                                  </span>
+                                )}
+                              </div>
+                              {runningProc ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void stopProcess(runningProc.id)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded bg-rose-600/20 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-600/30"
+                                >
+                                  <Square className="h-2.5 w-2.5 fill-current" />
+                                  Stop
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void runShortcut(sc)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-600/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-600/30"
+                                >
+                                  <Play className="h-2.5 w-2.5 fill-current" />
+                                  Start
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Active running processes */}
+                  {activeProjectProcesses.length > 0 && (
+                    <div className="mb-3 space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                        Active Processes ({activeProjectProcesses.length})
+                      </div>
+                      {activeProjectProcesses.map((proc) => (
+                        <div
+                          key={proc.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-1 text-[11px]"
+                        >
+                          <span className="truncate font-mono text-emerald-200">
+                            {proc.label || proc.command}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void stopProcess(proc.id)}
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            Stop
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Recent Run Commands */}
+                  {overview.runs.recentCommands.length > 0 && (
                     <div className="space-y-1.5">
-                      {overview.runs.recentCommands.slice(0, 8).map((r, idx) => (
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        Recent Runs
+                      </div>
+                      {overview.runs.recentCommands.slice(0, 5).map((r, idx) => (
                         <div
                           key={`${r.startedAt}-${idx}`}
                           className="rounded-md border border-slate-800/70 bg-[#090b10] px-2.5 py-1.5"
@@ -490,6 +673,94 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                   )}
                 </div>
               </div>
+
+              {/* SMP-Only: User-Submitted Issues Section (GitHub Issues) */}
+              {project?.isSelfRepo && (
+                <div className="rounded-xl border border-rose-500/25 bg-[#0d1117] p-4">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                      <span className="smp-issue-dot inline-flex h-4 w-4 items-center justify-center rounded-full bg-rose-600 text-[10px] font-bold text-white">
+                        !
+                      </span>
+                      <span>
+                        <SmpBrandText /> — User Submitted Issues (
+                        {smpIssues.filter((i) => i.state === "open").length}{" "}
+                        open)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openIssueModal({ tab: "report", highlight: null })
+                        }
+                        className="rounded-md bg-rose-600/20 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-600/30"
+                      >
+                        + Report Issue
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openIssueModal({ tab: "list" })}
+                        className="text-[11px] text-cyan-400 hover:underline"
+                      >
+                        View all →
+                      </button>
+                    </div>
+                  </div>
+                  {loadingSmpIssues && smpIssues.length === 0 ? (
+                    <div className="flex items-center gap-2 py-4 text-xs text-slate-400">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                      Loading GitHub issues…
+                    </div>
+                  ) : smpIssues.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No issues submitted yet. Highlight any text or click the
+                      red ! button in the header to submit one.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                      {smpIssues.slice(0, 8).map((iss) => (
+                        <button
+                          key={iss.number}
+                          type="button"
+                          onClick={() => openLinkWithMode(iss.url, "external")}
+                          className="flex flex-col justify-between rounded-lg border border-slate-800 bg-[#090b10] p-2.5 text-left transition hover:border-cyan-500/50"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                                  iss.state === "open"
+                                    ? "bg-rose-500/15 text-rose-300"
+                                    : "bg-emerald-500/15 text-emerald-300"
+                                }`}
+                              >
+                                {iss.state === "open" ? "Open" : "Closed"}
+                              </span>
+                              <span className="font-mono text-[10px] text-slate-500">
+                                #{iss.number}
+                              </span>
+                              {iss.component && (
+                                <span className="rounded bg-cyan-500/10 px-1 py-0.5 font-mono text-[9px] text-cyan-300">
+                                  {iss.component}
+                                </span>
+                              )}
+                            </div>
+                            <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" />
+                          </div>
+                          <div className="mt-1 line-clamp-1 text-xs font-medium text-slate-100">
+                            {iss.title}
+                          </div>
+                          <div className="mt-1 text-[10px] text-slate-500">
+                            by {iss.author}
+                            {iss.version ? ` · v${iss.version}` : ""}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

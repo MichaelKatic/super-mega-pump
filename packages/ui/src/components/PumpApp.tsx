@@ -33,11 +33,14 @@ import { usePumpStore } from "../store/usePumpStore.js";
 import { AiNotesPanel } from "./AiNotesPanel.js";
 import { ExplorerPanel } from "./ExplorerPanel.js";
 import { LinkSettingsModal } from "./LinkSettingsModal.js";
+import { IssueReporter } from "./IssueReporter.js";
 import { PausedBanner } from "./PausedBanner.js";
 import { ReviewPanel } from "./ReviewPanel.js";
+import { SettingsModal } from "./SettingsModal.js";
 import { Sidebar } from "./Sidebar.js";
 import { StartupIntro } from "./StartupIntro.js";
 import { TopToolbar } from "./TopToolbar.js";
+import { WorkspaceSettingsModal } from "./WorkspaceSettingsModal.js";
 import { WorkspaceTabs } from "./WorkspaceTabs.js";
 
 const AccountsModal = lazy(() =>
@@ -460,6 +463,9 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
           </button>
         </div>
       )}
+      <SettingsModal />
+      <WorkspaceSettingsModal />
+      <IssueReporter />
       <StartupIntro />
     </div>
   );

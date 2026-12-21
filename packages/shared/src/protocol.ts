@@ -1,4 +1,9 @@
 import type {
+  GitHubIssueItem,
+  IssueCategoryId,
+  IssueHighlight,
+} from "./version.js";
+import type {
   AccountProfile,
   AiNotesChangeProposal,
   AudioTranscriptionResult,
@@ -478,6 +483,102 @@ export type DaemonMethodMap = {
   "fs.writeFile": {
     params: { projectId: string; relativePath: string; content: string };
     result: { ok: true; size: number };
+  };
+  "issues.list": {
+    params: { state?: "open" | "closed" | "all"; forceRefresh?: boolean };
+    result: {
+      issues: GitHubIssueItem[];
+      repo: string;
+      authenticated: boolean;
+      error?: string;
+    };
+  };
+  "issues.create": {
+    params: {
+      category: IssueCategoryId | null;
+      component: string | null;
+      note: string;
+      highlights: IssueHighlight[];
+      appVersion?: string;
+      viewContext?: string;
+      viewport?: { w: number; h: number };
+    };
+    result: { issue: GitHubIssueItem; aiSummarized: boolean };
+  };
+  "issues.updateState": {
+    params: {
+      issueNumber: number;
+      state: "open" | "closed";
+      resolutionComment?: string;
+      fixedInVersion?: string;
+    };
+    result: { issue: GitHubIssueItem };
+  };
+  "logos.listAll": {
+    params: Record<string, never>;
+    result: Record<
+      string,
+      {
+        selectedLogoDataUrl: string | null;
+        selectedLogoId: string | null;
+        candidates: Array<{
+          id: string;
+          label: string;
+          sourcePath: string;
+          dataUrl: string;
+        }>;
+      }
+    >;
+  };
+  "logos.scan": {
+    params: { projectId?: string };
+    result: {
+      scannedCount: number;
+      logosByProject: Record<
+        string,
+        {
+          selectedLogoDataUrl: string | null;
+          selectedLogoId: string | null;
+          candidates: Array<{
+            id: string;
+            label: string;
+            sourcePath: string;
+            dataUrl: string;
+          }>;
+        }
+      >;
+    };
+  };
+  "logos.listProjectImages": {
+    params: { projectId: string; query?: string };
+    result: {
+      images: Array<{
+        relativePath: string;
+        name: string;
+        size: number;
+        dataUrl: string;
+      }>;
+    };
+  };
+  "logos.select": {
+    params: {
+      projectId: string;
+      candidateId?: string;
+      projectRelativePath?: string;
+      customImage?: { name: string; mimeType: string; base64: string };
+      clear?: boolean;
+    };
+    result: {
+      projectId: string;
+      selectedLogoDataUrl: string | null;
+      selectedLogoId: string | null;
+      candidates: Array<{
+        id: string;
+        label: string;
+        sourcePath: string;
+        dataUrl: string;
+      }>;
+    };
   };
 };
 
