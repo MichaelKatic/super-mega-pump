@@ -305,7 +305,17 @@ export const Sidebar: React.FC = memo(() => {
     }
   };
 
-  const handleNewSession = async (folderId: string | null = null) => {
+  const handleNewSession = async (
+    folderId: string | null = null,
+    projectIdOverride?: string,
+  ) => {
+    if (projectIdOverride && projectIdOverride !== activeProjectId) {
+      setExpandedProjects((prev) => ({
+        ...prev,
+        [projectIdOverride]: true,
+      }));
+      await selectProject(projectIdOverride);
+    }
     const defaultClaude =
       accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
     await createSession("claude", defaultClaude, folderId);
@@ -1408,11 +1418,12 @@ export const Sidebar: React.FC = memo(() => {
                         )}
                         {!isProjectActive && (
                           <button
-                            onClick={() => void openProjectExplorer(project.id)}
-                            title="Open File Explorer for this project"
-                            className="rounded p-0.5 text-slate-500 hover:text-cyan-300"
+                            type="button"
+                            onClick={() => void handleNewSession(null, project.id)}
+                            title={`New AI chat in ${project.isSelfRepo ? "Super Mega Pump" : project.name}`}
+                            className="rounded p-0.5 text-slate-500 transition hover:bg-cyan-500/15 hover:text-cyan-400"
                           >
-                            <FolderTree className="h-3 w-3" />
+                            <MessageSquarePlus className="h-3.5 w-3.5" />
                           </button>
                         )}
                       </div>
