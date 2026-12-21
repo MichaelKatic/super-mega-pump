@@ -521,12 +521,12 @@ export async function startPumpDaemon(options?: {
 
       case "sessions.updateQueue": {
         const p = params as DaemonMethodMap["sessions.updateQueue"]["params"];
-        return runner.updateQueuedPrompt(
+        return (await runner.updateQueuedPrompt(
           p.sessionId,
           p.action,
           p.itemId,
           p.text,
-        ) as DaemonMethodMap[M]["result"];
+        )) as DaemonMethodMap[M]["result"];
       }
 
       case "sessions.setPermissionMode": {

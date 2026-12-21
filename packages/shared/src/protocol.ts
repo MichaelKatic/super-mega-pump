@@ -197,7 +197,7 @@ export type DaemonMethodMap = {
   "sessions.updateQueue": {
     params: {
       sessionId: string;
-      action: "edit" | "remove";
+      action: "edit" | "remove" | "send_now";
       itemId: string;
       text?: string;
     };

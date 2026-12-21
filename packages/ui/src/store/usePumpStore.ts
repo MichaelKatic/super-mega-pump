@@ -278,7 +278,7 @@ interface PumpState {
   ) => Promise<void>;
   updateQueuedPrompt: (
     sessionId: string,
-    action: "edit" | "remove",
+    action: "edit" | "remove" | "send_now",
     itemId: string,
     text?: string,
   ) => Promise<void>;
@@ -1475,12 +1475,25 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const t = get().transport;
     if (!t) return;
     const prevSession = get().sessions.find((s) => s.id === sessionId);
-    set((state) => ({
-      sessions: state.sessions.map((s) => {
+    const targetItem =
+      action === "send_now"
+        ? (prevSession?.queuedPrompts ?? []).find((i) => i.id === itemId) ??
+          (itemId === "legacy-0" && prevSession?.queuedPrompt
+            ? { id: "legacy-0", text: prevSession.queuedPrompt, createdAt: 0 }
+            : undefined)
+        : undefined;
+    const now = Date.now();
+    const optimisticId =
+      action === "send_now" && targetItem
+        ? -(now + Math.floor(Math.random() * 1000))
+        : null;
+
+    set((state) => {
+      const nextSessions = state.sessions.map((s) => {
         if (s.id !== sessionId) return s;
         const existing = s.queuedPrompts ?? [];
         const nextQueue =
-          action === "remove"
+          action === "remove" || action === "send_now"
             ? existing.filter((i) => i.id !== itemId)
             : existing
                 .map((i) =>
@@ -1491,11 +1504,52 @@ export const usePumpStore = create<PumpState>((set, get) => ({
                 .filter((i) => i.text.length > 0 || (i.images && i.images.length > 0));
         return {
           ...s,
+          ...(action === "send_now" ? { status: "running" as const, updatedAt: now } : {}),
           queuedPrompt: nextQueue[0]?.text ?? null,
           queuedPrompts: nextQueue,
         };
-      }),
-    }));
+      });
+
+      if (action === "send_now" && targetItem && optimisticId !== null) {
+        const existingEvents = state.eventsBySession[sessionId] ?? [];
+        const lastSeq =
+          existingEvents.length > 0
+            ? existingEvents[existingEvents.length - 1]!.seq
+            : 0;
+        const optimisticEvent: JournalEvent = {
+          id: optimisticId,
+          sessionId,
+          seq: lastSeq + 1,
+          type: "user_message",
+          payload: {
+            text: targetItem.text,
+            ...(targetItem.images && targetItem.images.length > 0
+              ? { images: targetItem.images }
+              : {}),
+            _optimistic: true,
+          },
+          createdAt: now,
+        };
+        return {
+          sessions: nextSessions,
+          eventsBySession: {
+            ...state.eventsBySession,
+            [sessionId]: [...existingEvents, optimisticEvent],
+          },
+          activityBySession: {
+            ...state.activityBySession,
+            [sessionId]: {
+              label: "Interrupting & sending...",
+              model: null,
+              startedAt: now,
+            },
+          },
+        };
+      }
+
+      return { sessions: nextSessions };
+    });
+
     try {
       const updated = await t.call("sessions.updateQueue", {
         sessionId,
@@ -1510,6 +1564,16 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       const message = err instanceof Error ? err.message : String(err);
       set((state) => ({
         lastError: message,
+        ...(optimisticId
+          ? {
+              eventsBySession: {
+                ...state.eventsBySession,
+                [sessionId]: (state.eventsBySession[sessionId] ?? []).filter(
+                  (e) => e.id !== optimisticId,
+                ),
+              },
+            }
+          : {}),
         sessions: prevSession
           ? state.sessions.map((s) => (s.id === sessionId ? prevSession : s))
           : state.sessions,

@@ -507,6 +507,7 @@ export class SessionRunner {
           }
         },
         onEvent: (type, payload) => {
+          if (runState.userAborted) return;
           const enrichedPayload =
             type === "assistant_message" || type === "text_delta"
               ? {
@@ -630,10 +631,22 @@ export class SessionRunner {
           }
         },
         onExit: (code, interrupted) => {
-          this.emitActivity?.({ sessionId, label: null });
-          this.activeRuns.delete(sessionId);
+          // If this run was superseded by a newer run (e.g. "Send Now" or rewind + resend),
+          // ignore its late exit so it doesn't clobber the new run's state or status.
+          const currentActive = this.activeRuns.get(sessionId);
+          if (currentActive && currentActive !== runState) {
+            return;
+          }
+          if (currentActive === runState) {
+            this.activeRuns.delete(sessionId);
+          }
           this.pendingApprovalsBySession.delete(sessionId);
           this.processes.finishAllForSession(sessionId);
+          if (runState.userAborted) {
+            this.emitActivity?.({ sessionId, label: null });
+            return;
+          }
+          this.emitActivity?.({ sessionId, label: null });
           const latest = this.store.getSession(sessionId);
           if (!latest) return;
 
@@ -686,15 +699,45 @@ export class SessionRunner {
     return runningSession;
   }
 
-  updateQueuedPrompt(
+  async updateQueuedPrompt(
     sessionId: string,
-    action: "edit" | "remove",
+    action: "edit" | "remove" | "send_now",
     itemId: string,
     text?: string,
-  ): Session {
+  ): Promise<Session> {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
     const existing = session.queuedPrompts ?? [];
+
+    if (action === "send_now") {
+      const target =
+        existing.find((i) => i.id === itemId) ??
+        (itemId === "legacy-0" && session.queuedPrompt
+          ? { id: "legacy-0", text: session.queuedPrompt, createdAt: 0 }
+          : undefined);
+      if (!target) return session;
+      const nextQueue = existing.filter((i) => i.id !== target.id);
+      const popped = this.store.updateSession(sessionId, {
+        queuedPrompts: nextQueue,
+      });
+      this.emitSession(popped);
+
+      // Interrupt any currently running worker before immediately dispatching this queued item
+      if (this.activeRuns.has(sessionId)) {
+        this.abortSession(sessionId);
+      }
+
+      const latestMode = this.permissionModeBySession.get(sessionId);
+      return this.sendPrompt(
+        sessionId,
+        target.text,
+        latestMode,
+        undefined,
+        undefined,
+        target.images,
+      );
+    }
+
     const nextQueue =
       action === "remove"
         ? existing.filter((i) => i.id !== itemId)
@@ -888,8 +931,11 @@ export class SessionRunner {
     const active = this.activeRuns.get(sessionId);
     if (active) {
       active.userAborted = true;
+      this.activeRuns.delete(sessionId);
+      this.pendingApprovalsBySession.delete(sessionId);
       active.handle.abort();
     }
+    this.emitActivity?.({ sessionId, label: null });
     const updated = this.store.updateSession(sessionId, { status: "idle" });
     this.emitSession(updated);
     return updated;

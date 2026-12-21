@@ -2550,7 +2550,28 @@ export const SessionCanvas: React.FC = memo(() => {
                         )}
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingQueuedItemId === qItem.id) {
+                            setEditingQueuedItemId(null);
+                            setDraft("");
+                          }
+                          void updateQueuedPrompt(
+                            activeSession.id,
+                            "send_now",
+                            qItem.id,
+                          );
+                          requestAnimationFrame(() => {
+                            endRef.current?.scrollIntoView({ behavior: "smooth" });
+                          });
+                        }}
+                        title="Send now (interrupts current worker)"
+                        className="rounded p-1 text-emerald-400 transition hover:bg-emerald-500/15 hover:text-emerald-300"
+                      >
+                        <Send className="h-3 w-3" />
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -2561,10 +2582,9 @@ export const SessionCanvas: React.FC = memo(() => {
                           });
                         }}
                         title="Edit queued message"
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-800 hover:text-cyan-300"
+                        className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-cyan-300"
                       >
                         <Pencil className="h-3 w-3" />
-                        <span>Edit</span>
                       </button>
                       <button
                         type="button"
