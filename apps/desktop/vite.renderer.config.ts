@@ -7,6 +7,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
+      "@pump/shared": path.resolve(
+        __dirname,
+        "../../packages/shared/src/index.ts",
+      ),
       "@pump/ui/styles.css": path.resolve(
         __dirname,
         "../../packages/ui/src/styles.css",

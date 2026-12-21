@@ -142,18 +142,23 @@ export const StartupIntro: React.FC = () => {
         transition: isExiting ? "opacity 360ms ease-out" : "none",
       }}
     >
-      {/* Subtle ambient obsidian radial glow */}
+      {/* Organic, multi-node nodular glow that constantly drifts and morphs */}
       <div
+        className="smp-nodule-field"
         style={{
           position: "absolute",
           inset: 0,
           pointerEvents: "none",
-          background: isCollapsed
-            ? "radial-gradient(circle at 50% 50%, rgba(168,85,247,0.24) 0%, rgba(34,211,238,0.11) 26%, rgba(9,11,16,0) 62%)"
-            : "radial-gradient(ellipse 68% 42% at 50% 50%, rgba(168,85,247,0.13) 0%, rgba(34,211,238,0.06) 40%, rgba(9,11,16,0) 72%)",
-          transition: "background 450ms ease-out",
+          overflow: "hidden",
+          transform: isCollapsed ? "scale(0.86)" : "scale(1)",
+          transition: "transform 480ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
-      />
+      >
+        <div className="smp-nodule smp-nodule-a" />
+        <div className="smp-nodule smp-nodule-b" />
+        <div className="smp-nodule smp-nodule-c" />
+        <div className="smp-nodule smp-nodule-d" />
+      </div>
 
       {/* Centered wordmark stage that glides so the lightning P lands at 50% center on collapse */}
       {isVisible && (

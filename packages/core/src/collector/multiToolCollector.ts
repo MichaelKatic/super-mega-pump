@@ -1091,6 +1091,8 @@ export class MultiToolCollector {
 
     let resultKind: "imported" | "updated" | "skipped" = "skipped";
     if (!session) {
+      // Guard against stale project references after deduplication or project removal
+      if (!this.store.getProject(project.id)) return "skipped";
       session = this.store.createSession({
         projectId: project.id,
         provider: parsed.provider,
