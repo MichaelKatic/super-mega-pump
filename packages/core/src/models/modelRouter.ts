@@ -99,38 +99,52 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
     outputCostPer1MUsd: 1.6,
     tier: "fast",
   },
-  // Ids from `agy models` (Antigravity CLI 1.6). Prices are rough relative estimates.
+  // Gemini model families via Antigravity (`agy`). Low/Medium/High/Extra are thinking
+  // levels on each model, not separate models; agy's default level is used. Google
+  // publishes no per-model prices (all share one quota group), so costs are rough
+  // relative estimates following antigravity.google/docs/models.md descriptions.
   {
-    id: "agy:gemini-4-neon-high",
+    id: "agy:gemini-4-neon",
     provider: "agy",
     providerLabel: "Google Gemini",
-    modelName: "gemini-4-neon-high",
-    displayName: "Gemini Neon (High)",
+    modelName: "gemini-4-neon",
+    displayName: "Gemini Neon",
     relativeCostMultiplier: 1.2,
     inputCostPer1MUsd: 3.5,
     outputCostPer1MUsd: 14,
     tier: "frontier",
   },
   {
-    id: "agy:gemini-4-carbon-medium",
+    id: "agy:gemini-4-carbon",
     provider: "agy",
     providerLabel: "Google Gemini",
-    modelName: "gemini-4-carbon-medium",
-    displayName: "Gemini Carbon (Medium)",
-    relativeCostMultiplier: 0.5,
-    inputCostPer1MUsd: 1.25,
-    outputCostPer1MUsd: 5,
-    tier: "balanced",
+    modelName: "gemini-4-carbon",
+    displayName: "Gemini Carbon",
+    relativeCostMultiplier: 1.0,
+    inputCostPer1MUsd: 2.5,
+    outputCostPer1MUsd: 10,
+    tier: "frontier",
   },
   {
-    id: "agy:gemini-4-hydrogen-low",
+    id: "agy:gemini-helium",
     provider: "agy",
     providerLabel: "Google Gemini",
-    modelName: "gemini-4-hydrogen-low",
-    displayName: "Gemini Hydrogen (Low)",
-    relativeCostMultiplier: 0.08,
-    inputCostPer1MUsd: 0.1,
-    outputCostPer1MUsd: 0.4,
+    modelName: "gemini-helium",
+    displayName: "Gemini Helium",
+    relativeCostMultiplier: 0.25,
+    inputCostPer1MUsd: 0.5,
+    outputCostPer1MUsd: 2,
+    tier: "fast",
+  },
+  {
+    id: "agy:gemini-4-hydrogen",
+    provider: "agy",
+    providerLabel: "Google Gemini",
+    modelName: "gemini-4-hydrogen",
+    displayName: "Gemini Hydrogen",
+    relativeCostMultiplier: 0.15,
+    inputCostPer1MUsd: 0.3,
+    outputCostPer1MUsd: 1.2,
     tier: "fast",
   },
   {
@@ -148,9 +162,13 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
 
 /** Retired catalog ids -> replacements, so saved task rules and picks keep working. */
 export const LEGACY_MODEL_IDS: Record<string, string> = {
-  "agy:gemini-3.1-pro": "agy:gemini-4-neon-high",
-  "agy:gemini-3-flash": "agy:gemini-4-carbon-medium",
-  "agy:gemini-3-nano": "agy:gemini-4-hydrogen-low",
+  "agy:gemini-3.1-pro": "agy:gemini-4-neon",
+  "agy:gemini-3-flash": "agy:gemini-4-carbon",
+  "agy:gemini-3-nano": "agy:gemini-helium",
+  // Briefly listed effort-suffixed ids; effort is a setting, not a model.
+  "agy:gemini-4-neon-high": "agy:gemini-4-neon",
+  "agy:gemini-4-carbon-medium": "agy:gemini-4-carbon",
+  "agy:gemini-4-hydrogen-low": "agy:gemini-4-hydrogen",
   "codex:gpt-5.3-codex": "codex:gpt-6.3-astra",
   "codex:gpt-5.2": "codex:gpt-6.2-sol",
   "codex:gpt-5-mini": "codex:gpt-6-luna",
@@ -176,7 +194,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Designs architecture, step-by-step plans, and file breakdowns before editing code.",
     presetType: "planning",
-    modelId: "agy:gemini-4-neon-high",
+    modelId: "agy:gemini-4-neon",
     locked: true,
     enabled: true,
     sortOrder: 2,
@@ -212,7 +230,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Runs when you click Quick PR Review or manually request an on-demand diff audit.",
     presetType: "review",
-    modelId: "agy:gemini-4-carbon-medium",
+    modelId: "agy:gemini-4-carbon",
     locked: true,
     enabled: true,
     sortOrder: 5,
@@ -224,7 +242,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Detects project instruction files, identifies rule contradictions, and regenerates the project's master AI_TOOLING.pump.md notes.",
     presetType: "notes",
-    modelId: "agy:gemini-4-carbon-medium",
+    modelId: "agy:gemini-4-carbon",
     locked: true,
     enabled: true,
     sortOrder: 6,
@@ -273,7 +291,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Drafts concise PR descriptions, changelogs, and commit messages.",
     presetType: "docs",
-    modelId: "agy:gemini-4-hydrogen-low",
+    modelId: "agy:gemini-helium",
     locked: false,
     enabled: true,
     sortOrder: 102,
