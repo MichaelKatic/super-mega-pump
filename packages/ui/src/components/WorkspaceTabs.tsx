@@ -16,6 +16,9 @@ import { TabStripScroller } from "./TabStripScroller.js";
 import { FileTabView } from "./FileTabView.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 import { OriginIcon } from "./OriginIcon.js";
+import { ProjectLogoImage } from "./ProjectLogoImage.js";
+import { SmpBrandText } from "./SettingsModal.js";
+import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 import { ProjectOverviewTabView } from "./ProjectOverviewTabView.js";
 import { ScratchTabView } from "./ScratchTabView.js";
@@ -125,6 +128,16 @@ function renderTabBody(tab: WorkspaceTab | null): React.ReactNode {
 
 export const WorkspaceTabs: React.FC = memo(() => {
   const unreadSessionIds = useSidebarPrefsStore((s) => s.unreadSessionIds);
+  const { showProjectLogos, monochromeLogos, invertedLogosByProject, logosByProject } =
+    useWorkspaceSettingsStore(
+      useShallow((s) => ({
+        showProjectLogos: s.showProjectLogos,
+        monochromeLogos: s.monochromeLogos,
+        invertedLogosByProject: s.invertedLogosByProject,
+        logosByProject: s.logosByProject,
+      })),
+    );
+  const projects = usePumpStore((s) => s.projects);
   const {
     openTabs,
     activeTabId,
@@ -475,7 +488,16 @@ export const WorkspaceTabs: React.FC = memo(() => {
         ) : tab.kind === "file" ? (
           <FileTypeIcon filename={tab.name} />
         ) : tab.kind === "project" ? (
-          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+          showProjectLogos && logosByProject[tab.projectId]?.selectedLogoDataUrl ? (
+            <ProjectLogoImage
+              src={logosByProject[tab.projectId]!.selectedLogoDataUrl!}
+              mono={monochromeLogos}
+              invert={!!invertedLogosByProject[tab.projectId]}
+              className="h-4 w-4 shrink-0 rounded-sm object-contain"
+            />
+          ) : (
+            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+          )
         ) : tab.kind === "web" ? (
           <Globe className="h-3.5 w-3.5 shrink-0 text-sky-400" />
         ) : (
@@ -488,7 +510,17 @@ export const WorkspaceTabs: React.FC = memo(() => {
             tab.pinned ? "font-medium" : "italic opacity-90"
           }`}
         >
-          {label}
+          {tab.kind === "project" &&
+          projects.find((p) => p.id === tab.projectId)?.isSelfRepo ? (
+            <>
+              <SmpBrandText />
+              {" Overview"}
+            </>
+          ) : tab.kind === "project" ? (
+            `${tab.name.replace(/\s*\(Self\)\s*$/i, "")} Overview`
+          ) : (
+            label
+          )}
         </span>
 
         {/* Unsaved file indicator */}

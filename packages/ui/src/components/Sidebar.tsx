@@ -310,6 +310,20 @@ export const Sidebar: React.FC = memo(() => {
     }
   };
 
+  // Opening a project's overview from its name always expands it (the chevron is the
+  // only thing that collapses), and freezes the previously active project's state so
+  // it doesn't implicitly collapse when the active project changes.
+  const openOverviewAndExpand = (projectId: string, pin: boolean) => {
+    setExpandedProjects((prev) => ({
+      ...prev,
+      ...(activeProjectId && activeProjectId !== projectId
+        ? { [activeProjectId]: isProjectExpanded(activeProjectId) }
+        : {}),
+      [projectId]: true,
+    }));
+    void openProjectOverview(projectId, { pin });
+  };
+
   const handleNewSession = async (
     folderId: string | null = null,
     projectIdOverride?: string,
@@ -1360,8 +1374,8 @@ export const Sidebar: React.FC = memo(() => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void openProjectOverview(project.id, { pin: false })}
-                          onDoubleClick={() => void openProjectOverview(project.id, { pin: true })}
+                          onClick={() => openOverviewAndExpand(project.id, false)}
+                          onDoubleClick={() => openOverviewAndExpand(project.id, true)}
                           title={`Open ${project.isSelfRepo ? "Super Mega Pump" : project.name} overview`}
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
