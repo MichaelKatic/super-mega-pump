@@ -41,6 +41,10 @@ export class PtyManager {
       rows: options.rows ?? 28,
       cwd: options.cwd,
       env: (options.env ?? process.env) as Record<string, string>,
+      // On Windows, the default conpty kill() path forks a helper node process
+      // without windowsHide, which flashes a console window (the daemon has no
+      // console). The bundled conpty.dll path avoids that helper entirely.
+      ...(isWin ? { useConptyDll: true } : {}),
     });
 
     this.ptys.set(id, { id, process: proc });

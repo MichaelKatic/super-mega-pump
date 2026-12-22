@@ -354,7 +354,7 @@ function loadCodexTitles(codexSessionsDir: string): Map<string, string> {
   return titles;
 }
 
-function normalizeForMatch(text: string): string {
+export function normalizeForMatch(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, 160);
 }
 
@@ -1097,6 +1097,12 @@ export class MultiToolCollector {
       }
     }
 
+    // A Claude CLI run spawned to continue an imported (Antigravity/Codex/...)
+    // chat writes its own transcript; it belongs to that chat, not a new one.
+    if (this.store.isContinuationSessionId(parsed.externalSessionId)) {
+      return "skipped";
+    }
+
     let session =
       this.store.findSessionByOriginId(
         parsed.originTool,
@@ -1531,4 +1537,67 @@ export class MultiToolCollector {
       }))
       .sort((a, b) => b.conversationCount - a.conversationCount);
   }
+}
+
+
+export interface TranscriptMessage {
+  role: "user" | "assistant";
+  text: string;
+}
+
+/**
+ * Locate a provider's own on-disk transcript for an external session id and
+ * return its user/assistant text messages in order. Used to recover turns that
+ * were cut off when the daemon stopped. Returns null if no transcript is found.
+ */
+export async function loadTranscriptMessages(
+  provider: ProviderId,
+  externalSessionId: string,
+  cwd: string,
+  roots: ScraperRoots = getDefaultScraperRoots(),
+): Promise<TranscriptMessage[] | null> {
+  if (!externalSessionId || externalSessionId.includes("#branch-")) return null;
+  let parsed: ParsedExternalConversation | null = null;
+
+  if (provider === "claude") {
+    const direct = path.join(
+      roots.claudeProjectsDir,
+      encodeClaudeProjectDirName(cwd),
+      `${externalSessionId}.jsonl`,
+    );
+    let file: string | null = fs.existsSync(direct) ? direct : null;
+    if (!file) {
+      const found = await walkFiles(
+        roots.claudeProjectsDir,
+        (f) => path.basename(f) === `${externalSessionId}.jsonl`,
+        2,
+      );
+      file = found[0] ?? null;
+    }
+    if (file) parsed = await parseClaudeFile(file, cwd);
+  } else if (provider === "codex") {
+    const found = await walkFiles(
+      roots.codexSessionsDir,
+      (f) => f.endsWith(".jsonl") && path.basename(f).includes(externalSessionId),
+      5,
+    );
+    if (found[0]) parsed = await parseCodexFile(found[0], roots.codexSessionsDir);
+  } else if (provider === "agy") {
+    const file = path.join(
+      roots.antigravityBrainDir,
+      externalSessionId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    if (fs.existsSync(file)) parsed = await parseAntigravityTranscript(file, [cwd]);
+  }
+
+  if (!parsed) return null;
+  const out: TranscriptMessage[] = [];
+  for (const m of parsed.messages) {
+    if (m.role === "subagent") continue;
+    out.push({ role: m.role, text: m.text });
+  }
+  return out;
 }

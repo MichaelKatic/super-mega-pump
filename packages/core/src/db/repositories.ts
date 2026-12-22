@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { asc, and, desc, eq, gt, lt } from "drizzle-orm";
+import { asc, and, desc, eq, gt, like, lt } from "drizzle-orm";
 import type {
   AccountProfile,
   AiNoteRule,
@@ -125,6 +125,22 @@ export class PumpStore {
       .where(eq(settings.key, key))
       .get();
     return row?.value ?? null;
+  }
+
+  /** True if a cross-tool imported chat continues in this Claude CLI session id. */
+  isContinuationSessionId(externalSessionId: string): boolean {
+    if (!externalSessionId) return false;
+    const row = this.database.db
+      .select()
+      .from(settings)
+      .where(
+        and(
+          like(settings.key, "pump_continuation_id:%"),
+          eq(settings.value, externalSessionId),
+        ),
+      )
+      .get();
+    return Boolean(row);
   }
 
   setSetting(key: string, value: string): void {

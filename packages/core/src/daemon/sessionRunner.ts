@@ -117,6 +117,7 @@ import {
   AiNotesManager,
   looksLikeProjectDirective,
 } from "../notes/aiNotesManager.js";
+import { recoverSessionFromTranscript } from "./sessionRecovery.js";
 import type { ProcessManager } from "../processes/processManager.js";
 import type { ToolPolicyManager } from "../tools/toolPolicyManager.js";
 
@@ -965,6 +966,24 @@ export class SessionRunner {
     return updated;
   }
 
+  /**
+   * Pull any assistant output the provider logged to its own transcript but that
+   * never reached Pump's journal (e.g. the daemon stopped mid-turn).
+   */
+  async recoverFromTranscript(sessionId: string): Promise<number> {
+    try {
+      const events = await recoverSessionFromTranscript(this.store, sessionId);
+      for (const ev of events) this.emitEvent(ev);
+      if (events.length > 0) {
+        const session = this.store.getSession(sessionId);
+        if (session) this.emitSession(session);
+      }
+      return events.length;
+    } catch {
+      return 0;
+    }
+  }
+
   async gracefulDrain(timeoutMs = 8000): Promise<string[]> {
     this.draining = true;
     const runningIds = Array.from(this.activeRuns.keys());
@@ -983,6 +1002,7 @@ export class SessionRunner {
     // Also mark any leftover waiting_input sessions as paused_for_update
     for (const s of this.store.listSessions()) {
       if (s.status === "running" || s.status === "waiting_input") {
+        await this.recoverFromTranscript(s.id);
         this.store.updateSession(s.id, { status: "paused_for_update" });
         if (!pausedIds.includes(s.id)) pausedIds.push(s.id);
       }
@@ -997,6 +1017,9 @@ export class SessionRunner {
     if (customPrompt) {
       return this.sendPrompt(sessionId, customPrompt);
     }
+
+    // The provider's own log may show the turn actually finished before the stop.
+    await this.recoverFromTranscript(sessionId);
 
     // Inspect recent events to see if the last user message was never answered before pause/restart
     const recentEvents = this.store.getEvents(sessionId);

@@ -175,6 +175,8 @@ export async function startPumpDaemon(options?: {
   for (const s of store.listSessions()) {
     if (s.status === "running" || s.status === "waiting_input") {
       store.updateSession(s.id, { status: "paused_for_update" });
+      // Recover output the provider logged to its own transcript before the stop.
+      void runner.recoverFromTranscript(s.id);
     }
   }
 
