@@ -14,6 +14,7 @@ import type {
 import type { PumpStore } from "../db/repositories.js";
 import {
   combineUsage,
+  fetchAgyUsage,
   fetchClaudeUsage,
   readCodexUsage,
   type ProviderUsageResult,
@@ -64,67 +65,69 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
     outputCostPer1MUsd: 4,
     tier: "fast",
   },
+  // Slugs from `codex debug models` (codex-cli 0.179, ChatGPT sign-in). Prices are estimates.
   {
-    id: "codex:gpt-5.3-codex",
+    id: "codex:gpt-6.3-astra",
     provider: "codex",
     providerLabel: "OpenAI",
-    modelName: "gpt-5.3-codex",
-    displayName: "GPT-5.3 Codex",
+    modelName: "gpt-6.3-astra",
+    displayName: "GPT-6.3 Astra",
     relativeCostMultiplier: 2.5,
     inputCostPer1MUsd: 10,
     outputCostPer1MUsd: 40,
     tier: "frontier",
   },
   {
-    id: "codex:gpt-5.2",
+    id: "codex:gpt-6.2-sol",
     provider: "codex",
     providerLabel: "OpenAI",
-    modelName: "gpt-5.2",
-    displayName: "GPT-5.2",
+    modelName: "gpt-6.2-sol",
+    displayName: "GPT-6.2 Sol",
     relativeCostMultiplier: 1.0,
     inputCostPer1MUsd: 2.5,
     outputCostPer1MUsd: 10,
     tier: "balanced",
   },
   {
-    id: "codex:gpt-5-mini",
+    id: "codex:gpt-6-luna",
     provider: "codex",
     providerLabel: "OpenAI",
-    modelName: "gpt-5-mini",
-    displayName: "GPT-5 Mini",
+    modelName: "gpt-6-luna",
+    displayName: "GPT-6 Luna",
     relativeCostMultiplier: 0.2,
     inputCostPer1MUsd: 0.4,
     outputCostPer1MUsd: 1.6,
     tier: "fast",
   },
+  // Ids from `agy models` (Antigravity CLI 1.6). Prices are rough relative estimates.
   {
-    id: "agy:gemini-3.1-pro",
+    id: "agy:gemini-4-neon-high",
     provider: "agy",
     providerLabel: "Google Gemini",
-    modelName: "gemini-3.1-pro",
-    displayName: "Gemini 3.1 Pro",
+    modelName: "gemini-4-neon-high",
+    displayName: "Gemini Neon (High)",
     relativeCostMultiplier: 1.2,
     inputCostPer1MUsd: 3.5,
     outputCostPer1MUsd: 14,
     tier: "frontier",
   },
   {
-    id: "agy:gemini-3-flash",
+    id: "agy:gemini-4-carbon-medium",
     provider: "agy",
     providerLabel: "Google Gemini",
-    modelName: "gemini-3-flash",
-    displayName: "Gemini 3 Flash",
-    relativeCostMultiplier: 0.25,
-    inputCostPer1MUsd: 0.5,
-    outputCostPer1MUsd: 2,
+    modelName: "gemini-4-carbon-medium",
+    displayName: "Gemini Carbon (Medium)",
+    relativeCostMultiplier: 0.5,
+    inputCostPer1MUsd: 1.25,
+    outputCostPer1MUsd: 5,
     tier: "balanced",
   },
   {
-    id: "agy:gemini-3-nano",
+    id: "agy:gemini-4-hydrogen-low",
     provider: "agy",
     providerLabel: "Google Gemini",
-    modelName: "gemini-3-nano",
-    displayName: "Gemini 3 Nano",
+    modelName: "gemini-4-hydrogen-low",
+    displayName: "Gemini Hydrogen (Low)",
     relativeCostMultiplier: 0.08,
     inputCostPer1MUsd: 0.1,
     outputCostPer1MUsd: 0.4,
@@ -142,6 +145,16 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
     tier: "local",
   },
 ];
+
+/** Retired catalog ids -> replacements, so saved task rules and picks keep working. */
+export const LEGACY_MODEL_IDS: Record<string, string> = {
+  "agy:gemini-3.1-pro": "agy:gemini-4-neon-high",
+  "agy:gemini-3-flash": "agy:gemini-4-carbon-medium",
+  "agy:gemini-3-nano": "agy:gemini-4-hydrogen-low",
+  "codex:gpt-5.3-codex": "codex:gpt-6.3-astra",
+  "codex:gpt-5.2": "codex:gpt-6.2-sol",
+  "codex:gpt-5-mini": "codex:gpt-6-luna",
+};
 
 const DEFAULT_TASK_RULES: TaskModelRule[] = [
   {
@@ -163,7 +176,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Designs architecture, step-by-step plans, and file breakdowns before editing code.",
     presetType: "planning",
-    modelId: "agy:gemini-3.1-pro",
+    modelId: "agy:gemini-4-neon-high",
     locked: true,
     enabled: true,
     sortOrder: 2,
@@ -175,7 +188,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Handles quick edits, small refactors, bug fixes, and boilerplate generation.",
     presetType: "coding",
-    modelId: "codex:gpt-5.2",
+    modelId: "codex:gpt-6.2-sol",
     locked: true,
     enabled: true,
     sortOrder: 3,
@@ -199,7 +212,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Runs when you click Quick PR Review or manually request an on-demand diff audit.",
     presetType: "review",
-    modelId: "agy:gemini-3-flash",
+    modelId: "agy:gemini-4-carbon-medium",
     locked: true,
     enabled: true,
     sortOrder: 5,
@@ -211,7 +224,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Detects project instruction files, identifies rule contradictions, and regenerates the project's master AI_TOOLING.pump.md notes.",
     presetType: "notes",
-    modelId: "agy:gemini-3-flash",
+    modelId: "agy:gemini-4-carbon-medium",
     locked: true,
     enabled: true,
     sortOrder: 6,
@@ -223,7 +236,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Converts recorded voice prompts or uploaded audio clips into text inside the prompt composer.",
     presetType: "audio",
-    modelId: "codex:gpt-5-mini",
+    modelId: "codex:gpt-6-luna",
     locked: true,
     enabled: true,
     sortOrder: 7,
@@ -248,7 +261,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Writes unit/integration tests and fixes failing assertions.",
     presetType: "testing",
-    modelId: "codex:gpt-5.3-codex",
+    modelId: "codex:gpt-6.3-astra",
     locked: false,
     enabled: true,
     sortOrder: 101,
@@ -260,7 +273,7 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     description:
       "Drafts concise PR descriptions, changelogs, and commit messages.",
     presetType: "docs",
-    modelId: "agy:gemini-3-nano",
+    modelId: "agy:gemini-4-hydrogen-low",
     locked: false,
     enabled: true,
     sortOrder: 102,
@@ -339,7 +352,16 @@ export class ModelRoutingManager {
   }
 
   private ensureSeeded(): void {
-    const existingTasks = this.store.listTaskModelRules();
+    let existingTasks = this.store.listTaskModelRules();
+    let migrated = false;
+    for (const t of existingTasks) {
+      const replacement = LEGACY_MODEL_IDS[t.modelId];
+      if (replacement) {
+        this.store.upsertTaskModelRule({ ...t, modelId: replacement });
+        migrated = true;
+      }
+    }
+    if (migrated) existingTasks = this.store.listTaskModelRules();
     const existingKeys = new Set(existingTasks.map((t) => t.taskKey));
     for (const def of DEFAULT_TASK_RULES) {
       if (!existingKeys.has(def.taskKey)) {
@@ -365,7 +387,8 @@ export class ModelRoutingManager {
   }
 
   getModelById(modelId: string): ModelCatalogEntry | undefined {
-    return MODEL_CATALOG.find((m) => m.id === modelId);
+    const id = LEGACY_MODEL_IDS[modelId] ?? modelId;
+    return MODEL_CATALOG.find((m) => m.id === id || m.modelName === id);
   }
 
   listTasks(): TaskModelRule[] {
@@ -502,7 +525,7 @@ export class ModelRoutingManager {
       return "Runs locally, so there are no usage limits to track.";
     }
     return installed
-      ? "Antigravity does not expose usage or quota data to the CLI, so none is shown."
+      ? "Run Refresh to query `agy usage` for your Antigravity quota."
       : "Antigravity CLI not detected.";
   }
 
@@ -524,11 +547,22 @@ export class ModelRoutingManager {
     } catch {
       // ignore
     }
-    results.set("agy", {
-      status: "unavailable",
-      limits: [],
-      note: this.unavailableNote("agy", installed.get("agy") ?? false),
-    });
+    const agyInstalled = installed.get("agy") ?? false;
+    const agyExe = cliStatuses.find((c) => c.provider === "agy")?.executablePath;
+    results.set(
+      "agy",
+      agyInstalled
+        ? await fetchAgyUsage(agyExe ?? "agy").catch(() => ({
+            status: "error" as const,
+            limits: [],
+            note: "Failed to run `agy usage`.",
+          }))
+        : {
+            status: "unavailable",
+            limits: [],
+            note: this.unavailableNote("agy", false),
+          },
+    );
     results.set("ollama", {
       status: "unavailable",
       limits: [],

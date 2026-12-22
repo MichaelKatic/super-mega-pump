@@ -362,3 +362,89 @@ export function readCodexUsage(
     note: "Codex sessions contain no rate-limit data yet.",
   };
 }
+
+// ── Antigravity (agy) ─────────────────────────────────────────────────────
+
+const AGY_WINDOW_LABEL: Record<string, string> = {
+  "5h": "5-hour",
+  weekly: "Weekly",
+};
+
+/**
+ * Parses `agy usage --json`. Quota is reported per model group as
+ * `remaining_fraction`; we convert to used %.
+ */
+export function parseAgyUsage(json: unknown): PlanUsageLimit[] {
+  const root = json && typeof json === "object" ? (json as Record<string, unknown>) : {};
+  const command = root.command as Record<string, unknown> | undefined;
+  const data = (command?.data ?? root.data ?? root) as Record<string, unknown>;
+  const groups = Array.isArray(data.groups) ? data.groups : [];
+  const out: PlanUsageLimit[] = [];
+  for (const g of groups) {
+    if (!g || typeof g !== "object") continue;
+    const group = g as Record<string, unknown>;
+    const groupName = typeof group.name === "string" ? group.name : "Models";
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const b of buckets) {
+      if (!b || typeof b !== "object") continue;
+      const bucket = b as Record<string, unknown>;
+      const remaining =
+        typeof bucket.remaining_fraction === "number" ? bucket.remaining_fraction : null;
+      if (remaining === null) continue;
+      const windowKey = typeof bucket.window === "string" ? bucket.window : "";
+      const window = AGY_WINDOW_LABEL[windowKey] ?? (windowKey || "Limit");
+      out.push({
+        id: `agy:${typeof bucket.id === "string" ? bucket.id : `${groupName}:${windowKey}`}`,
+        label: `${groupName} (${window})`,
+        window,
+        usedPct: Math.round(clampPct((1 - remaining) * 100) * 10) / 10,
+        resetsAt: parseIsoMs(bucket.reset_time),
+      });
+    }
+  }
+  return out;
+}
+
+/** Runs `agy usage --json`. agy exits non-zero even on success, so read stdout regardless. */
+export async function fetchAgyUsage(
+  exe = "agy",
+  timeoutMs = 15000,
+): Promise<ProviderUsageResult> {
+  const { execFile } = await import("node:child_process");
+  const stdout = await new Promise<string>((resolve) => {
+    execFile(
+      exe,
+      ["usage", "--json"],
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 },
+      (_err, out) => resolve(typeof out === "string" ? out : String(out ?? "")),
+    );
+  });
+  const line = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.startsWith("{"));
+  if (!line) {
+    return {
+      status: "unavailable",
+      limits: [],
+      note: "`agy usage` returned no data. Make sure you're signed in (`agy login`).",
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { status: "error", limits: [], note: "Could not parse `agy usage` output." };
+  }
+  const status = (parsed as Record<string, unknown>).status;
+  const limits = parseAgyUsage(parsed);
+  if (status !== "SUCCESS" || limits.length === 0) {
+    const err = (parsed as Record<string, unknown>).error;
+    return {
+      status: "unavailable",
+      limits: [],
+      note: typeof err === "string" && err ? err : "Antigravity reported no quota data.",
+    };
+  }
+  return { status: "live", limits };
+}

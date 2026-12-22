@@ -8,7 +8,7 @@ import type {
   ProviderCapabilities,
   ProviderCliStatus,
 } from "@pump/shared";
-import { findExecutable } from "./claudeAdapter.js";
+import { findExecutable, resolveSpawnTarget } from "./claudeAdapter.js";
 import type { ParsedProviderEvent } from "./codexAdapter.js";
 import type {
   ProviderAdapter,
@@ -37,6 +37,10 @@ export function parseAntigravityStreamLine(line: string): ParsedProviderEvent[] 
         payload: { text: line + "\n" },
       },
     ];
+  }
+
+  if (typeof data.event === "string") {
+    return parseAgyEventLine(data);
   }
 
   const out: ParsedProviderEvent[] = [];
@@ -167,6 +171,182 @@ export function parseAntigravityStreamLine(line: string): ParsedProviderEvent[] 
   return out;
 }
 
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+}
+
+/**
+ * agy >= 1.6 print-mode NDJSON: `{"event": "init" | "step_update" | "result", <event>: {...}}`.
+ * Agent text arrives as per-step `text_delta`s; the adapter accumulates them and
+ * finalizes each step on the `agyStepDone` marker this parser attaches.
+ */
+function parseAgyEventLine(data: Record<string, unknown>): ParsedProviderEvent[] {
+  const out: ParsedProviderEvent[] = [];
+  const event = String(data.event);
+
+  if (event === "init") {
+    const init = asRecord(data.init);
+    if (typeof data.conversation_id === "string" && data.conversation_id) {
+      out.push({ type: "external_session", payload: { sessionId: data.conversation_id } });
+    }
+    out.push({
+      type: "event",
+      eventType: "session_started",
+      payload: {
+        subtype: "init",
+        model: typeof init.model === "string" ? init.model : null,
+        sessionId: data.conversation_id ?? null,
+      },
+    });
+    return out;
+  }
+
+  if (event === "step_update") {
+    const su = asRecord(data.step_update);
+    const stepType = String(su.step_type ?? "");
+    const state = String(su.state ?? "");
+    const stepIndex = typeof su.step_index === "number" ? su.step_index : -1;
+
+    if (stepType === "agent_response") {
+      if (typeof su.thinking_delta === "string" && su.thinking_delta) {
+        out.push({ type: "event", eventType: "thinking_delta", payload: { text: su.thinking_delta } });
+      }
+      if (typeof su.text_delta === "string" && su.text_delta) {
+        out.push({
+          type: "event",
+          eventType: "text_delta",
+          payload: { text: su.text_delta, agyStepIndex: stepIndex },
+        });
+      }
+      if (state === "DONE") {
+        out.push({
+          type: "event",
+          eventType: "assistant_message",
+          payload: { text: "", agyStepDone: stepIndex },
+        });
+      }
+      return out;
+    }
+
+    if (stepType === "tool") {
+      const info = asRecord(su.tool_info);
+      const toolName = String(su.tool_name ?? info.name ?? "tool");
+      const toolId = `${String(su.conversation_id ?? "agy")}:${stepIndex}`;
+      if (state === "ACTIVE") {
+        out.push({
+          type: "event",
+          eventType: "tool_call",
+          payload: { toolId, toolName, input: asRecord(info.parameters) },
+        });
+      } else if (state === "DONE" || state === "ERROR" || state === "FAILED" || state === "CANCELED") {
+        const output = info.output ?? info.error ?? "";
+        out.push({
+          type: "event",
+          eventType: "tool_result",
+          payload: {
+            toolId,
+            toolName,
+            input: asRecord(info.parameters),
+            content: typeof output === "string" ? output : JSON.stringify(output),
+            isError: state !== "DONE",
+          },
+        });
+      }
+      return out;
+    }
+    return out;
+  }
+
+  if (event === "result") {
+    const r = asRecord(data.result);
+    const usage = asRecord(r.usage);
+    if (typeof r.conversation_id === "string" && r.conversation_id) {
+      out.push({ type: "external_session", payload: { sessionId: r.conversation_id } });
+    }
+    if (Object.keys(usage).length > 0) {
+      out.push({
+        type: "event",
+        eventType: "usage",
+        payload: {
+          inputTokens: Number(usage.input_tokens ?? 0),
+          outputTokens: Number(usage.output_tokens ?? 0),
+          cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
+          totalCostUsd: null,
+        },
+      });
+    }
+    const ok = r.status === "SUCCESS";
+    if (!ok) {
+      out.push({
+        type: "event",
+        eventType: "error",
+        payload: {
+          message:
+            typeof r.error === "string" && r.error
+              ? r.error
+              : `Antigravity CLI finished with status ${String(r.status ?? "unknown")}`,
+        },
+      });
+    }
+    out.push({
+      type: "event",
+      eventType: "session_completed",
+      payload: {
+        subtype: ok ? "success" : "error",
+        isError: !ok,
+        resultText: typeof r.response === "string" ? r.response.trim() : undefined,
+      },
+    });
+    return out;
+  }
+
+  if (event === "error") {
+    const e = asRecord(data.error);
+    out.push({
+      type: "event",
+      eventType: "error",
+      payload: {
+        message:
+          typeof e.message === "string"
+            ? e.message
+            : typeof data.message === "string"
+              ? data.message
+              : "Antigravity CLI error",
+      },
+    });
+  }
+  return out;
+}
+
+/** Maps Pump permission modes onto agy CLI flags. */
+export function agyPermissionArgs(mode: ProviderTurnOptions["permissionMode"]): string[] {
+  switch (mode) {
+    case "bypassPermissions":
+      return ["--dangerously-skip-permissions"];
+    case "plan":
+      return ["--mode", "plan"];
+    case "auto":
+      return ["--mode", "auto"];
+    case "acceptEdits":
+    case undefined:
+      return ["--mode", "accept-edits"];
+    default:
+      return [];
+  }
+}
+
+/** Builds agy argv: prompt is sent on stdin as stream-json, never as an argument. */
+export function buildAgyArgs(options: Pick<ProviderTurnOptions, "externalSessionId" | "model" | "permissionMode" | "extraDirs">): string[] {
+  const args: string[] = ["--input-format", "stream-json", "--output-format", "stream-json"];
+  if (options.externalSessionId) args.push("--conversation", options.externalSessionId);
+  if (options.model) args.push("--model", options.model);
+  args.push(...agyPermissionArgs(options.permissionMode));
+  for (const dir of options.extraDirs ?? []) args.push("--add-dir", dir);
+  // agy >= 1.6 treats --print as taking a value; an empty value means "read stdin".
+  args.push("--print=");
+  return args;
+}
+
 export class AntigravityAdapter implements ProviderAdapter {
   readonly provider = "agy" as const;
   readonly displayName = "Antigravity CLI (Google)";
@@ -250,15 +430,7 @@ export class AntigravityAdapter implements ProviderAdapter {
   }
 
   startTurn(options: ProviderTurnOptions): ProviderTurnHandle {
-    const args: string[] = ["--print", "--output-format", "stream-json"];
-
-    if (options.externalSessionId) {
-      args.push("--resume", options.externalSessionId);
-    }
-
-    if (options.model) {
-      args.push("--model", options.model);
-    }
+    const args = buildAgyArgs(options);
 
     let promptText = options.prompt;
     const preambles: string[] = [];
@@ -276,7 +448,8 @@ export class AntigravityAdapter implements ProviderAdapter {
       promptText = `${preambles.join("\n\n")}\n\n---\n\n${promptText}`;
     }
 
-    const child = spawn("agy", args, {
+    const target = resolveSpawnTarget("agy");
+    const child = spawn(target.command, [...target.prefixArgs, ...args], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -287,6 +460,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     let exited = false;
     let sawCompleted = false;
     let collectedText = "";
+    let lastSid: string | null = null;
+    let emittedAssistant = false;
+    const stepText = new Map<number, string>();
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on("line", (line) => {
@@ -294,16 +470,40 @@ export class AntigravityAdapter implements ProviderAdapter {
       for (const item of parsed) {
         if (item.type === "external_session") {
           const sid = item.payload.sessionId;
-          if (typeof sid === "string") {
+          if (typeof sid === "string" && sid !== lastSid) {
+            lastSid = sid;
             options.callbacks.onExternalSessionId(sid);
           }
         } else if (item.eventType) {
-          if (item.eventType === "text_delta" && typeof item.payload.text === "string") {
-            collectedText += item.payload.text;
+          const payload = { ...item.payload };
+          if (item.eventType === "text_delta" && typeof payload.text === "string") {
+            collectedText += payload.text;
+            if (typeof payload.agyStepIndex === "number") {
+              const idx = payload.agyStepIndex;
+              stepText.set(idx, (stepText.get(idx) ?? "") + payload.text);
+              delete payload.agyStepIndex;
+            }
+          } else if (
+            item.eventType === "assistant_message" &&
+            typeof payload.agyStepDone === "number"
+          ) {
+            // Finalize one agent step's streamed text into a message.
+            const text = (stepText.get(payload.agyStepDone) ?? "").trim();
+            stepText.delete(payload.agyStepDone);
+            if (!text) continue;
+            emittedAssistant = true;
+            options.callbacks.onEvent("assistant_message", { text });
+            continue;
           } else if (item.eventType === "session_completed") {
             sawCompleted = true;
+            const resultText =
+              typeof payload.resultText === "string" ? payload.resultText : "";
+            if (!emittedAssistant && resultText && !payload.isError) {
+              emittedAssistant = true;
+              options.callbacks.onEvent("assistant_message", { text: resultText });
+            }
           }
-          options.callbacks.onEvent(item.eventType, item.payload);
+          options.callbacks.onEvent(item.eventType, payload);
         }
       }
     });
@@ -343,7 +543,12 @@ export class AntigravityAdapter implements ProviderAdapter {
       }
     });
 
-    child.stdin.write(promptText);
+    child.stdin.write(
+      JSON.stringify({
+        event: "user",
+        message: { role: "user", content: promptText },
+      }) + "\n",
+    );
     child.stdin.end();
 
     return {

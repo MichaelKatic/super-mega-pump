@@ -317,9 +317,7 @@ export class SessionRunner {
     // run via Claude adapter while keeping originTool & externalSessionId intact.
     const overrideEntry =
       modelOverrideId && modelOverrideId !== "auto"
-        ? this.modelRouter
-            .getCatalog()
-            .find((m) => m.id === modelOverrideId || m.modelName === modelOverrideId)
+        ? this.modelRouter.getModelById(modelOverrideId)
         : undefined;
     const routingModel =
       overrideEntry ?? this.modelRouter.getModelForTask("task:pump_routing");

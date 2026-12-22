@@ -11,7 +11,7 @@ import type {
   ProviderCapabilities,
   ProviderCliStatus,
 } from "@pump/shared";
-import { findExecutable } from "./claudeAdapter.js";
+import { findExecutable, resolveSpawnTarget } from "./claudeAdapter.js";
 import type {
   ProviderAdapter,
   ProviderTurnHandle,
@@ -268,6 +268,20 @@ export function parseCodexStreamLine(line: string): ParsedProviderEvent[] {
   return out;
 }
 
+/**
+ * Maps Pump permission modes onto `codex exec` flags. (`--full-auto` was removed
+ * from codex-cli; `--approve-for-me` is its replacement.)
+ */
+export function codexPermissionArgs(
+  mode: ProviderTurnOptions["permissionMode"],
+  disableTools?: boolean,
+): string[] {
+  const m = mode ?? "acceptEdits";
+  if (m === "bypassPermissions") return ["--dangerously-bypass-approvals-and-sandbox"];
+  if (m === "plan" || m === "manual" || disableTools) return ["--sandbox", "read-only"];
+  return ["--approve-for-me"];
+}
+
 export class CodexAdapter implements ProviderAdapter {
   readonly provider = "codex" as const;
   readonly displayName = "OpenAI Codex";
@@ -364,14 +378,7 @@ export class CodexAdapter implements ProviderAdapter {
       args.push("--model", options.model);
     }
 
-    const mode = options.permissionMode ?? "acceptEdits";
-    if (mode === "bypassPermissions") {
-      args.push("--dangerously-bypass-approvals-and-sandbox");
-    } else if (mode === "plan" || mode === "manual" || options.disableTools) {
-      args.push("--sandbox", "read-only");
-    } else {
-      args.push("--full-auto");
-    }
+    args.push(...codexPermissionArgs(options.permissionMode, options.disableTools));
 
     if (options.extraDirs?.length) {
       for (const dir of options.extraDirs) {
@@ -395,7 +402,8 @@ export class CodexAdapter implements ProviderAdapter {
     // Read prompt from stdin
     args.push("-");
 
-    const child = spawn("codex", args, {
+    const target = resolveSpawnTarget("codex");
+    const child = spawn(target.command, [...target.prefixArgs, ...args], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -448,7 +456,8 @@ export class CodexAdapter implements ProviderAdapter {
 
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8").trim();
-      if (text) {
+      // Codex prints advisory "WARNING: ..." notes on stderr; they aren't failures.
+      if (text && !/^WARNING:/i.test(text)) {
         options.callbacks.onEvent("error", { message: text, source: "stderr" });
       }
     });

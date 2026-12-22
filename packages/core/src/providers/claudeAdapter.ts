@@ -18,6 +18,40 @@ import type {
 const execFileAsync = promisify(execFile);
 
 export async function findExecutable(cmd: string): Promise<string | undefined> {
+  return findExecutableSync(cmd);
+}
+
+/**
+ * Resolves how to spawn a CLI without a shell. On Windows, npm installs CLIs as
+ * `.cmd` shims that `spawn()` can't launch directly (ENOENT); for those we run the
+ * shim's JS entry point with node instead, which keeps argument quoting intact.
+ */
+export function resolveSpawnTarget(cmd: string): { command: string; prefixArgs: string[] } {
+  if (process.platform !== "win32") return { command: cmd, prefixArgs: [] };
+  const exe = findExecutableSync(cmd);
+  if (!exe) return { command: cmd, prefixArgs: [] };
+  if (!/\.(cmd|bat)$/i.test(exe)) return { command: exe, prefixArgs: [] };
+  try {
+    const shim = fs.readFileSync(exe, "utf8");
+    const m = shim.match(/"%~?dp0%?\\([^"]+\.(?:c|m)?js)"/i);
+    if (m?.[1]) {
+      const dir = path.dirname(exe);
+      const script = path.join(dir, m[1]);
+      const localNode = path.join(dir, "node.exe");
+      if (fs.existsSync(script)) {
+        return {
+          command: fs.existsSync(localNode) ? localNode : "node",
+          prefixArgs: [script],
+        };
+      }
+    }
+  } catch {
+    // fall through
+  }
+  return { command: exe, prefixArgs: [] };
+}
+
+export function findExecutableSync(cmd: string): string | undefined {
   if (!cmd) return undefined;
   const isWin = process.platform === "win32";
   if (path.isAbsolute(cmd) || cmd.includes("/") || cmd.includes("\\")) {
@@ -467,7 +501,8 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
       args.push("--no-session-persistence");
     }
 
-    const child = spawn("claude", args, {
+    const target = resolveSpawnTarget("claude");
+    const child = spawn(target.command, [...target.prefixArgs, ...args], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],
