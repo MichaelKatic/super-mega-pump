@@ -233,6 +233,9 @@ interface PumpState {
     tabId: string,
     edge: "left" | "right" | "top" | "bottom",
   ) => void;
+  /** Session being dragged out of the sidebar (so tab strips/split zones can accept it). */
+  externalDragSessionId: string | null;
+  setExternalDragSessionId: (sessionId: string | null) => void;
   moveTabToPane: (tabId: string, pane: "primary" | "split") => void;
   activateSplitTab: (tabId: string) => void;
   setSplitRatio: (ratio: number) => void;
@@ -394,6 +397,10 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   openTabs: initialUiCache?.openTabs ?? [],
   activeTabId: initialUiCache?.activeTabId ?? null,
   splitPane: null,
+  externalDragSessionId: null,
+  setExternalDragSessionId(sessionId) {
+    set({ externalDragSessionId: sessionId });
+  },
   explorerOpen: false,
   fsEntriesByKey: initialUiCache?.fsEntriesByKey ?? {},
   fsLoadingByKey: {},

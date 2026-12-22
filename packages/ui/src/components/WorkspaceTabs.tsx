@@ -27,6 +27,7 @@ type TabSizeMode = "small" | "big";
 type SplitEdge = "left" | "right" | "top" | "bottom";
 
 const TAB_DRAG_MIME = "application/x-smp-tab";
+const SESSION_DRAG_MIME = "application/x-smp-session";
 
 interface WorkspaceTabPrefs {
   layout: TabLayoutMode;
@@ -142,6 +143,8 @@ export const WorkspaceTabs: React.FC = memo(() => {
     moveTabToPane,
     setSplitRatio,
     closeSplitPane,
+    selectSession,
+    externalDragSessionId,
   } = usePumpStore(
     useShallow((s) => ({
       openTabs: s.openTabs,
@@ -158,6 +161,8 @@ export const WorkspaceTabs: React.FC = memo(() => {
       createSession: s.createSession,
       reorderTabs: s.reorderTabs,
       splitTabToEdge: s.splitTabToEdge,
+      selectSession: s.selectSession,
+      externalDragSessionId: s.externalDragSessionId,
       moveTabToPane: s.moveTabToPane,
       setSplitRatio: s.setSplitRatio,
       closeSplitPane: s.closeSplitPane,
@@ -297,8 +302,30 @@ export const WorkspaceTabs: React.FC = memo(() => {
     }
   };
 
+  // A chat dragged from the sidebar behaves like dragging its (possibly not yet open) tab.
+  const sidebarDragTabId = externalDragSessionId
+    ? `chat:${externalDragSessionId}`
+    : null;
+  const effectiveDragTabId = draggingTabId ?? sidebarDragTabId;
+
   const readDraggedTabId = (e: React.DragEvent): string | null => {
-    return e.dataTransfer.getData(TAB_DRAG_MIME) || draggingTabId;
+    return e.dataTransfer.getData(TAB_DRAG_MIME) || effectiveDragTabId;
+  };
+
+  /**
+   * Like readDraggedTabId, but for drops: if the payload is a sidebar chat, open
+   * (pin) its tab first so the move/reorder/split actions can find it.
+   */
+  const takeDroppedTabId = (e: React.DragEvent): string | null => {
+    const sid = e.dataTransfer.getData(SESSION_DRAG_MIME) || externalDragSessionId;
+    if (externalDragSessionId) {
+      usePumpStore.getState().setExternalDragSessionId(null);
+    }
+    if (sid && !e.dataTransfer.getData(TAB_DRAG_MIME)) {
+      void selectSession(sid, { pin: true });
+      return `chat:${sid}`;
+    }
+    return readDraggedTabId(e);
   };
 
   const isBig = prefs.size === "big";
@@ -369,7 +396,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
         onDrop={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          const dragged = readDraggedTabId(e);
+          const dragged = takeDroppedTabId(e);
           const pos = tabDropTarget?.position ?? "before";
           setDraggingTabId(null);
           setTabDropTarget(null);
@@ -497,15 +524,24 @@ export const WorkspaceTabs: React.FC = memo(() => {
       {/* Primary IDE Tab Strip */}
       <div
         onDragOver={(e) => {
-          if (draggingTabId && splitPane?.tabIds.includes(draggingTabId)) {
+          if (
+            sidebarDragTabId ||
+            (draggingTabId && splitPane?.tabIds.includes(draggingTabId))
+          ) {
             e.preventDefault();
           }
         }}
         onDrop={(e) => {
-          const dragged = readDraggedTabId(e);
-          if (dragged && splitPane?.tabIds.includes(dragged)) {
+          const fromSidebar = Boolean(sidebarDragTabId);
+          const dragged = takeDroppedTabId(e);
+          if (
+            dragged &&
+            (fromSidebar || splitPane?.tabIds.includes(dragged))
+          ) {
             e.preventDefault();
-            moveTabToPane(dragged, "primary");
+            if (splitPane?.tabIds.includes(dragged)) {
+              moveTabToPane(dragged, "primary");
+            }
             setDraggingTabId(null);
             setTabDropTarget(null);
           }
@@ -732,12 +768,15 @@ export const WorkspaceTabs: React.FC = memo(() => {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <div
           onDragOver={(e) => {
-            if (draggingTabId && !splitPane.tabIds.includes(draggingTabId)) {
+            if (
+              effectiveDragTabId &&
+              !splitPane.tabIds.includes(effectiveDragTabId)
+            ) {
               e.preventDefault();
             }
           }}
           onDrop={(e) => {
-            const dragged = readDraggedTabId(e);
+            const dragged = takeDroppedTabId(e);
             if (dragged && !splitPane.tabIds.includes(dragged)) {
               e.preventDefault();
               moveTabToPane(dragged, "split");
@@ -775,7 +814,12 @@ export const WorkspaceTabs: React.FC = memo(() => {
     );
   };
 
-  const canSplit = Boolean(draggingTabId && openTabs.length > 1);
+  const canSplit = Boolean(
+    effectiveDragTabId &&
+      (draggingTabId
+        ? openTabs.length > 1
+        : openTabs.some((t) => t.id !== effectiveDragTabId)),
+  );
 
   return (
     <div
@@ -861,7 +905,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
                 onDrop={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  const dragged = readDraggedTabId(e);
+                  const dragged = takeDroppedTabId(e);
                   setDraggingTabId(null);
                   setTabDropTarget(null);
                   setSplitEdgeHover(null);

@@ -111,6 +111,7 @@ export const Sidebar: React.FC = memo(() => {
     setSidebarHistoryLimit,
     scanActiveProjectHistory,
     discoverExternalProjects,
+    setExternalDragSessionId,
   } = usePumpStore(
     useShallow((s) => ({
       transport: s.transport,
@@ -125,6 +126,7 @@ export const Sidebar: React.FC = memo(() => {
       activeSessionId: s.activeSessionId,
       selectProject: s.selectProject,
       selectSession: s.selectSession,
+      setExternalDragSessionId: s.setExternalDragSessionId,
       openProjectExplorer: s.openProjectExplorer,
       openProjectOverview: s.openProjectOverview,
       addProject: s.addProject,
@@ -516,10 +518,17 @@ export const Sidebar: React.FC = memo(() => {
       <div
         key={session.id}
         draggable={!isRenaming}
-        onDragStart={() => setDragSessionId(session.id)}
+        onDragStart={(e) => {
+          setDragSessionId(session.id);
+          // Lets the workspace tab bar / split zones accept this chat like a tab.
+          e.dataTransfer.effectAllowed = "copyMove";
+          e.dataTransfer.setData("application/x-smp-session", session.id);
+          setExternalDragSessionId(session.id);
+        }}
         onDragEnd={() => {
           setDragSessionId(null);
           setDragOverTarget(null);
+          setExternalDragSessionId(null);
         }}
         onDragOver={(e) => {
           e.preventDefault();
