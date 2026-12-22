@@ -19,6 +19,10 @@ import {
   readCodexUsage,
   type ProviderUsageResult,
 } from "./planUsage.js";
+import { describeGooglePlan, detectAgyPlan, type AgyPlanInfo } from "./agyPlan.js";
+
+const AGY_PLAN_CACHE_KEY = "agy_plan_cache";
+const AGY_PLAN_TTL_MS = 6 * 60 * 60 * 1000;
 
 export const MODEL_CATALOG: ModelCatalogEntry[] = [
   {
@@ -538,6 +542,27 @@ export class ModelRoutingManager {
     return {};
   }
 
+  /** Plan from agy's interactive /quota screen, cached because opening agy takes seconds. */
+  private async getAgyPlan(exe: string): Promise<AgyPlanInfo | null> {
+    const raw = this.store.getSetting(AGY_PLAN_CACHE_KEY);
+    if (raw) {
+      try {
+        const cached = JSON.parse(raw) as AgyPlanInfo & { checkedAt: number };
+        if (Date.now() - cached.checkedAt < AGY_PLAN_TTL_MS) return cached;
+      } catch {
+        // re-detect
+      }
+    }
+    const plan = await detectAgyPlan(exe);
+    if (plan) {
+      this.store.setSetting(
+        AGY_PLAN_CACHE_KEY,
+        JSON.stringify({ ...plan, checkedAt: Date.now() }),
+      );
+    }
+    return plan;
+  }
+
   private unavailableNote(provider: ProviderId, installed: boolean): string {
     if (provider === "ollama") {
       return "Runs locally, so there are no usage limits to track.";
@@ -567,20 +592,23 @@ export class ModelRoutingManager {
     }
     const agyInstalled = installed.get("agy") ?? false;
     const agyExe = cliStatuses.find((c) => c.provider === "agy")?.executablePath;
-    results.set(
-      "agy",
-      agyInstalled
-        ? await fetchAgyUsage(agyExe ?? "agy").catch(() => ({
-            status: "error" as const,
-            limits: [],
-            note: "Failed to run `agy usage`.",
-          }))
-        : {
-            status: "unavailable",
-            limits: [],
-            note: this.unavailableNote("agy", false),
-          },
-    );
+    if (agyInstalled) {
+      const [usage, plan] = await Promise.all([
+        fetchAgyUsage(agyExe ?? "agy").catch(() => ({
+          status: "error" as const,
+          limits: [],
+          note: "Failed to run `agy usage`.",
+        })),
+        this.getAgyPlan(agyExe ?? "agy").catch(() => null),
+      ]);
+      results.set("agy", { ...usage, ...(plan ? describeGooglePlan(plan) : {}) });
+    } else {
+      results.set("agy", {
+        status: "unavailable",
+        limits: [],
+        note: this.unavailableNote("agy", false),
+      });
+    }
     results.set("ollama", {
       status: "unavailable",
       limits: [],
