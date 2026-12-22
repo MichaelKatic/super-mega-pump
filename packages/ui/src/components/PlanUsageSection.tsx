@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Cpu, Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import type { InstalledToolPlan, ProviderId } from "@pump/shared";
 
@@ -20,10 +21,50 @@ const formatReset = (ms?: number): string => {
 const usageColor = (pct: number): string =>
   pct >= 90 ? "bg-rose-500" : pct >= 70 ? "bg-amber-400" : "bg-emerald-400";
 
-const UsageTooltip: React.FC<{ plan: InstalledToolPlan }> = ({ plan }) => {
+const TOOLTIP_WIDTH = 256;
+const VIEWPORT_MARGIN = 8;
+
+/**
+ * Rendered in a portal with fixed positioning so scrolling panels/modals can't clip
+ * it; opens above the anchor when there isn't room below, and stays in the viewport.
+ */
+const UsageTooltip: React.FC<{ plan: InstalledToolPlan; anchor: DOMRect }> = ({
+  plan,
+  anchor,
+}) => {
   const limits = plan.usageLimits ?? [];
-  return (
-    <div className="pointer-events-none absolute right-0 top-full z-50 mt-1.5 hidden w-64 rounded-lg border bg-[#0d1117] p-2.5 text-left text-[11px] shadow-2xl group-hover/usage:block">
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const h = ref.current?.offsetHeight ?? 0;
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const below = anchor.bottom + 6;
+    const top =
+      below + h <= vh - VIEWPORT_MARGIN
+        ? below
+        : Math.max(VIEWPORT_MARGIN, anchor.top - 6 - h);
+    const left = Math.min(
+      Math.max(VIEWPORT_MARGIN, anchor.right - TOOLTIP_WIDTH),
+      vw - TOOLTIP_WIDTH - VIEWPORT_MARGIN,
+    );
+    setPos({ top, left });
+  }, [anchor]);
+
+  return createPortal(
+    <div
+      ref={ref}
+      style={{
+        position: "fixed",
+        top: pos?.top ?? anchor.bottom + 6,
+        left: pos?.left ?? anchor.right - TOOLTIP_WIDTH,
+        width: TOOLTIP_WIDTH,
+        maxHeight: `calc(100vh - ${VIEWPORT_MARGIN * 2}px)`,
+        visibility: pos ? "visible" : "hidden",
+      }}
+      className="pointer-events-none z-[1000] overflow-y-auto rounded-lg border bg-[#0d1117] p-2.5 text-left text-[11px] shadow-2xl"
+    >
       <div className="mb-1.5 font-semibold text-slate-100">
         {plan.planName} usage
       </div>
@@ -62,6 +103,25 @@ const UsageTooltip: React.FC<{ plan: InstalledToolPlan }> = ({ plan }) => {
           )}
         </div>
       )}
+    </div>,
+    document.body,
+  );
+};
+
+/** Hover target that shows the usage breakdown for a plan. */
+const UsageHover: React.FC<{ plan: InstalledToolPlan; children: React.ReactNode }> = ({
+  plan,
+  children,
+}) => {
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  return (
+    <div
+      className="relative shrink-0 cursor-default text-right"
+      onMouseEnter={(e) => setAnchor(e.currentTarget.getBoundingClientRect())}
+      onMouseLeave={() => setAnchor(null)}
+    >
+      {children}
+      {anchor && <UsageTooltip plan={plan} anchor={anchor} />}
     </div>
   );
 };
@@ -206,7 +266,7 @@ export const PlanUsageSection: React.FC<{
                   : "No monthly fee"}
               </div>
             </div>
-            <div className="group/usage relative shrink-0 cursor-default text-right">
+            <UsageHover plan={plan}>
               {plan.usageStatus === "live" ? (
                 <>
                   <div className="font-mono text-sm text-slate-100">
@@ -227,8 +287,7 @@ export const PlanUsageSection: React.FC<{
                   {usageFallbackLabel(plan)}
                 </div>
               )}
-              <UsageTooltip plan={plan} />
-            </div>
+            </UsageHover>
           </div>
         </div>
       ))}

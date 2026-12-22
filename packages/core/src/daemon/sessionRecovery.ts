@@ -6,6 +6,7 @@ import {
   type TranscriptMessage,
 } from "../collector/multiToolCollector.js";
 import type { PumpStore } from "../db/repositories.js";
+import { getAllContinuationIds } from "./continuation.js";
 
 /**
  * Pure matcher: given what Pump has journaled for a chat and the provider's own
@@ -86,16 +87,14 @@ export function findMissingAssistantMessages(
 /** Candidate (provider, id) pairs whose transcript may hold this chat's latest turn. */
 export function transcriptCandidates(
   session: Session,
-  continuationId: string | null,
+  continuationIds: Partial<Record<ProviderId, string>>,
 ): Array<{ provider: ProviderId; id: string }> {
   const out: Array<{ provider: ProviderId; id: string }> = [];
-  if (continuationId) {
-    // Imported chats continue through whichever CLI the router picked.
-    for (const provider of ["claude", "codex", "agy"] as ProviderId[]) {
-      out.push({ provider, id: continuationId });
-    }
+  for (const [provider, id] of Object.entries(continuationIds) as Array<[ProviderId, string]>) {
+    if (id) out.push({ provider, id });
   }
-  if (session.externalSessionId) {
+  const isImported = session.originTool !== "pump" && session.originTool !== "claude_code";
+  if (session.externalSessionId && !isImported) {
     out.push({ provider: session.provider, id: session.externalSessionId });
   }
   return out;
@@ -112,12 +111,11 @@ export async function recoverSessionFromTranscript(
 ): Promise<JournalEvent[]> {
   const session = store.getSession(sessionId);
   if (!session) return [];
-  const continuationId =
-    session.originTool !== "pump" && session.originTool !== "claude_code"
-      ? store.getSetting(`pump_continuation_id:${sessionId}`) || null
-      : null;
+  const continuationIds = getAllContinuationIds(store, sessionId);
 
-  for (const cand of transcriptCandidates(session, continuationId)) {
+  // Try each provider's transcript; the matcher only returns messages that follow
+  // the chat's last user message, so a transcript from an older turn yields nothing.
+  for (const cand of transcriptCandidates(session, continuationIds)) {
     let messages: TranscriptMessage[] | null = null;
     try {
       messages = await loadTranscriptMessages(cand.provider, cand.id, session.cwd, roots);
@@ -127,6 +125,7 @@ export async function recoverSessionFromTranscript(
     if (!messages || messages.length === 0) continue;
 
     const missing = findMissingAssistantMessages(store.getEvents(sessionId), messages);
+    if (missing.length === 0) continue;
     const appended: JournalEvent[] = [];
     for (const text of missing) {
       appended.push(

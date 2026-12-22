@@ -118,6 +118,11 @@ import {
   looksLikeProjectDirective,
 } from "../notes/aiNotesManager.js";
 import { recoverSessionFromTranscript } from "./sessionRecovery.js";
+import {
+  clearContinuationIds,
+  getContinuationId,
+  setContinuationId,
+} from "./continuation.js";
 import type { ProcessManager } from "../processes/processManager.js";
 import type { ToolPolicyManager } from "../tools/toolPolicyManager.js";
 
@@ -380,12 +385,14 @@ export class SessionRunner {
 
     const isCrossToolImported =
       session.originTool !== "pump" && session.originTool !== "claude_code";
-    const continuationKey = `pump_continuation_id:${sessionId}`;
-    const resumeId = isCrossToolImported
-      ? this.store.getSetting(continuationKey)
-      : session.externalSessionId;
+    // The chat's own externalSessionId only belongs to its native provider. Any other
+    // provider resumes from its own continuation id (or starts fresh with context).
+    const usesNativeId = !isCrossToolImported && effectiveProvider === session.provider;
+    const resumeId = usesNativeId
+      ? session.externalSessionId
+      : getContinuationId(this.store, sessionId, effectiveProvider);
 
-    if (isCrossToolImported && !resumeId) {
+    if (!resumeId) {
       const priorEvents = this.store
         .getEvents(sessionId)
         .filter((e) => e.type === "user_message" || e.type === "assistant_message")
@@ -397,7 +404,10 @@ export class SessionRunner {
             return `${role}: ${String(e.payload.text ?? "").slice(0, 600)}`;
           })
           .join("\n\n");
-        const prefix = `Continuing a conversation imported from ${session.originTool}. Prior context:\n${transcriptSnippet}`;
+        const from = isCrossToolImported
+          ? `imported from ${session.originTool}`
+          : "already in progress";
+        const prefix = `Continuing a conversation ${from}. Prior context:\n${transcriptSnippet}`;
         toolPolicy.systemPromptNotice = toolPolicy.systemPromptNotice
           ? `${prefix}\n\n${toolPolicy.systemPromptNotice}`
           : prefix;
@@ -494,8 +504,8 @@ export class SessionRunner {
       toolPolicy,
       callbacks: {
         onExternalSessionId: (externalSessionId) => {
-          if (isCrossToolImported) {
-            this.store.setSetting(continuationKey, externalSessionId);
+          if (!usesNativeId) {
+            setContinuationId(this.store, sessionId, effectiveProvider, externalSessionId);
             return;
           }
           const current = this.store.getSession(sessionId);
@@ -927,7 +937,7 @@ export class SessionRunner {
     // Truncate parent session events back to the rewind point and reset CLI resume ID
     // so the AI continues cleanly from the rewound history
     const remainingEvents = this.store.truncateEventsAfter(sessionId, keepUpToSeq);
-    this.store.setSetting(`pump_continuation_id:${sessionId}`, "");
+    clearContinuationIds(this.store, sessionId);
     const updatedSession = this.store.updateSession(sessionId, {
       status: "idle",
       externalSessionId: null,
