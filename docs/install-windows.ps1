@@ -84,11 +84,23 @@ try {
   Pop-Location
 }
 
-# Build the native Windows launcher executable in the project root
-$buildLauncher = Join-Path $InstallDir "installer\build-win-launcher.ps1"
-& $buildLauncher -ProjectRoot $InstallDir
-
+# Native launcher: prefer the prebuilt (CI-built, eventually signed) exe from the latest
+# GitHub release; fall back to compiling it locally.
 $exePath = Join-Path $InstallDir "SuperMegaPump.exe"
+$launcherUrl = "https://github.com/MichaelKatic/super-mega-pump/releases/latest/download/SuperMegaPump.exe"
+$gotPrebuilt = $false
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  Invoke-WebRequest -Uri $launcherUrl -OutFile $exePath -UseBasicParsing
+  $gotPrebuilt = (Test-Path $exePath) -and ((Get-Item $exePath).Length -gt 0)
+  if ($gotPrebuilt) { Write-Host "Downloaded prebuilt SuperMegaPump.exe from the latest release." -ForegroundColor Green }
+} catch {
+  Write-Host "Prebuilt launcher unavailable ($($_.Exception.Message)); building locally..." -ForegroundColor Yellow
+}
+if (-not $gotPrebuilt) {
+  $buildLauncher = Join-Path $InstallDir "installer\build-win-launcher.ps1"
+  & $buildLauncher -ProjectRoot $InstallDir
+}
 $iconPath = Join-Path $InstallDir "apps\desktop\build\icon.ico"
 
 if (-not $NoDesktopShortcut) {
