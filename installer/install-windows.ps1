@@ -44,12 +44,22 @@ if (-not $nodeOk) {
   if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
     throw "Node.js 20-24 is required. Install Node 22 LTS from https://nodejs.org/"
   }
+  # The Node MSI refuses to downgrade (exit 1603), so remove a too-new winget-managed Node first.
+  if (Get-Command "node" -ErrorAction SilentlyContinue) {
+    foreach ($id in @("OpenJS.NodeJS.LTS", "OpenJS.NodeJS")) {
+      $listed = winget list --id $id -e --accept-source-agreements 2>$null | Out-String
+      if ($listed -match [regex]::Escape($id)) {
+        Write-Host "Uninstalling $id (expect an administrator prompt)..." -ForegroundColor Yellow
+        winget uninstall --id $id -e --silent --accept-source-agreements
+      }
+    }
+  }
   winget install --id OpenJS.NodeJS.22 -e --silent --accept-package-agreements --accept-source-agreements
   $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
               [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not (Get-Command "node" -ErrorAction SilentlyContinue)) { throw "Node.js install failed." }
   $major = [int](((node -v) -replace '^v','').Split('.')[0])
-  if ($major -lt 20 -or $major -gt 24) { throw "Node v$major is active in PATH; open a new terminal and re-run, or uninstall the newer Node." }
+  if ($major -lt 20 -or $major -gt 24) { throw "Node v$major is still active in PATH. Uninstall it (Settings > Apps), then re-run this installer." }
 }
 
 # Detect whether we are running inside an existing Super Mega Pump workspace

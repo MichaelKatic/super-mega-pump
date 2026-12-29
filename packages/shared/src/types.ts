@@ -714,6 +714,14 @@ export interface ProjectContributorStat {
   lastCommitAt: number | null;
 }
 
+/** A locally configured `gh` CLI account. */
+export interface GitHubAccount {
+  host: string;
+  login: string;
+  active: boolean;
+  valid: boolean;
+}
+
 export interface ProjectOverviewStats {
   projectId: string;
   projectName: string;

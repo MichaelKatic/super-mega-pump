@@ -33,6 +33,7 @@ import type {
   ProjectChangesSnapshot,
   ProjectFolder,
   ProjectOverviewStats,
+  GitHubAccount,
   ProjectMediaResult,
   ProjectFileActivityStat,
   ModelFallbackGroup,
@@ -83,6 +84,14 @@ export type DaemonMethodMap = {
   "projects.getOverview": {
     params: { projectId: string; forceRefresh?: boolean };
     result: ProjectOverviewStats;
+  };
+  "github.listAccounts": {
+    params: Record<string, never>;
+    result: GitHubAccount[];
+  };
+  "github.switchAccount": {
+    params: { host: string; login: string };
+    result: GitHubAccount[];
   };
   "projects.getMedia": {
     params: { projectId: string };

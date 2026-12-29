@@ -21,6 +21,7 @@ import {
   Users,
 } from "lucide-react";
 import type {
+  GitHubAccount,
   GitHubIssueItem,
   ProjectFileActivityStat,
   ProjectRunnersSnapshot,
@@ -133,6 +134,40 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
         cancelled = true;
       };
     }, [transport, connected, projectId]);
+
+    const [ghAccounts, setGhAccounts] = useState<GitHubAccount[]>([]);
+    const [switchingGh, setSwitchingGh] = useState(false);
+    const [ghError, setGhError] = useState<string | null>(null);
+
+    useEffect(() => {
+      if (!transport || !connected) return;
+      let cancelled = false;
+      void transport
+        .call("github.listAccounts", {})
+        .then((list) => {
+          if (!cancelled) setGhAccounts(list);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [transport, connected]);
+
+    const switchGhAccount = async (value: string) => {
+      if (!transport) return;
+      const [host, login] = value.split("|");
+      if (!host || !login) return;
+      setSwitchingGh(true);
+      setGhError(null);
+      try {
+        setGhAccounts(await transport.call("github.switchAccount", { host, login }));
+        await refreshProjectOverview(projectId, true);
+      } catch (e) {
+        setGhError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setSwitchingGh(false);
+      }
+    };
 
     useEffect(() => {
       if (!transport || !connected || !project?.isSelfRepo) return;
@@ -496,6 +531,31 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                         GitHub & Contributors ({overview.github.totalContributors})
                       </span>
                     </div>
+                    {ghAccounts.length > 0 && (
+                      <label
+                        className="flex items-center gap-1.5 text-[11px] text-slate-500"
+                        title="Active GitHub account (gh CLI). Switching applies to all projects on this machine."
+                      >
+                        <span>Account</span>
+                        <select
+                          value={(() => {
+                            const a = ghAccounts.find((x) => x.active);
+                            return a ? `${a.host}|${a.login}` : "";
+                          })()}
+                          disabled={switchingGh}
+                          onChange={(e) => void switchGhAccount(e.target.value)}
+                          className="rounded border border-slate-700 bg-[#0d1117] px-1.5 py-0.5 text-[11px] text-slate-200 outline-none focus:border-emerald-500"
+                        >
+                          {ghAccounts.map((a) => (
+                            <option key={`${a.host}|${a.login}`} value={`${a.host}|${a.login}`}>
+                              {a.login}
+                              {a.host !== "github.com" ? ` (${a.host})` : ""}
+                              {a.valid ? "" : " (token invalid)"}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                     <span className="text-[11px] text-slate-500">
                       {overview.github.totalCommits.toLocaleString()} commits
                       {overview.github.totalPrs !== null
@@ -504,6 +564,9 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                     </span>
                   </div>
 
+                  {ghError && (
+                    <p className="mb-2 text-[11px] text-rose-400">{ghError}</p>
+                  )}
                   {!overview.github.isGitRepo ? (
                     <p className="text-xs text-slate-500">
                       This project folder is not a Git repository.

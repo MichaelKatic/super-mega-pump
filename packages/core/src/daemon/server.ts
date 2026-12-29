@@ -73,6 +73,7 @@ import {
   getCachedOrCollectProjectOverview,
   prewarmAllProjectOverviews,
 } from "../projects/projectOverview.js";
+import { listGitHubAccounts, switchGitHubAccount } from "../github/accounts.js";
 import { detectProjectRunners } from "../processes/runnerDetector.js";
 import { detectSelfRepoPath, ensureSelfProject } from "../self/selfRepo.js";
 import { ToolPolicyManager } from "../tools/toolPolicyManager.js";
@@ -375,6 +376,16 @@ export async function startPumpDaemon(options?: {
           project,
           Boolean(p.forceRefresh),
         )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "github.listAccounts": {
+        return (await listGitHubAccounts()) as DaemonMethodMap[M]["result"];
+      }
+
+      case "github.switchAccount": {
+        const p = params as DaemonMethodMap["github.switchAccount"]["params"];
+        await switchGitHubAccount(p.host, p.login);
+        return (await listGitHubAccounts()) as DaemonMethodMap[M]["result"];
       }
 
       case "projects.getMedia": {
