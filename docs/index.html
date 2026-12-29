@@ -9,6 +9,7 @@ h1{font-size:2.2rem;margin:0 0 8px}p.sub{color:#9aa3b5;margin-top:0}
 .btn{display:inline-block;background:#7c5cff;color:#fff;text-decoration:none;padding:14px 28px;border-radius:10px;font-weight:600;margin:24px 0 8px}
 .btn:hover{background:#6a49f0}
 .card{background:#151922;border:1px solid #232938;border-radius:12px;padding:16px 20px;margin:20px 0}
+pre{background:#1d2230;border-radius:8px;padding:12px 14px;overflow-x:auto;font-size:.85rem;margin:10px 0}pre code{padding:0}button.copy{background:#232938;color:#e6e8ee;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}button.copy:hover{background:#2c3447}
 code{background:#1d2230;padding:2px 6px;border-radius:5px}
 a{color:#9d86ff}small{color:#9aa3b5}
 </style></head><body><main>
@@ -20,7 +21,14 @@ a{color:#9d86ff}small{color:#9aa3b5}
 <ol><li>Installs Node.js and Git via winget if missing</li>
 <li>Clones the source to <code>%USERPROFILE%\super-mega-pump</code></li>
 <li>Builds the app and creates a Desktop shortcut</li></ol>
-<small>Windows SmartScreen may warn because the exe is unsigned: choose <em>More info → Run anyway</em>.</small></div>
+<small>The exe is not code-signed yet. SmartScreen may warn: choose <em>More info → Run anyway</em>. If <strong>Smart App Control</strong> blocks it (no override), use the PowerShell installer below.</small></div>
+<div class="card"><strong>Or install with PowerShell</strong>
+<p style="margin:6px 0">Same installer, no exe. Open PowerShell and paste:</p>
+<pre><code id="ps">$d="$env:TEMP\smp-setup\installer"; New-Item -ItemType Directory -Force $d | Out-Null
+irm https://raw.githubusercontent.com/MichaelKatic/super-mega-pump/main/installer/install-windows.ps1 -OutFile "$d\install-windows.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$d\install-windows.ps1"</code></pre>
+<button class="copy" onclick="navigator.clipboard.writeText(document.getElementById('ps').innerText);this.textContent='Copied!'">Copy</button>
+<small> &nbsp;or <a href="https://raw.githubusercontent.com/MichaelKatic/super-mega-pump/main/installer/install-windows.ps1" download>download install-windows.ps1</a> and run it.</small></div>
 <div class="card"><strong>macOS / Linux</strong><br>
 Clone the repo and run <code>bash installer/install-mac.sh</code>. See the
 <a href="https://github.com/MichaelKatic/super-mega-pump#readme">README</a>.</div>
