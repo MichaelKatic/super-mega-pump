@@ -99,3 +99,7 @@ smp image quota                                                 # remaining Gemi
 - `packages/cli` — `smp` command-line interface
 - `packages/mcp-server` — MCP JSON-RPC 2.0 server (stdio & HTTP)
 - `installer/` — Windows & macOS installers + native Windows `.exe` launcher source
+
+## License
+
+[MIT](./LICENSE) © 2026 Michael Katic

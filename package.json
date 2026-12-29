@@ -2,6 +2,7 @@
   "name": "super-mega-pump",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "dev": "pnpm --filter @pump/desktop start",
     "dev:daemon": "pnpm --filter @pump/core dev:daemon",
