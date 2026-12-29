@@ -17,6 +17,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+try {
+
 function Ensure-Command($name, $hint, $wingetId) {
   if (Get-Command $name -ErrorAction SilentlyContinue) { return }
   if ($wingetId -and (Get-Command "winget" -ErrorAction SilentlyContinue)) {
@@ -180,3 +182,13 @@ Write-Host "  Project directory : $InstallDir"
 Write-Host "  Windows launcher  : $exePath"
 Write-Host "  Desktop shortcut  : $(Join-Path ([Environment]::GetFolderPath('Desktop')) 'Super Mega Pump.lnk')"
 Write-Host ""
+} catch {
+  Write-Host ""
+  Write-Host "Install failed: $($_.Exception.Message)" -ForegroundColor Red
+  exit 1
+} finally {
+  # Keep the window open when started by double-click / "Run with PowerShell" so output can be read.
+  if (-not $ImportChoices -and [Environment]::UserInteractive) {
+    try { [void](Read-Host "Press Enter to close") } catch {}
+  }
+}

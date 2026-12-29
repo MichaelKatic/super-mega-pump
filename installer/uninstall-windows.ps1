@@ -24,6 +24,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+try {
+
 function Test-SmpDir($dir) {
   return $dir -and
          (Test-Path (Join-Path $dir "package.json")) -and
@@ -105,7 +107,7 @@ if ($dirty -and -not $Force) {
 }
 
 if (-not $Yes) {
-  if ((Read-Host "Uninstall Super Mega Pump? (y/N)") -notmatch '^[yY]') { Write-Host "Cancelled."; exit 1 }
+  if ((Read-Host "Uninstall Super Mega Pump and DELETE the folder above? (y/N)") -notmatch '^[yY]') { Write-Host "Cancelled."; exit 1 }
   if (-not $RemoveData -and (Test-Path $pumpHome)) {
     Write-Host ""
     Write-Host "Your imported chats and settings can be kept so a reinstall picks up where you left off." -ForegroundColor Gray
@@ -196,3 +198,13 @@ if ($failed) { Write-Host "Super Mega Pump was only partly uninstalled." -Foregr
 Write-Host "Super Mega Pump has been uninstalled." -ForegroundColor Green
 Write-Host "Your own Node.js, Git and pnpm were left as they were." -ForegroundColor Gray
 Write-Host ""
+} catch {
+  Write-Host ""
+  Write-Host "Uninstall failed: $($_.Exception.Message)" -ForegroundColor Red
+  exit 1
+} finally {
+  # Keep the window open when started by double-click / "Run with PowerShell" so output can be read.
+  if (-not $Yes -and -not $Check -and [Environment]::UserInteractive) {
+    try { [void](Read-Host "Press Enter to close") } catch {}
+  }
+}
