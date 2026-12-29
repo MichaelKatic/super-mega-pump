@@ -2,11 +2,12 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type {
-  Project,
-  ProjectContributorStat,
-  ProjectFileActivityStat,
-  ProjectOverviewStats,
+import {
+  CHATS_PROJECT_ID,
+  type Project,
+  type ProjectContributorStat,
+  type ProjectFileActivityStat,
+  type ProjectOverviewStats,
 } from "@pump/shared";
 import type { PumpStore } from "../db/repositories.js";
 import type { ProcessManager } from "../processes/processManager.js";
@@ -358,7 +359,7 @@ export async function prewarmAllProjectOverviews(
   store: PumpStore,
   processManager: ProcessManager,
 ): Promise<void> {
-  const projects = store.listProjects();
+  const projects = store.listProjects().filter((p) => p.id !== CHATS_PROJECT_ID);
   for (const project of projects) {
     try {
       const existing = overviewMemCache.get(project.id);

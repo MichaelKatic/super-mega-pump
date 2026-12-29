@@ -14,6 +14,7 @@ import {
   GitBranch,
   Layers,
   Loader2,
+  MessageSquare,
   MessageSquarePlus,
   PauseCircle,
   Pencil,
@@ -26,7 +27,13 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
-import type { Project, ProjectFolder, Session, SessionStatus } from "@pump/shared";
+import {
+  CHATS_PROJECT_ID,
+  type Project,
+  type ProjectFolder,
+  type Session,
+  type SessionStatus,
+} from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 import { useThemeStore } from "../store/useThemeStore.js";
@@ -95,7 +102,7 @@ export const Sidebar: React.FC = memo(() => {
   const {
     transport,
     loadingProjects,
-    projects,
+    projects: allProjects,
     folders,
     discoveredProjects,
     sidebarHistoryLimit,
@@ -156,6 +163,12 @@ export const Sidebar: React.FC = memo(() => {
       scanActiveProjectHistory: s.scanActiveProjectHistory,
       discoverExternalProjects: s.discoverExternalProjects,
     })),
+  );
+
+  // The built-in Chats project is not a user project; it has its own sidebar tab.
+  const projects = useMemo(
+    () => allProjects.filter((p) => p.id !== CHATS_PROJECT_ID),
+    [allProjects],
   );
 
   const { openSettingsModal, openIssueModal, openIssueCount } = useThemeStore(
@@ -357,6 +370,13 @@ export const Sidebar: React.FC = memo(() => {
     await createSession("claude", defaultClaude, folderId);
   };
 
+  // A chat with no project context: runs in the built-in Chats project's scratch folder.
+  const handleNewChat = async () => {
+    const defaultClaude =
+      accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
+    await createSession("claude", defaultClaude, null, CHATS_PROJECT_ID);
+  };
+
   const handleInstantNewFolder = (
     projectId: string,
     parentFolderId: string | null = null,
@@ -519,6 +539,15 @@ export const Sidebar: React.FC = memo(() => {
     }
     return { needsInput, running, unread, everything };
   }, [sessions, unreadSessionIds, activeSessionId]);
+
+  const chatSessions = useMemo(
+    () =>
+      (sessionsByProject.get(CHATS_PROJECT_ID) ?? [])
+        .filter((s) => !childSideChatIds.has(s.id))
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+    [sessionsByProject, childSideChatIds],
+  );
+  const [chatsExtraLimit, setChatsExtraLimit] = useState(0);
 
   const activityAlertCount =
     activityBuckets.needsInput.length + activityBuckets.running.length;
@@ -1029,6 +1058,18 @@ export const Sidebar: React.FC = memo(() => {
         </button>
         <button
           type="button"
+          onClick={() => setSidebarTab("chats")}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition ${
+            sidebarTab === "chats"
+              ? "bg-slate-800 text-white ring-1 ring-cyan-500/30"
+              : "text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+          }`}
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          <span>Chats</span>
+        </button>
+        <button
+          type="button"
           onClick={() => {
             setActivityMounted(true);
             setSidebarTab("activity");
@@ -1112,6 +1153,20 @@ export const Sidebar: React.FC = memo(() => {
               <Plus className="h-3.5 w-3.5" />
             </button>
           </div>
+        </div>
+      ) : sidebarTab === "chats" ? (
+        <div className="flex items-center justify-between px-3 pt-2 pb-1">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Chats ({chatSessions.length})
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleNewChat()}
+            title="New chat (no project folder)"
+            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+          </button>
         </div>
       ) : (
         <div className="flex items-center justify-between px-3 pt-2 pb-1">
@@ -1332,6 +1387,45 @@ export const Sidebar: React.FC = memo(() => {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Chats view: conversations with no project folder (new + imported from other tools) */}
+      {sidebarTab === "chats" && (
+        <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pt-1 pb-3">
+          <button
+            type="button"
+            onClick={() => void handleNewChat()}
+            className="mb-1 flex w-full items-center gap-1.5 rounded-md border border-dashed border-slate-700 px-2 py-1.5 text-xs text-slate-300 transition hover:border-cyan-500/50 hover:bg-slate-800/50 hover:text-white"
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            New chat
+          </button>
+          {chatSessions.length === 0 ? (
+            <div className="rounded-lg border border-dashed p-4 text-center">
+              <MessageSquare className="mx-auto mb-2 h-6 w-6 text-slate-500" />
+              <p className="text-xs text-slate-400">
+                Chats without a project folder show up here, including ones from
+                Claude Code, Codex and Antigravity that were not started in a project.
+              </p>
+            </div>
+          ) : (
+            <>
+              {chatSessions
+                .slice(0, sidebarHistoryLimit + chatsExtraLimit)
+                .map((s) => renderSessionRow(s, chatSessions))}
+              {chatSessions.length > sidebarHistoryLimit + chatsExtraLimit && (
+                <button
+                  type="button"
+                  onClick={() => setChatsExtraLimit((n) => n + sidebarHistoryLimit)}
+                  className="w-full rounded px-2 py-1 text-left text-[10px] text-slate-500 hover:bg-slate-800/40 hover:text-slate-300"
+                >
+                  Show more ({chatSessions.length - sidebarHistoryLimit - chatsExtraLimit}{" "}
+                  more)
+                </button>
+              )}
+            </>
+          )}
         </div>
       )}
 

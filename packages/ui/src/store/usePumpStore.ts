@@ -257,6 +257,7 @@ interface PumpState {
     provider: ProviderId,
     accountId?: string | null,
     folderId?: string | null,
+    projectIdOverride?: string | null,
   ) => Promise<Session | null>;
   createSideChat: (
     parentSessionId: string,
@@ -958,9 +959,9 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     return created;
   },
 
-  async createSession(provider, accountId, folderId) {
+  async createSession(provider, accountId, folderId, projectIdOverride) {
     const t = get().transport;
-    const projectId = get().activeProjectId;
+    const projectId = projectIdOverride ?? get().activeProjectId;
     if (!t || !projectId) return null;
     const project = get().projects.find((p) => p.id === projectId);
     const now = Date.now();
@@ -991,6 +992,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     // Optimistic 0ms UI update: open new chat tab immediately without waiting for daemon round-trip
     set((state) => ({
       sessions: [optSession, ...state.sessions],
+      ...(projectIdOverride ? { activeProjectId: projectId } : {}),
       activeSessionId: optId,
       eventsBySession: { ...state.eventsBySession, [optId]: [] },
       openTabs: upsertWorkspaceTab(

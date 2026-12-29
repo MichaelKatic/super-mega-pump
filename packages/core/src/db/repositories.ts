@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { asc, and, desc, eq, gt, like, lt } from "drizzle-orm";
+import { CHATS_PROJECT_ID } from "@pump/shared";
 import type {
   AccountProfile,
   AiNoteRule,
@@ -313,6 +314,36 @@ export class PumpStore {
       }
     }
     return mergedCount;
+  }
+
+  /**
+   * Ensure the built-in "Chats" project (folderless chats) exists. `rootPath` is a
+   * scratch directory used as the working directory for new chats.
+   */
+  ensureChatsProject(rootPath: string): Project {
+    const existing = this.getProject(CHATS_PROJECT_ID);
+    if (existing) {
+      if (existing.rootPath !== rootPath || existing.name !== "Chats") {
+        this.database.sqlite
+          .prepare("UPDATE projects SET root_path = ?, name = 'Chats' WHERE id = ?")
+          .run(rootPath, CHATS_PROJECT_ID);
+        return this.getProject(CHATS_PROJECT_ID)!;
+      }
+      return existing;
+    }
+    const now = Date.now();
+    const project: Project = {
+      id: CHATS_PROJECT_ID,
+      name: "Chats",
+      rootPath,
+      gitRemote: null,
+      defaultBranch: null,
+      isSelfRepo: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.database.db.insert(projects).values(project).run();
+    return project;
   }
 
   getSelfProject(): Project | null {

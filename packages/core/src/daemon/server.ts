@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import {
+  CHATS_PROJECT_ID,
   SMP_VERSION,
   type DaemonBroadcast,
   type DaemonMethod,
@@ -208,6 +209,14 @@ export async function startPumpDaemon(options?: {
 
   // Merge any duplicate projects pointing at the same folder (e.g. case-variant Windows paths)
   // and ensure the Super Mega Pump self-project exists so users can modify SMP directly.
+  try {
+    // Built-in "Chats" project: scratch folder for chats with no project context.
+    const chatsDir = path.join(paths.homeDir, "chats");
+    fs.mkdirSync(chatsDir, { recursive: true });
+    store.ensureChatsProject(chatsDir);
+  } catch {
+    // Non-fatal
+  }
   try {
     store.deduplicateProjectsByRootPath();
     if (detectSelfRepoPath()) {
@@ -448,7 +457,7 @@ export async function startPumpDaemon(options?: {
         });
         broadcast({ event: "session.updated", data: created });
         // Refresh project tool metadata asynchronously so New Chat returns in <1ms
-        setImmediate(() => {
+        if (project.id !== CHATS_PROJECT_ID) setImmediate(() => {
           try {
             toolPolicies.scanProjectTools(project.id, project.rootPath, false);
           } catch {
@@ -1333,7 +1342,9 @@ export async function startPumpDaemon(options?: {
 
       case "logos.scan": {
         const p = params as DaemonMethodMap["logos.scan"]["params"];
-        const allProjects = store.listProjects();
+        const allProjects = store
+          .listProjects()
+          .filter((proj) => proj.id !== CHATS_PROJECT_ID);
         const targets = p.projectId
           ? allProjects.filter((proj) => proj.id === p.projectId)
           : allProjects;
@@ -1512,9 +1523,15 @@ export async function startPumpDaemon(options?: {
       }
       collector.start();
       setTimeout(() => {
-        void collector.scanAllProjects().catch(() => {
-          // Non-fatal
-        });
+        void collector
+          .scanAllProjects()
+          .catch(() => {
+            // Non-fatal
+          })
+          .then(() => collector.scanChats())
+          .catch(() => {
+            // Non-fatal
+          });
       }, 2500);
     }
     // Pre-process all project overview stats in the background so clicking any project is instant

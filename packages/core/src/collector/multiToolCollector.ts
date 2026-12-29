@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import chokidar, { type FSWatcher } from "chokidar";
+import { CHATS_PROJECT_ID } from "@pump/shared";
 import type {
   DiscoveredExternalProject,
   OriginTool,
@@ -816,8 +817,8 @@ async function parseAntigravityTranscript(
     }
   }
 
-  if (!matchedCwd) return null;
-
+  // No folder context at all: still a chat. "" marks it as a folderless chat so the
+  // collector files it under the built-in Chats project.
   const explicitAgTitle = agMeta?.title || null;
   const firstUser =
     messages.find((m) => m.role === "user" && m.text)?.text ?? "Antigravity Conversation";
@@ -830,7 +831,7 @@ async function parseAntigravityTranscript(
     originTool: "antigravity",
     provider: "agy",
     externalSessionId: conversationId,
-    cwd: matchedCwd,
+    cwd: matchedCwd ?? "",
     title: title || "Antigravity Session",
     hasExplicitTitle: Boolean(explicitAgTitle),
     metadataPath: transcriptPath,
@@ -974,7 +975,7 @@ export class MultiToolCollector {
     // Watch ONLY the encoded Claude folders of the user's real (non-Temp) projects (depth: 1),
     // and skip any batch-job folder with >500 files so chokidar never stalls the daemon event loop.
     for (const proj of this.store.listProjects()) {
-      if (isTempProjectPath(proj.rootPath)) continue;
+      if (proj.id === CHATS_PROJECT_ID || isTempProjectPath(proj.rootPath)) continue;
       const encodedDir = path.join(
         this.roots.claudeProjectsDir,
         encodeClaudeProjectDirName(proj.rootPath),
@@ -1023,6 +1024,13 @@ export class MultiToolCollector {
         });
     });
 
+    // Keep chats from other tools (no project context) in sync
+    if (!this.chatScanTimer) {
+      this.chatScanTimer = setInterval(() => {
+        void this.scanChats().catch(() => {});
+      }, 60_000);
+    }
+
     // Periodically sync authoritative titles & timestamps from Antigravity/Codex SQLite DBs (<5ms)
     if (!this.metaSyncTimer) {
       this.metaSyncTimer = setInterval(() => {
@@ -1036,6 +1044,10 @@ export class MultiToolCollector {
   }
 
   async stop(): Promise<void> {
+    if (this.chatScanTimer) {
+      clearInterval(this.chatScanTimer);
+      this.chatScanTimer = null;
+    }
     if (this.metaSyncTimer) {
       clearInterval(this.metaSyncTimer);
       this.metaSyncTimer = null;
@@ -1123,6 +1135,139 @@ export class MultiToolCollector {
     return result;
   }
 
+  /**
+   * File a conversation that has no project context (cwd outside every tracked project
+   * and not in a git repo, or no folder at all) under the built-in Chats project.
+   */
+  private async ingestAsChat(
+    parsed: ParsedExternalConversation,
+  ): Promise<"imported" | "updated" | "skipped"> {
+    const chats = this.store.getProject(CHATS_PROJECT_ID);
+    if (!chats) return "skipped";
+    return this.ingestParsedInner(parsed, chats);
+  }
+
+  /** Whether `cwd` is a real, existing folder outside any git repo (cached). */
+  private async isNonProjectCwd(cwd: string): Promise<boolean> {
+    if (cwd === "") return true;
+    const key = normalizePathKey(cwd);
+    const cached = this.nonProjectCwdCache.get(key);
+    if (cached !== undefined) return cached;
+    let result = false;
+    if (fs.existsSync(cwd) && !isTempProjectPath(cwd)) {
+      result = !(await inspectGitRepo(cwd)).isGitRepo;
+    }
+    this.nonProjectCwdCache.set(key, result);
+    return result;
+  }
+
+  private nonProjectCwdCache = new Map<string, boolean>();
+  private chatStatCache = new Map<string, string>();
+  private chatScanTimer: ReturnType<typeof setInterval> | null = null;
+
+  private async chatFileChanged(filePath: string): Promise<string | null> {
+    try {
+      const st = await fs.promises.stat(filePath);
+      const sig = `${st.mtimeMs}:${st.size}`;
+      return this.chatStatCache.get(filePath) === sig ? null : sig;
+    } catch {
+      return null;
+    }
+  }
+  private scanningChats = false;
+
+  /**
+   * Import chats from other tools that do not belong to any tracked project (no git
+   * repo / no folder) into the built-in Chats project. Cheap after the first run
+   * thanks to the per-file stat cache.
+   */
+  async scanChats(): Promise<{ importedCount: number; updatedCount: number }> {
+    const out = { importedCount: 0, updatedCount: 0 };
+    const chats = this.store.getProject(CHATS_PROJECT_ID);
+    if (!chats || this.scanningChats) return out;
+    this.scanningChats = true;
+    try {
+      const projects = this.store.listProjects();
+      const trackedRoots = projects.filter((p) => p.id !== CHATS_PROJECT_ID);
+      const roots = trackedRoots.map((p) => p.rootPath);
+      const isTracked = (cwd: string) =>
+        cwd !== "" && roots.some((r) => pathBelongsToProject(cwd, r));
+      const record = (res: "imported" | "updated" | "skipped") => {
+        if (res === "imported") out.importedCount++;
+        else if (res === "updated") out.updatedCount++;
+      };
+      const handle = async (parsed: ParsedExternalConversation | null) => {
+        if (!parsed || isTracked(parsed.cwd)) return;
+        if (!(await this.isNonProjectCwd(parsed.cwd))) return;
+        record(await this.ingestParsed(parsed, chats));
+      };
+
+      // Claude Code: folders that are not tracked projects.
+      const trackedDirs = new Set(
+        trackedRoots.map((p) => encodeClaudeProjectDirName(p.rootPath)),
+      );
+      let claudeDirs: string[] = [];
+      try {
+        claudeDirs = (
+          await fs.promises.readdir(this.roots.claudeProjectsDir, {
+            withFileTypes: true,
+          })
+        )
+          .filter((d) => d.isDirectory() && !trackedDirs.has(d.name))
+          .map((d) => d.name);
+      } catch {
+        // No Claude Code data on this machine
+      }
+      for (const name of claudeDirs) {
+        if (/-temp-|-tmp-|appdata-local-temp/i.test(name)) continue;
+        const dir = path.join(this.roots.claudeProjectsDir, name);
+        const files = await capRecentFilesPerDir(
+          await walkFiles(dir, (f) => f.endsWith(".jsonl"), 1),
+          40,
+        );
+        for (const file of files) {
+          const sig = await this.chatFileChanged(file);
+          if (sig) {
+            await handle(await parseClaudeFile(file));
+            this.chatStatCache.set(file, sig);
+          }
+          await yieldToEventLoop();
+        }
+      }
+
+      // Antigravity
+      for (const file of await walkFiles(
+        this.roots.antigravityBrainDir,
+        (f) => path.basename(f) === "transcript.jsonl",
+        4,
+      )) {
+        const sig = await this.chatFileChanged(file);
+        if (sig) {
+          await handle(await parseAntigravityTranscript(file, roots));
+          this.chatStatCache.set(file, sig);
+        }
+        await yieldToEventLoop();
+      }
+
+      // Codex
+      for (const file of await walkFiles(
+        this.roots.codexSessionsDir,
+        (f) => f.endsWith(".jsonl"),
+        5,
+      )) {
+        const sig = await this.chatFileChanged(file);
+        if (sig) {
+          await handle(await parseCodexFile(file, this.roots.codexSessionsDir));
+          this.chatStatCache.set(file, sig);
+        }
+        await yieldToEventLoop();
+      }
+    } finally {
+      this.scanningChats = false;
+    }
+    return out;
+  }
+
   private async ingestParsedInner(
     parsed: ParsedExternalConversation,
     explicitProject?: Project,
@@ -1130,12 +1275,20 @@ export class MultiToolCollector {
     let project = explicitProject;
     if (!project) {
       const existingProjects = this.store.listProjects();
-      project = existingProjects.find((p) =>
-        pathBelongsToProject(parsed.cwd, p.rootPath),
+      project = existingProjects.find(
+        (p) =>
+          p.id !== CHATS_PROJECT_ID &&
+          parsed.cwd !== "" &&
+          pathBelongsToProject(parsed.cwd, p.rootPath),
       );
       if (!project) {
+        if (parsed.cwd === "") return this.ingestAsChat(parsed);
         if (!fs.existsSync(parsed.cwd)) return "skipped";
         const info = await inspectGitRepo(parsed.cwd);
+        // Not inside a git repo: a chat with no project context, not a project.
+        if (!info.isGitRepo && !isTempProjectPath(parsed.cwd)) {
+          return this.ingestAsChat(parsed);
+        }
         project = this.store.upsertProject({
           name: info.name,
           rootPath: info.rootPath,
@@ -1170,7 +1323,10 @@ export class MultiToolCollector {
         provider: parsed.provider,
         accountId: null,
         title: parsed.title,
-        cwd: project.rootPath,
+        cwd:
+          project.id === CHATS_PROJECT_ID && parsed.cwd
+            ? parsed.cwd
+            : project.rootPath,
         externalSessionId: parsed.externalSessionId,
         source: "external_cli",
         originTool: parsed.originTool,

@@ -48,6 +48,14 @@ export interface Project {
   updatedAt: number;
 }
 
+/**
+ * Id of the built-in "Chats" project: a folderless workspace that holds AI chats with
+ * no project context (new chats started from the Chats section, plus imported chats
+ * from other tools whose working directory is not a tracked project). It is hidden
+ * from the Projects list.
+ */
+export const CHATS_PROJECT_ID = "smp-chats";
+
 export type SessionStatus =
   | "idle"
   | "running"

@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useRef, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   Check,
@@ -14,7 +14,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { Project } from "@pump/shared";
+import { CHATS_PROJECT_ID, type Project } from "@pump/shared";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { ProjectLogoImage } from "./ProjectLogoImage.js";
@@ -22,11 +22,15 @@ import { SmpBrandText } from "./SettingsModal.js";
 import { useModalLayer } from "../hooks/useModalLayer.js";
 
 export const WorkspaceSettingsModal: React.FC = memo(() => {
-  const { transport, projects } = usePumpStore(
+  const { transport, allProjects } = usePumpStore(
     useShallow((s) => ({
       transport: s.transport,
-      projects: s.projects,
+      allProjects: s.projects,
     })),
+  );
+  const projects = useMemo(
+    () => allProjects.filter((p) => p.id !== CHATS_PROJECT_ID),
+    [allProjects],
   );
   const {
     open,

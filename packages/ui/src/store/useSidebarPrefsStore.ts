@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type SidebarTabMode = "projects" | "activity";
+export type SidebarTabMode = "projects" | "chats" | "activity";
 
 export interface ProjectSectionGroup {
   id: string;
@@ -43,7 +43,10 @@ function normalizePrefs(
   parsed: Partial<PersistedSidebarPrefs>,
 ): PersistedSidebarPrefs {
   return {
-    sidebarTab: parsed.sidebarTab === "activity" ? "activity" : "projects",
+    sidebarTab:
+      parsed.sidebarTab === "activity" || parsed.sidebarTab === "chats"
+        ? parsed.sidebarTab
+        : "projects",
     projectGroups: Array.isArray(parsed.projectGroups)
       ? parsed.projectGroups
       : [],
