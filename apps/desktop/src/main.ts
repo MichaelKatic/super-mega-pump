@@ -89,6 +89,22 @@ function logDesktopEvent(
   }
 }
 
+/**
+ * The installer may place a private portable Node 22 at <repo>/.smp/node when the system Node is
+ * missing or unsupported (native modules have no prebuilds for newer Node). Prefer it for the daemon.
+ */
+function resolveDaemonNode(scriptPath: string): string {
+  let dir = path.dirname(scriptPath);
+  for (let i = 0; i < 8; i++) {
+    const candidate = path.join(dir, ".smp", "node", process.platform === "win32" ? "node.exe" : "bin/node");
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return "node";
+}
+
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -552,7 +568,7 @@ async function ensureDetachedDaemon(): Promise<DaemonStateFile> {
   let spawnedPid: number | undefined;
   let spawnError: Error | null = null;
   try {
-    const child = spawn("node", [scriptPath], {
+    const child = spawn(resolveDaemonNode(scriptPath), [scriptPath], {
       detached: true,
       stdio: ["ignore", outFd, outFd],
       windowsHide: true,

@@ -32,36 +32,6 @@ Write-Host "   Super Mega Pump - Windows Installer   " -ForegroundColor Cyan
 Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host ""
 
-# Native deps (better-sqlite3, node-pty) only ship prebuilt binaries for Node LTS lines up to 24.
-# Newer Node would force a source build needing Python + C++ tools, so pin Node 22.
-$nodeOk = $false
-if (Get-Command "node" -ErrorAction SilentlyContinue) {
-  $major = [int](((node -v) -replace '^v','').Split('.')[0])
-  $nodeOk = ($major -ge 20 -and $major -le 24)
-  if (-not $nodeOk) { Write-Host "Node v$major is not supported (need 20-24); installing Node 22..." -ForegroundColor Yellow }
-}
-if (-not $nodeOk) {
-  if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
-    throw "Node.js 20-24 is required. Install Node 22 LTS from https://nodejs.org/"
-  }
-  # The Node MSI refuses to downgrade (exit 1603), so remove a too-new winget-managed Node first.
-  if (Get-Command "node" -ErrorAction SilentlyContinue) {
-    foreach ($id in @("OpenJS.NodeJS.LTS", "OpenJS.NodeJS")) {
-      $listed = winget list --id $id -e --accept-source-agreements 2>$null | Out-String
-      if ($listed -match [regex]::Escape($id)) {
-        Write-Host "Uninstalling $id (expect an administrator prompt)..." -ForegroundColor Yellow
-        winget uninstall --id $id -e --silent --accept-source-agreements
-      }
-    }
-  }
-  winget install --id OpenJS.NodeJS.22 -e --silent --accept-package-agreements --accept-source-agreements
-  $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
-              [Environment]::GetEnvironmentVariable("Path", "User")
-  if (-not (Get-Command "node" -ErrorAction SilentlyContinue)) { throw "Node.js install failed." }
-  $major = [int](((node -v) -replace '^v','').Split('.')[0])
-  if ($major -lt 20 -or $major -gt 24) { throw "Node v$major is still active in PATH. Uninstall it (Settings > Apps), then re-run this installer." }
-}
-
 # Detect whether we are running inside an existing Super Mega Pump workspace
 $scriptParent = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $inExistingRepo = (Test-Path (Join-Path $scriptParent "package.json")) -and
@@ -84,9 +54,49 @@ if (-not (Test-Path (Join-Path $InstallDir "package.json"))) {
   Write-Host "Using local project workspace: $InstallDir" -ForegroundColor Green
 }
 
-# Ensure pnpm is available
-if (-not (Get-Command "pnpm" -ErrorAction SilentlyContinue)) {
-  Write-Host "pnpm not found; enabling via corepack..." -ForegroundColor Yellow
+# Native deps (better-sqlite3, node-pty) only ship prebuilt binaries for Node LTS lines up to 24;
+# newer Node would force a source build needing Python + C++ tools. Use an existing Node 20-24 if
+# there is one; otherwise download a private portable Node 22 into <install dir>\.smp\node. That
+# never touches (or needs admin for) whatever Node the user already has; the launcher puts it
+# first in PATH for Super Mega Pump only.
+function Get-NodeMajor {
+  if (-not (Get-Command "node" -ErrorAction SilentlyContinue)) { return 0 }
+  try { return [int](((node -v) -replace '^v','').Split('.')[0]) } catch { return 0 }
+}
+$privateNodeDir = Join-Path $InstallDir ".smp\node"
+if (Test-Path (Join-Path $privateNodeDir "node.exe")) {
+  $env:Path = "$privateNodeDir;$env:Path"
+}
+$nodeMajor = Get-NodeMajor
+if ($nodeMajor -lt 20 -or $nodeMajor -gt 24) {
+  if ($nodeMajor -gt 0) {
+    Write-Host "Node v$nodeMajor is not supported (need 20-24); your Node is left untouched. Installing a private Node 22 for Super Mega Pump..." -ForegroundColor Yellow
+  } else {
+    Write-Host "Node.js not found; installing a private Node 22 for Super Mega Pump..." -ForegroundColor Yellow
+  }
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+  $index = Invoke-RestMethod "https://nodejs.org/dist/index.json"
+  $rel = $index | Where-Object { $_.version -like "v22.*" -and $_.files -contains "win-x64-zip" } | Select-Object -First 1
+  if (-not $rel) { throw "Could not find a Node 22 Windows build at nodejs.org." }
+  $zipName = "node-$($rel.version)-win-x64"
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) "smp-node-$([guid]::NewGuid().ToString('N'))"
+  New-Item -ItemType Directory -Force $tmp | Out-Null
+  $zip = Join-Path $tmp "$zipName.zip"
+  Write-Host "Downloading Node $($rel.version)..." -ForegroundColor Cyan
+  Invoke-WebRequest "https://nodejs.org/dist/$($rel.version)/$zipName.zip" -OutFile $zip -UseBasicParsing
+  Expand-Archive $zip -DestinationPath $tmp -Force
+  New-Item -ItemType Directory -Force (Split-Path $privateNodeDir) | Out-Null
+  if (Test-Path $privateNodeDir) { Remove-Item $privateNodeDir -Recurse -Force }
+  Move-Item (Join-Path $tmp $zipName) $privateNodeDir
+  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  $env:Path = "$privateNodeDir;$env:Path"
+  if ((Get-NodeMajor) -ne 22) { throw "Private Node 22 setup failed." }
+  Write-Host "Using private Node $($rel.version) at $privateNodeDir" -ForegroundColor Green
+}
+
+# Ensure pnpm is available (for a private Node, its corepack shims land inside .smp\node)
+if (-not (Get-Command "pnpm" -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $privateNodeDir "node.exe"))) {
+  Write-Host "Enabling pnpm via corepack..." -ForegroundColor Yellow
   if (Get-Command "corepack" -ErrorAction SilentlyContinue) {
     corepack enable
     corepack prepare pnpm@latest --activate

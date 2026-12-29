@@ -156,7 +156,9 @@ internal static class SuperMegaPumpLauncher
                 }
             }
 
-            string pnpmCmd = FindPnpm();
+            string privateNodeDir = Path.Combine(projectRoot, ".smp", "node");
+            bool hasPrivateNode = File.Exists(Path.Combine(privateNodeDir, "node.exe"));
+            string pnpmCmd = FindPnpm(hasPrivateNode ? privateNodeDir : null);
             if (pnpmCmd == null)
             {
                 MessageBox.Show(
@@ -209,6 +211,14 @@ internal static class SuperMegaPumpLauncher
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,
             };
+
+            // A private Node 22 (installed by the installer when the system Node is unsupported or
+            // missing) goes first in PATH for Super Mega Pump only; the user's own Node is untouched.
+            if (hasPrivateNode)
+            {
+                string curPath = psi.EnvironmentVariables["PATH"] ?? string.Empty;
+                psi.EnvironmentVariables["PATH"] = privateNodeDir + Path.PathSeparator + curPath;
+            }
 
             // Strip inherited npm/pnpm lifecycle vars so pnpm always resolves the workspace root
             var keysToRemove = new List<string>();
@@ -850,8 +860,14 @@ internal static class SuperMegaPumpLauncher
         return null;
     }
 
-    private static string FindPnpm()
+    private static string FindPnpm(string preferredDir)
     {
+        if (!string.IsNullOrEmpty(preferredDir))
+        {
+            string pc = Path.Combine(preferredDir, "pnpm.cmd");
+            if (File.Exists(pc)) return pc;
+        }
+
         string[] candidates = new[]
         {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm", "pnpm.cmd"),
