@@ -29,6 +29,15 @@ irm https://raw.githubusercontent.com/MichaelKatic/super-mega-pump/main/installe
 powershell -NoProfile -ExecutionPolicy Bypass -File "$d\install-windows.ps1"</code></pre>
 <button class="copy" onclick="navigator.clipboard.writeText(document.getElementById('ps').innerText);this.textContent='Copied!'">Copy</button>
 <small> &nbsp;or <a href="install-windows.ps1" download="install-windows.ps1">download install-windows.ps1</a> and run it.</small></div>
+<div class="card"><strong>Uninstall</strong>
+<p style="margin:6px 0">Removes the app, its folder and the Desktop shortcut. Your chats and settings are kept unless you choose to delete them. Your own Node.js, Git and the original chat files of other AI tools are never touched.</p>
+<a href="https://github.com/MichaelKatic/super-mega-pump/releases/latest/download/SuperMegaPump-Uninstall.exe">Download the visual uninstaller (.exe)</a>
+<p style="margin:12px 0 6px">Or from PowerShell:</p>
+<pre><code id="ps-un">$d="$env:TEMP\smp-uninstall"; New-Item -ItemType Directory -Force $d | Out-Null
+irm https://raw.githubusercontent.com/MichaelKatic/super-mega-pump/main/installer/uninstall-windows.ps1 -OutFile "$d\uninstall-windows.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$d\uninstall-windows.ps1"</code></pre>
+<button class="copy" onclick="navigator.clipboard.writeText(document.getElementById('ps-un').innerText);this.textContent='Copied!'">Copy</button>
+<small> &nbsp;or <a href="uninstall-windows.ps1" download="uninstall-windows.ps1">download uninstall-windows.ps1</a> and run it. Add <code>-RemoveData</code> to also delete your chats and settings.</small></div>
 <div class="card"><strong>macOS / Linux</strong><br>
 Clone the repo and run <code>bash installer/install-mac.sh</code>. See the
 <a href="https://github.com/MichaelKatic/super-mega-pump#readme">README</a>.</div>

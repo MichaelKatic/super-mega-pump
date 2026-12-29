@@ -13,11 +13,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build SuperMegaPump-Setup.exe and SuperMegaPump.exe (launcher)
+      - name: Build SuperMegaPump-Setup.exe, SuperMegaPump-Uninstall.exe and SuperMegaPump.exe (launcher)
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force dist-release | Out-Null
           ./installer/build-win-setup.ps1 -OutDir dist-release
+          ./installer/build-win-uninstall.ps1 -OutDir dist-release
           ./installer/build-win-launcher.ps1 -ProjectRoot "$PWD"
           Move-Item SuperMegaPump.exe dist-release/SuperMegaPump.exe -Force
       # TODO(signing): once a signing service is approved (SignPath / Azure Trusted
