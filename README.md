@@ -12,7 +12,7 @@ All installation scripts and launcher sources live in the [`installer/`](./insta
 
 ### Windows: One-Click Download
 
-Download **[SuperMegaPump-Setup.exe](https://github.com/MichaelKatic/super-mega-pump/releases/latest/download/SuperMegaPump-Setup.exe)** from the [Releases page](https://github.com/MichaelKatic/super-mega-pump/releases) (or the downloads page at `https://michaelkatic.github.io/super-mega-pump/` once GitHub Pages is enabled) and run it. It installs Node.js and Git via winget if missing, clones and builds the project, and creates a Desktop shortcut. The exe is unsigned, so SmartScreen may show *More info → Run anyway*.
+Get **SuperMegaPump-Setup.exe** from the **[Super Mega Pump downloads page](https://michaelkatic.github.io/super-mega-pump/)** and run it. It installs Node.js and Git via winget if missing, clones and builds the project, and creates a Desktop shortcut. The exe is unsigned, so SmartScreen may show *More info → Run anyway*. (All versions are on the [Releases page](https://github.com/MichaelKatic/super-mega-pump/releases).)
 
 ### Windows (Recommended — Native `.exe` + Desktop Shortcut)
 
