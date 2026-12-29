@@ -73,6 +73,16 @@ export class ToolPolicyManager {
     return { command: "node", args: [cli, "mcp", "--mode", "images"], env };
   }
 
+  private buildBrowserMcp(): Record<string, unknown> | null {
+    const cli = resolveCliBin();
+    if (!cli) return null;
+    return {
+      command: "node",
+      args: [cli, "mcp", "--mode", "browser"],
+      env: { ELECTRON_RUN_AS_NODE: "1" },
+    };
+  }
+
   async getCatalog(refresh = false): Promise<ToolDefinition[]> {
     if (!this.cachedCatalog || refresh) {
       this.cachedCatalog = await detectToolCatalog(this.store);
@@ -351,6 +361,9 @@ export class ToolPolicyManager {
     const imageMcp = enabledMcps["smp-images"] ? null : this.buildImageMcp();
     if (imageMcp) enabledMcps["smp-images"] = imageMcp;
 
+    const browserMcp = enabledMcps["smp-browser"] ? null : this.buildBrowserMcp();
+    if (browserMcp) enabledMcps["smp-browser"] = browserMcp;
+
     const tmpDir = path.join(this.pumpHomeDir, "tmp");
     fs.mkdirSync(tmpDir, { recursive: true });
     const mcpConfigPath = path.join(tmpDir, `mcp-${sessionId}.json`);
@@ -376,6 +389,12 @@ export class ToolPolicyManager {
     if (imageMcp) {
       noticeParts.push(
         "Image generation: you HAVE an image tool, `smp_generate_image` / `smp_generate_images` from the MCP server `smp-images`. The user chose the engine (Nano Banana, ChatGPT or code-drawn) in Models → Image generation. Never say you cannot generate images and never ask for an API key; call the tool. The chat shows generated images itself, so do not just hand over a file path.",
+      );
+    }
+
+    if (browserMcp) {
+      noticeParts.push(
+        "Browser control: the MCP server `smp-browser` (tools named browser_*) drives the user's real Chrome through the SMP extension, with their sign-ins. Call `browser_status` first; if the extension is not connected, tell the user to install it from apps/extension/chrome. Use browser_tabs to see tabs, browser_read_page to get text plus element refs, then browser_click / browser_type with those refs, and browser_screenshot to look at a page.",
       );
     }
 

@@ -1,5 +1,6 @@
 import type http from "node:http";
 import { McpServer } from "./protocol.js";
+import { registerBrowserMcpTools } from "./browserTools.js";
 import {
   registerBuiltinAdapterTools,
   registerClientMcpTools,
@@ -8,7 +9,7 @@ import {
 
 export const MCP_SERVER_VERSION = "0.1.0";
 
-export type SmpMcpMode = "client" | "tools" | "images";
+export type SmpMcpMode = "client" | "tools" | "images" | "browser";
 
 export {
   McpServer,
@@ -20,12 +21,19 @@ export {
 
 export function createSmpMcpServer(mode: SmpMcpMode = "client"): McpServer {
   const server = new McpServer({
-    name: mode === "tools" ? "super-mega-pump-tools" : "super-mega-pump",
+    name:
+      mode === "tools"
+        ? "super-mega-pump-tools"
+        : mode === "browser"
+          ? "smp-browser"
+          : "super-mega-pump",
     version: MCP_SERVER_VERSION,
   });
 
   if (mode === "tools") {
     registerBuiltinAdapterTools(server);
+  } else if (mode === "browser") {
+    registerBrowserMcpTools(server);
   } else if (mode === "images") {
     // The small set handed to chat sessions: just image generation.
     registerImageMcpTools(server);

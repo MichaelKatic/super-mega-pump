@@ -40,7 +40,7 @@ export type SmpCommand =
   | ({ kind: "image" } & ImageCommand)
   | {
       kind: "mcp";
-      mode: "client" | "tools" | "images";
+      mode: "client" | "tools" | "images" | "browser";
       transport: "stdio" | "http";
       port: number;
       host: string;
@@ -135,7 +135,7 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
   }
 
   if (first === "mcp") {
-    let mode: "client" | "tools" | "images" = "client";
+    let mode: "client" | "tools" | "images" | "browser" = "client";
     let transport: "stdio" | "http" = "stdio";
     let port = 47832;
     let host = "127.0.0.1";
@@ -143,7 +143,7 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
       const a = argv[i];
       if (a === "--mode" && argv[i + 1]) {
         const v = argv[++i];
-        if (v === "client" || v === "tools" || v === "images") mode = v;
+        if (v === "client" || v === "tools" || v === "images" || v === "browser") mode = v;
       } else if (a === "--transport" && argv[i + 1]) {
         const v = argv[++i];
         if (v === "stdio" || v === "http") transport = v;

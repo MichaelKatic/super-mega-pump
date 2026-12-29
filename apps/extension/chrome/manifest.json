@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Super Mega Pump Browser Control",
+  "version": "0.1.0",
+  "description": "Lets Super Mega Pump chats use your Chrome: read pages, click, type, screenshot.",
+  "minimum_chrome_version": "116",
+  "permissions": ["tabs", "scripting", "debugger", "storage", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "action": { "default_title": "Super Mega Pump", "default_popup": "options.html" }
+}

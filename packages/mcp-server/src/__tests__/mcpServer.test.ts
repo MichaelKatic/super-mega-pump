@@ -48,6 +48,15 @@ describe("Super Mega Pump MCP Server", () => {
     expect((await call("smp_generate_images", { jobs: [{ name: "n" }], outDir: "x" })).content[0]!.text).toMatch(/prompt/);
   });
 
+  it("exposes browser_* tools in browser mode", async () => {
+    const server = createSmpMcpServer("browser");
+    const list = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const names = (list?.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+    expect(names).toEqual(
+      expect.arrayContaining(["browser_status", "browser_read_page", "browser_click", "browser_screenshot"]),
+    );
+  });
+
   it("exposes built-in adapter tools in tools mode", async () => {
     const server = createSmpMcpServer("tools");
     const list = await server.handleRequest({
@@ -56,11 +65,7 @@ describe("Super Mega Pump MCP Server", () => {
       method: "tools/list",
     });
     const tools = (list?.result as { tools: Array<{ name: string }> }).tools;
-    expect(tools.map((t) => t.name)).toEqual([
-      "ask_user_question",
-      "capture_screen",
-      "browser_status",
-    ]);
+    expect(tools.map((t) => t.name)).toEqual(["ask_user_question", "capture_screen"]);
 
     const call = await server.handleRequest({
       jsonrpc: "2.0",

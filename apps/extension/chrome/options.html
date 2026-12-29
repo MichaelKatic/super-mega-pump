@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Super Mega Pump Browser Control</title>
+<style>
+  body { font: 14px system-ui, sans-serif; width: 360px; margin: 16px; }
+  label { display: block; margin: 10px 0 4px; font-weight: 600; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 6px; }
+  button { margin-top: 12px; padding: 6px 12px; }
+  #status { margin-top: 12px; font-weight: 600; }
+  .hint { color: #666; font-size: 12px; margin-top: 8px; }
+</style>
+<h3>Super Mega Pump</h3>
+<label><input type="checkbox" id="enabled" /> Allow SMP to control this browser</label>
+<label for="port">Daemon port</label>
+<input type="text" id="port" placeholder="47831" />
+<label for="token">Daemon token</label>
+<input type="password" id="token" placeholder="from ~/.super-mega-pump/daemon.json" />
+<button id="save">Save &amp; connect</button>
+<div id="status">…</div>
+<div class="hint">Port and token are in <code>~/.super-mega-pump/daemon.json</code> (the token changes whenever the daemon restarts, unless you pin it).</div>
+<script src="options.js"></script>

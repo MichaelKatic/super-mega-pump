@@ -418,21 +418,4 @@ export function registerBuiltinAdapterTools(server: McpServer): void {
       });
     },
   });
-
-  server.registerTool({
-    name: "browser_status",
-    description:
-      "Check connection status of the Super Mega Pump browser extension bridge (Milestone 4).",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-    async handler() {
-      return jsonText({
-        connected: false,
-        milestone: 4,
-        detail: "WXT browser extension bridge is scheduled for Milestone 4.",
-      });
-    },
-  });
 }

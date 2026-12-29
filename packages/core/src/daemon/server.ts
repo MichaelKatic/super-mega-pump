@@ -28,6 +28,7 @@ import { MultiToolCollector } from "../collector/multiToolCollector.js";
 import { openSessionInOriginTool } from "../collector/openInOrigin.js";
 import { openPumpDatabase, type PumpDatabase } from "../db/database.js";
 import { getPumpPaths, type PumpPaths } from "../db/paths.js";
+import { BrowserBridge } from "./browserBridge.js";
 import { PumpStore } from "../db/repositories.js";
 import {
   createGitHubPr,
@@ -1390,6 +1391,7 @@ export async function startPumpDaemon(options?: {
   }
 
   const wss = new WebSocketServer({ server });
+  const browserBridge = new BrowserBridge();
 
   wss.on("connection", (ws, req) => {
     if (!isAllowedWsOrigin(req.headers.origin)) {
@@ -1400,6 +1402,11 @@ export async function startPumpDaemon(options?: {
     const reqToken = reqUrl.searchParams.get("token");
     if (!timingSafeTokenEqual(reqToken, token)) {
       ws.close(4001, "Unauthorized");
+      return;
+    }
+
+    if (reqUrl.pathname === "/browser") {
+      browserBridge.attach(ws, reqUrl.searchParams.get("role"));
       return;
     }
 
@@ -1513,6 +1520,7 @@ export async function startPumpDaemon(options?: {
   }
 
   const close = async (): Promise<void> => {
+    browserBridge.close();
     await collector.stop();
     await processManager.stopAll();
     ptyManager.killAll();
