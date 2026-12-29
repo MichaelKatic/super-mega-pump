@@ -33,9 +33,9 @@ export function parseAgyQuotaScreen(raw: string): AgyPlanInfo | null {
 }
 
 /**
- * Monthly US list prices (checked Dec 2026). Google AI Ultra has two tiers
- * ($99.99 = 5x Pro usage, $199.99 = 20x); agy only names the plan but says when
- * a higher Ultra tier exists, which identifies the lower one.
+ * Monthly US list prices rounded to whole dollars (checked Dec 2026). Google AI
+ * Ultra has two tiers ($100 = 5x Pro usage, $200 = 20x); agy only names the plan
+ * but says when a higher Ultra tier exists, which identifies the lower one.
  */
 export function describeGooglePlan(info: AgyPlanInfo): {
   planName: string;
@@ -44,11 +44,11 @@ export function describeGooglePlan(info: AgyPlanInfo): {
   const name = info.planName.toLowerCase();
   if (name.includes("ultra")) {
     return info.hasHigherTier
-      ? { planName: "Google AI Ultra", monthlyCostUsd: 99.99 }
-      : { planName: "Google AI Ultra (top tier)", monthlyCostUsd: 199.99 };
+      ? { planName: "Google AI Ultra", monthlyCostUsd: 100 }
+      : { planName: "Google AI Ultra (top tier)", monthlyCostUsd: 200 };
   }
-  if (name.includes("pro")) return { planName: "Google AI Pro", monthlyCostUsd: 19.99 };
-  if (name.includes("plus")) return { planName: "Google AI Plus", monthlyCostUsd: 4.99 };
+  if (name.includes("pro")) return { planName: "Google AI Pro", monthlyCostUsd: 20 };
+  if (name.includes("plus")) return { planName: "Google AI Plus", monthlyCostUsd: 5 };
   if (name.includes("free")) return { planName: "Google AI Free", monthlyCostUsd: 0 };
   return { planName: info.planName };
 }

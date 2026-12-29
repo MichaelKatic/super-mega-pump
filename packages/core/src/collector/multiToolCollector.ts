@@ -151,6 +151,39 @@ function extractTextBlocks(content: unknown): string {
   return parts.join("\n").trim();
 }
 
+export interface ImportedImage {
+  name: string;
+  mimeType: string;
+  savedPath: string;
+}
+
+const IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+};
+
+/**
+ * Images the user attached to an Antigravity message. The request text can be empty when only
+ * an image was sent; the files are listed in the message's metadata block.
+ */
+export function extractAntigravityUserImages(raw: string): ImportedImage[] {
+  const block = raw.match(/The user has uploaded \d+ image\(s\):\s*([\s\S]*?)(?:\r?\n\s*\r?\n|You can embed|<\/ADDITIONAL_METADATA>|$)/i);
+  if (!block?.[1]) return [];
+  const images: ImportedImage[] = [];
+  for (const line of block[1].split(/\r?\n/)) {
+    const m = line.match(/^\s*-\s+(.+?)\s*$/);
+    if (!m) continue;
+    const filePath = m[1]!.replace(/\//g, path.sep);
+    const mimeType = IMAGE_MIME[path.extname(filePath).slice(1).toLowerCase()];
+    if (mimeType) images.push({ name: path.basename(filePath), mimeType, savedPath: filePath });
+  }
+  return images;
+}
+
 function cleanAntigravityUserPrompt(raw: string): string {
   const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   if (match && match[1]) {
@@ -201,7 +234,7 @@ interface SubagentSpawnRecord {
 }
 
 type ParsedMessageItem =
-  | { role: "user" | "assistant"; text: string }
+  | { role: "user" | "assistant"; text: string; images?: ImportedImage[] }
   | { role: "subagent"; text: string; subagent: SubagentSpawnRecord };
 
 interface ParsedExternalConversation {
@@ -689,10 +722,17 @@ async function parseAntigravityTranscript(
       }
 
       if (entry.type === "USER_INPUT" && content) {
-        const cleaned = cleanAntigravityUserPrompt(content);
-        if (cleaned) {
+        // `<USER_REQUEST></USER_REQUEST>` with nothing inside is an image-only message.
+        const requested = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+        const cleaned = requested ? requested[1]!.trim() : cleanAntigravityUserPrompt(content);
+        const images = extractAntigravityUserImages(content);
+        if (cleaned || images.length > 0) {
           hasUserInput = true;
-          messages.push({ role: "user", text: cleaned });
+          messages.push({
+            role: "user",
+            text: cleaned,
+            ...(images.length > 0 ? { images } : {}),
+          });
         }
       } else if (entry.type === "PLANNER_RESPONSE" && content) {
         messages.push({ role: "assistant", text: content.trim() });
@@ -780,7 +820,7 @@ async function parseAntigravityTranscript(
 
   const explicitAgTitle = agMeta?.title || null;
   const firstUser =
-    messages.find((m) => m.role === "user")?.text ?? "Antigravity Conversation";
+    messages.find((m) => m.role === "user" && m.text)?.text ?? "Antigravity Conversation";
   const title = (explicitAgTitle ?? firstUser)
     .slice(0, 96)
     .replace(/\s+/g, " ")
@@ -948,16 +988,20 @@ export class MultiToolCollector {
         });
         w.on("add", (f) => {
           if (f.endsWith(".jsonl")) {
-            void parseClaudeFile(f, proj.rootPath).then((parsed) => {
-              if (parsed) void this.ingestParsed(parsed, proj);
-            });
+            void parseClaudeFile(f, proj.rootPath)
+              .then((parsed) => (parsed ? this.ingestParsed(parsed, proj) : undefined))
+              .catch((err) => {
+                console.error("[collector] claude add ingest error:", err);
+              });
           }
         });
         w.on("change", (f) => {
           if (f.endsWith(".jsonl")) {
-            void parseClaudeFile(f, proj.rootPath).then((parsed) => {
-              if (parsed) void this.ingestParsed(parsed, proj);
-            });
+            void parseClaudeFile(f, proj.rootPath)
+              .then((parsed) => (parsed ? this.ingestParsed(parsed, proj) : undefined))
+              .catch((err) => {
+                console.error("[collector] claude change ingest error:", err);
+              });
           }
         });
         this.watchers.push(w);
@@ -965,14 +1009,18 @@ export class MultiToolCollector {
     }
     watchIfExists(this.roots.antigravityBrainDir, "transcript.jsonl", (f) => {
       const roots = this.store.listProjects().map((p) => p.rootPath);
-      void parseAntigravityTranscript(f, roots).then((parsed) => {
-        if (parsed) void this.ingestParsed(parsed);
-      });
+      void parseAntigravityTranscript(f, roots)
+        .then((parsed) => (parsed ? this.ingestParsed(parsed) : undefined))
+        .catch((err) => {
+          console.error("[collector] antigravity ingest error:", err);
+        });
     });
     watchIfExists(this.roots.codexSessionsDir, ".jsonl", (f) => {
-      void parseCodexFile(f, this.roots.codexSessionsDir).then((parsed) => {
-        if (parsed) void this.ingestParsed(parsed);
-      });
+      void parseCodexFile(f, this.roots.codexSessionsDir)
+        .then((parsed) => (parsed ? this.ingestParsed(parsed) : undefined))
+        .catch((err) => {
+          console.error("[collector] codex ingest error:", err);
+        });
     });
 
     // Periodically sync authoritative titles & timestamps from Antigravity/Codex SQLite DBs (<5ms)
@@ -1164,7 +1212,11 @@ export class MultiToolCollector {
         this.store.appendEvent(
           targetSessionId,
           m.role === "user" ? "user_message" : "assistant_message",
-          { text: m.text, importedFrom: parsed.originTool },
+          {
+            text: m.text,
+            importedFrom: parsed.originTool,
+            ...("images" in m && m.images?.length ? { images: m.images } : {}),
+          },
         );
       }
     };

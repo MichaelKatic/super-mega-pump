@@ -98,6 +98,7 @@ async function restoreGitCheckpoint(
 import type {
   ChatImageAttachment,
   JournalEvent,
+  ModelRoutingInfo,
   ProjectAiNotesState,
   ProviderCliStatus,
   ProviderId,
@@ -160,6 +161,8 @@ export class SessionRunner {
       label: string | null;
       model?: string | null;
       startedAt?: number;
+      candidates?: ProviderId[];
+      routing?: ModelRoutingInfo;
     }) => void,
   ) {
     const claude = new ClaudeCodeAdapter();
@@ -309,27 +312,69 @@ export class SessionRunner {
       return updated;
     }
 
+    // "Work on this with gemini neon" selects that model for this turn instead of
+    // leaving the current model to shell out to another CLI itself.
+    let routingSource: ModelRoutingInfo["source"] =
+      modelOverrideId && modelOverrideId !== "auto" ? "user_choice" : "task_rule";
+    if (!modelOverrideId || modelOverrideId === "auto") {
+      const mentioned = this.modelRouter.detectModelInPrompt(prompt);
+      if (mentioned) {
+        modelOverrideId = mentioned.id;
+        routingSource = "prompt_mention";
+      }
+    }
+
     const turnStartedAt = Date.now();
     if (!modelOverrideId || modelOverrideId === "auto") {
       this.emitActivity?.({
         sessionId,
-        label: "Selecting model...",
+        label: "Selecting the best tool for the job",
         startedAt: turnStartedAt,
       });
     }
 
     // Cross-tool continuation: if session originated in Antigravity/Codex/Gemini,
     // run via Claude adapter while keeping originTool & externalSessionId intact.
-    const overrideEntry =
+    const overrideEntry0 =
       modelOverrideId && modelOverrideId !== "auto"
         ? this.modelRouter.getModelById(modelOverrideId)
         : undefined;
-    const routingModel =
-      overrideEntry ?? this.modelRouter.getModelForTask("task:pump_routing");
+    const routingModel0 =
+      overrideEntry0 ?? this.modelRouter.getModelForTask("task:pump_routing");
 
     const cliStatuses = await this.checkProviders();
     const isProviderInstalled = (p: ProviderId): boolean =>
       Boolean(cliStatuses.find((c) => c.provider === p)?.installed);
+
+    if (!modelOverrideId || modelOverrideId === "auto") {
+      this.emitActivity?.({
+        sessionId,
+        label: "Selecting the best tool for the job",
+        startedAt: turnStartedAt,
+        candidates: cliStatuses
+          .filter((c) => c.installed && c.supported)
+          .map((c) => c.provider),
+      });
+    }
+
+    // Auto-routed turns skip a model that is out of usage and take the next one in its
+    // fallback group. Explicit picks (a chosen or named model) are left alone.
+    let fallbackInfo: ReturnType<ModelRoutingManager["resolveWithFallback"]>["fallback"];
+    let overrideEntry = overrideEntry0;
+    let routingModel = routingModel0;
+    if (!overrideEntry0 && routingModel0) {
+      await this.modelRouter.refreshQuickUsage().catch(() => undefined);
+      const resolved = this.modelRouter.resolveWithFallback(
+        routingModel0.id,
+        isProviderInstalled,
+      );
+      if (resolved.fallback && resolved.model) {
+        fallbackInfo = resolved.fallback;
+        routingModel = resolved.model;
+        overrideEntry = resolved.model;
+        routingSource = "fallback";
+      }
+    }
 
     let effectiveProvider: ProviderId =
       overrideEntry?.provider ??
@@ -362,11 +407,38 @@ export class SessionRunner {
 
     const startingModelName =
       overrideEntry?.displayName ?? routingModel?.displayName ?? effectiveProvider;
+    const taskRule = this.modelRouter
+      .listTasks()
+      .find((t) => t.id === "task:pump_routing");
+    const routingInfo: ModelRoutingInfo = {
+      modelId: (overrideEntry ?? routingModel)?.id ?? `${effectiveProvider}:default`,
+      source: routingSource,
+      ruleLabel:
+        routingSource === "user_choice"
+          ? "You picked this model"
+          : routingSource === "prompt_mention"
+            ? "Your message asked for this model"
+            : (taskRule?.label ?? "Super Mega Pump Task Processing"),
+      ...(routingSource === "task_rule" || routingSource === "fallback"
+        ? { ruleDescription: taskRule?.description }
+        : {}),
+      ...(fallbackInfo
+        ? {
+            fallbackFrom: {
+              modelId: fallbackInfo.modelId,
+              displayName: fallbackInfo.displayName,
+              reason: fallbackInfo.reason,
+            },
+            fallbackGroupLabel: fallbackInfo.groupLabel,
+          }
+        : {}),
+    };
     this.emitActivity?.({
       sessionId,
-      label: `Starting ${startingModelName}...`,
+      label: `Equipping ${startingModelName}`,
       model: startingModelName,
       startedAt: turnStartedAt,
+      routing: routingInfo,
     });
 
     const account = session.accountId

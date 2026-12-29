@@ -8,7 +8,7 @@ import smpPIcon from "../assets/logo-p.png";
 
 export type AiBrandKey = "claude" | "gemini" | "openai" | "ollama" | "pump";
 
-const BRAND_META: Record<
+export const BRAND_META: Record<
   AiBrandKey,
   { src: string; label: string; badgeBg: string }
 > = {
@@ -84,6 +84,8 @@ export const ProviderBrandIcon: React.FC<{
   size?: "xs" | "sm" | "md";
   framed?: boolean;
   working?: boolean;
+  /** One jump with a single color blast, then rest (used when a model is locked in). */
+  playOnce?: boolean;
   /** Finished while you were elsewhere: keep the color wash (no jumping) until read. */
   unread?: boolean;
   title?: string;
@@ -94,6 +96,7 @@ export const ProviderBrandIcon: React.FC<{
   size = "sm",
   framed = false,
   working = false,
+  playOnce = false,
   unread = false,
   title,
 }) => {
@@ -106,9 +109,9 @@ export const ProviderBrandIcon: React.FC<{
 
   const safeMaskUrl = `url("${meta.src.replace(/"/g, '\\"')}")`;
 
-  const iconVisual = working || unread ? (
+  const iconVisual = working || unread || playOnce ? (
     <span
-      className={`${working ? "smp-working-icon-jump" : ""} relative inline-flex shrink-0 items-center justify-center ${imgSize}`}
+      className={`${working ? "smp-working-icon-jump" : playOnce ? "smp-working-icon-jump-once" : ""} relative inline-flex shrink-0 items-center justify-center ${imgSize}`}
     >
       <img
         src={meta.src}
@@ -118,7 +121,7 @@ export const ProviderBrandIcon: React.FC<{
       />
       <span
         aria-hidden
-        className="smp-working-icon-wipe pointer-events-none absolute inset-0"
+        className={`${playOnce && !working ? "smp-working-icon-wipe-once" : "smp-working-icon-wipe"} pointer-events-none absolute inset-0`}
         style={{
           WebkitMaskImage: safeMaskUrl,
           maskImage: safeMaskUrl,

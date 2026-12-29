@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { historyLimitOptionsWith } from "../components/Sidebar.js";
 import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 
 describe("Sidebar preferences store (project sections, activity tab, unread)", () => {
@@ -50,5 +51,10 @@ describe("Sidebar preferences store (project sections, activity tab, unread)", (
     useSidebarPrefsStore.getState().markSessionUnread("sess-3");
     useSidebarPrefsStore.getState().markAllSessionsRead();
     expect(Object.keys(useSidebarPrefsStore.getState().unreadSessionIds)).toHaveLength(0);
+  });
+
+  it("includes non-preset history limits in dropdown options so <select> never falls back to 1", () => {
+    expect(historyLimitOptionsWith(25)).toEqual([1, 3, 5, 10, 25, 50, 100, 250]);
+    expect(historyLimitOptionsWith(28)).toEqual([1, 3, 5, 10, 25, 28, 50, 100, 250]);
   });
 });

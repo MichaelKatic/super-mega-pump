@@ -43,6 +43,7 @@ export function detectRunnerKindFromCommand(commandLine: string): RunnerKind {
   if (first === "dotnet") return "dotnet";
   if (first === "docker" || first === "docker-compose") return "docker";
   if (first === "make") return "make";
+  if (first === "rojo") return "rojo";
   return "custom";
 }
 
@@ -323,6 +324,75 @@ export async function detectProjectRunners(
         source: "compose.yml",
       },
     );
+  }
+
+  // 7. Rojo (Roblox) projects: *.project.json
+  try {
+    const projectFiles = fs
+      .readdirSync(rootPath)
+      .filter((f) => f.endsWith(".project.json"));
+    if (projectFiles.length > 0) {
+      availableSet.add("rojo");
+      primaryRunner = primaryRunner ?? "rojo";
+      for (const file of projectFiles) {
+        const suffix = file === "default.project.json" ? [] : [file];
+        const tag = suffix.length ? ` ${file}` : "";
+        shortcuts.push({
+            id: `rojo:serve:${file}`,
+            projectId,
+            label: `rojo serve${tag}`,
+            command: "rojo",
+            args: ["serve", ...suffix],
+            commandLine: ["rojo", "serve", ...suffix].join(" "),
+            runnerKind: "rojo",
+            category: "server",
+            source: file,
+        });
+      }
+    }
+  } catch {
+    // Ignore read errors
+  }
+
+  // 8. Local web servers: serve.py / server.py / *_server.py in the root, tools/ or scripts/
+  {
+    const pyCmd = process.platform === "win32" ? "python" : "python3";
+    const dirs = [""];
+    for (const top of ["tools", "scripts"]) {
+      try {
+        for (const e of fs.readdirSync(path.join(rootPath, top), { withFileTypes: true })) {
+          if (e.isDirectory()) dirs.push(path.join(top, e.name));
+        }
+        dirs.push(top);
+      } catch {
+        // folder absent
+      }
+    }
+    for (const rel of dirs) {
+      let files: string[] = [];
+      try {
+        files = fs.readdirSync(path.join(rootPath, rel));
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!/^(serve|server|.+_server)\.py$/i.test(f)) continue;
+        const relFile = (rel ? path.join(rel, f) : f).split(path.sep).join("/");
+        const owner = rel ? path.basename(rel) : "";
+        availableSet.add("python");
+        shortcuts.push({
+          id: `py:server:${relFile}`,
+          projectId,
+          label: f === "serve.py" && owner ? `${owner} website` : relFile,
+          command: pyCmd,
+          args: [relFile],
+          commandLine: `${pyCmd} ${relFile}`,
+          runnerKind: "python",
+          category: "server",
+          source: relFile,
+        });
+      }
+    }
   }
 
   // Sort shortcuts: server -> test -> build -> other

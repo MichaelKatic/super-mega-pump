@@ -13,9 +13,11 @@ describe("agy /quota plan detection", () => {
     expect(parseAgyQuotaScreen("Models & Quota\r\nloading…")).toBeNull();
   });
 
-  it("prices plans, using the upgrade hint to tell the Ultra tiers apart", () => {
-    expect(describeGooglePlan({ planName: "Google AI Ultra", hasHigherTier: true })).toEqual({ planName: "Google AI Ultra", monthlyCostUsd: 99.99 });
-    expect(describeGooglePlan({ planName: "Google AI Ultra", hasHigherTier: false }).monthlyCostUsd).toBe(199.99);
-    expect(describeGooglePlan({ planName: "Google AI Pro", hasHigherTier: false }).monthlyCostUsd).toBe(19.99);
+  it("prices plans in whole dollars, using the upgrade hint to tell the Ultra tiers apart", () => {
+    expect(describeGooglePlan({ planName: "Google AI Ultra", hasHigherTier: true })).toEqual({ planName: "Google AI Ultra", monthlyCostUsd: 100 });
+    expect(describeGooglePlan({ planName: "Google AI Ultra", hasHigherTier: false }).monthlyCostUsd).toBe(200);
+    expect(describeGooglePlan({ planName: "Google AI Pro", hasHigherTier: false }).monthlyCostUsd).toBe(20);
+    expect(describeGooglePlan({ planName: "Google AI Plus", hasHigherTier: false }).monthlyCostUsd).toBe(5);
+    expect(describeGooglePlan({ planName: "Google AI Free", hasHigherTier: false }).monthlyCostUsd).toBe(0);
   });
 });

@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import logoP from "../assets/logo-p.png";
 import logoWordmark from "../assets/logo-wordmark.png";
+import { planBolts } from "../lib/lightningBolt.js";
 
 type IntroPhase = "loading" | "shine" | "wash" | "collapse" | "exit" | "done";
 
@@ -33,6 +34,52 @@ function preloadImage(src: string): Promise<void> {
     img.onerror = () => resolve();
   });
 }
+
+/**
+ * Little lightning strikes across every gap where letters come close together, firing left to
+ * right as the color washes across. Pure CSS: the jagged shapes are clip-path polygons, the glow
+ * is layered drop-shadows and the flicker is keyframes. The gap positions come from
+ * `scripts/lightning-gaps.py`, so a different logo only needs that script re-run.
+ */
+const IntroLightning: React.FC = memo(() => {
+  const bolts = useMemo(() => planBolts(), []);
+  return (
+    <div className="smp-lightning-field" aria-hidden>
+      {bolts.map((b) => (
+        <div
+          key={b.id}
+          className="smp-bolt"
+          style={
+            {
+              left: `${b.cx}%`,
+              top: `${b.cy}%`,
+              width: `${b.widthCqw}cqw`,
+              height: `${b.heightCqw}cqw`,
+              transform: `translate(-50%, -50%) rotate(${b.angleDeg}deg)`,
+              "--d1": `${b.delays[0]}ms`,
+              "--d2": `${b.delays[1]}ms`,
+            } as React.CSSProperties
+          }
+        >
+          <span className="smp-bolt-bloom" style={{ width: `${b.bloomCqw}cqw` }} />
+          <span className="smp-bolt-glow">
+            {b.variants.map((v, i) => (
+              <span key={i} className={`smp-bolt-layer smp-bolt-v${i}`}>
+                <i className="smp-bolt-halo" style={{ clipPath: v.halo }} />
+                <i className="smp-bolt-core" style={{ clipPath: v.core }} />
+              </span>
+            ))}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export const StartupIntro: React.FC = () => {
   const [phase, setPhase] = useState<IntroPhase>("loading");
@@ -176,6 +223,8 @@ export const StartupIntro: React.FC = () => {
               position: "relative",
               width: "100%",
               aspectRatio: "1280 / 163",
+              // Lets the lightning size itself in `cqw` units relative to the logo.
+              containerType: "inline-size",
               transform: isCollapsed
                 ? `translateX(${CENTER_SHIFT_PCT}%)`
                 : "translateX(0%)",
@@ -359,6 +408,8 @@ export const StartupIntro: React.FC = () => {
                   "transform 480ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out",
               }}
             />
+
+            {!isCollapsed && !prefersReducedMotion() && <IntroLightning />}
 
             {/* ── FLOWING SHINE OVERLAY (masked strictly to all letters) ── */}
             {phase === "shine" && (

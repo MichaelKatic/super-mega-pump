@@ -192,6 +192,81 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
   animation: smp-icon-color-wipe 1.8s linear infinite;
 }
 
+/* One-shot variants: lock in a model with a single jump and color blast. */
+@keyframes smp-icon-blast-once {
+  0% {
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.smp-working-icon-jump-once {
+  transform-origin: 50% 100%;
+  will-change: transform;
+  animation: smp-icon-jump 2s 1;
+}
+
+.smp-working-icon-wipe-once {
+  background: linear-gradient(
+    115deg,
+    #facc15 0%,
+    #fb923c 18%,
+    #fb7185 36%,
+    #22d3ee 54%,
+    #a855f7 72%,
+    #f472b6 88%,
+    #facc15 100%
+  );
+  background-size: 300% 100%;
+  opacity: 0;
+  animation:
+    smp-icon-color-wipe 1.6s linear 1 forwards,
+    smp-icon-blast-once 1.6s ease-out 1 forwards;
+}
+
+/* Vertical carousel while SMP is choosing a provider */
+@keyframes smp-carousel-in {
+  from {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes smp-carousel-out {
+  from {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  to {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+}
+
+.smp-carousel-in {
+  animation: smp-carousel-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.smp-carousel-out {
+  animation: smp-carousel-out 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .smp-carousel-in,
+  .smp-carousel-out {
+    animation-duration: 0.01s;
+  }
+}
+
 /* ── Startup Intro Animation ─────────────────────────────────────────── */
 @keyframes smp-intro-in {
   0% {
@@ -241,6 +316,114 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
     -webkit-mask-position: 100% 0;
     mask-position: 100% 0;
   }
+}
+
+/* ── Intro lightning ─────────────────────────────────────────────────── */
+.smp-lightning-field {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+.smp-bolt {
+  position: absolute;
+}
+/* Glow built like a real arc: tight white-blue halo, violet bloom, wide soft haze. */
+.smp-bolt-glow {
+  position: absolute;
+  inset: 0;
+  filter: drop-shadow(0 0 0.15cqw rgba(235, 247, 255, 0.95))
+    drop-shadow(0 0 0.5cqw rgba(125, 165, 255, 0.9))
+    drop-shadow(0 0 1.4cqw rgba(160, 100, 255, 0.65));
+}
+.smp-bolt-layer {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+.smp-bolt-halo,
+.smp-bolt-core {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+.smp-bolt-halo {
+  background: linear-gradient(90deg, #6f98ff 0%, #b9a4ff 50%, #6fdcff 100%);
+  opacity: 0.9;
+}
+.smp-bolt-core {
+  background: linear-gradient(90deg, #ffffff 0%, #f3fbff 50%, #ffffff 100%);
+}
+/* Each strike flickers through three slightly different shapes, twice. (fill-mode none: with
+   `both`, the second burst's backwards fill would hold opacity 0 over the first burst.) */
+.smp-bolt-v0 {
+  animation:
+    smp-bolt-a 340ms linear var(--d1) none,
+    smp-bolt-a 340ms linear var(--d2) none;
+}
+.smp-bolt-v1 {
+  animation:
+    smp-bolt-b 340ms linear var(--d1) none,
+    smp-bolt-b 340ms linear var(--d2) none;
+}
+.smp-bolt-v2 {
+  animation:
+    smp-bolt-c 340ms linear var(--d1) none,
+    smp-bolt-c 340ms linear var(--d2) none;
+}
+.smp-bolt-bloom {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  aspect-ratio: 1 / 1;
+  transform: translate(-50%, -50%);
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle,
+    rgba(238, 248, 255, 0.95) 0%,
+    rgba(150, 185, 255, 0.55) 20%,
+    rgba(160, 110, 255, 0.24) 46%,
+    rgba(160, 110, 255, 0) 70%
+  );
+  opacity: 0;
+  animation:
+    smp-bolt-flash 340ms linear var(--d1) none,
+    smp-bolt-flash 340ms linear var(--d2) none;
+}
+@keyframes smp-bolt-a {
+  0% { opacity: 0; }
+  4% { opacity: 1; }
+  14% { opacity: 0.25; }
+  24% { opacity: 1; }
+  34% { opacity: 0.35; }
+  40%, 100% { opacity: 0; }
+}
+@keyframes smp-bolt-b {
+  0%, 30% { opacity: 0; }
+  34% { opacity: 1; }
+  46% { opacity: 0.3; }
+  56% { opacity: 1; }
+  68% { opacity: 0.5; }
+  74%, 100% { opacity: 0; }
+}
+@keyframes smp-bolt-c {
+  0%, 62% { opacity: 0; }
+  66% { opacity: 1; }
+  76% { opacity: 0.3; }
+  86% { opacity: 0.85; }
+  94% { opacity: 0.2; }
+  100% { opacity: 0; }
+}
+@keyframes smp-bolt-flash {
+  0% { opacity: 0; }
+  4% { opacity: 0.95; }
+  20% { opacity: 0.3; }
+  30% { opacity: 0.75; }
+  52% { opacity: 0.18; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .smp-lightning-field { display: none; }
 }
 
 .smp-intro-stage-in {
@@ -903,6 +1086,18 @@ html[data-theme="chatgpt"] .bg-fuchsia-500\/20 {
   pointer-events: none;
   color: #64748b;
 }
+.smp-composer .ProseMirror p.is-editor-empty:has(.smp-dictation-placeholder)::before {
+  content: none;
+}
+.smp-composer .smp-dictation-placeholder {
+  /* Fixed-width glyphs so the flipping characters never change the placeholder's width. */
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  letter-spacing: 0;
+  white-space: pre;
+  color: var(--smp-muted, #64748b);
+  opacity: 0.95;
+  user-select: none;
+}
 .smp-composer .ProseMirror ul { list-style: disc; padding-left: 1.5rem; margin: 0.15rem 0; }
 .smp-composer .ProseMirror ol { list-style: decimal; padding-left: 1.5rem; margin: 0.15rem 0; }
 .smp-composer .ProseMirror li > p { margin: 0; }
@@ -959,4 +1154,9 @@ html[data-theme="slate-mono"] {
   --color-gray-300: var(--color-slate-300);
   --color-gray-200: var(--color-slate-200);
   --color-gray-100: var(--color-slate-100);
+}
+
+/* Chat images highlight like text when selected, so they copy with it. */
+img[data-smp-message-image]::selection {
+  background: rgba(34, 211, 238, 0.4);
 }

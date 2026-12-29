@@ -10,6 +10,10 @@ Super Mega Pump installs **directly as a full local Git workspace** so every sou
 
 All installation scripts and launcher sources live in the [`installer/`](./installer) folder.
 
+### Windows: One-Click Download
+
+Download **[SuperMegaPump-Setup.exe](https://github.com/MichaelKatic/super-mega-pump/releases/latest/download/SuperMegaPump-Setup.exe)** from the [Releases page](https://github.com/MichaelKatic/super-mega-pump/releases) (or the downloads page at `https://michaelkatic.github.io/super-mega-pump/` once GitHub Pages is enabled) and run it. It installs Node.js and Git via winget if missing, clones and builds the project, and creates a Desktop shortcut. The exe is unsigned, so SmartScreen may show *More info → Run anyway*.
+
 ### Windows (Recommended — Native `.exe` + Desktop Shortcut)
 
 Run the Windows installer from inside a cloned repo (or double-click `installer/install-windows.bat`):
@@ -66,6 +70,25 @@ pnpm dev
 - **Project Overview**: Click any project in the sidebar to inspect conversation stats, AI notes rules, most frequently opened/edited files (user vs. AI), run command history, project creation date, and Git/GitHub commits, PRs, and contributor frequency.
 - **IDE Tabbed Workspace & JetBrains-Style Dock Layout**: Preview vs. pinned tabs for chats, files, scratchpads, and project overviews, with stacked/scrolled tab layouts, size presets, active-project filtering, and drag-and-drop dockable Explorer, Changes & PR, AI Notes, Run, and Terminal panels.
 - **CLI (`smp`) & MCP Server**: Plug-and-play CLI (`packages/cli`) and MCP server (`packages/mcp-server`) for headless automation and external UIs.
+
+## Image generation (Nano Banana via Antigravity)
+
+SMP can generate images with Nano Banana through your existing Antigravity login (the `agy` CLI): no API key and no per-image billing, but each image uses Antigravity Gemini quota (`smp image quota` shows what's left). An image takes about a minute.
+
+```bash
+smp image "a steel longsword" --size 512x512 --out assets      # one image
+smp image batch prompts.txt --out assets -c 3                   # many, resumable
+smp image batch prompts.txt --dry-run                           # preview jobs
+smp image quota                                                 # remaining Gemini quota
+```
+
+- **Batch files** (`.json`, `.jsonl`, `.txt`): one prompt per line in text files, `name | prompt` to name an image, `style: ...` on the first line for a shared art direction. JSON jobs also accept `aspect`, `size`, `format`, `references` and `style`.
+- **Resumable:** images already in the output folder are skipped, so re-running an interrupted batch only generates what's missing. Progress is recorded in `<out>/manifest.json`.
+- **Quota-aware:** a batch stops starting new images when remaining quota falls below `--min-quota` (default 5%) or agy reports the limit is hit.
+- **Parallelism:** `-c 1..4` (default 2).
+- **Reference images:** `--ref style.png` (repeatable) keeps a set visually consistent.
+- **From AI sessions:** the MCP server (`smp mcp`) exposes `smp_generate_image`, `smp_generate_images` and `smp_image_quota`.
+- **Safety:** agy runs with auto-approved permissions inside a throwaway scratch folder; only a file that verifies as a real image is moved into your output folder.
 
 ## Monorepo Layout
 

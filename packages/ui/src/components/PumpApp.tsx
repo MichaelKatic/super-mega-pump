@@ -33,6 +33,8 @@ import {
 import { usePumpStore } from "../store/usePumpStore.js";
 import { AiNotesPanel } from "./AiNotesPanel.js";
 import { ExplorerPanel } from "./ExplorerPanel.js";
+import { DictationAnimationHost } from "./DictationAnimationSettings.js";
+import { initNavHistory } from "../store/useNavHistoryStore.js";
 import { LinkSettingsModal } from "./LinkSettingsModal.js";
 import { IssueReporter } from "./IssueReporter.js";
 import { PausedBanner } from "./PausedBanner.js";
@@ -132,6 +134,7 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
   } | null>(null);
 
   useEffect(() => installThemedTooltips(), []);
+  useEffect(() => initNavHistory(), []);
 
   useEffect(() => {
     if (!linkMenu) return;
@@ -468,6 +471,7 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
         </div>
       )}
       <SettingsModal />
+      <DictationAnimationHost />
       <WorkspaceSettingsModal />
       <ImageViewerModal />
       <IssueReporter />

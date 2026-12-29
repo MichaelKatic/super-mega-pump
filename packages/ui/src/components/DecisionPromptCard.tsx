@@ -15,6 +15,8 @@ export interface ExtractedDecision {
   prompt?: string;
   /** The final question sentence, used to emphasize it in the message text. */
   question?: string;
+  /** Short plain-language description of what is being proposed/asked. */
+  context?: string;
   options: ExtractedDecisionOption[];
 }
 
@@ -30,6 +32,49 @@ export function lastQuestionSentence(line: string): string | undefined {
   if (!plain.endsWith("?")) return undefined;
   const parts = plain.split(/(?<=[.!?])\s+/);
   return (parts[parts.length - 1] ?? plain).trim() || undefined;
+}
+
+const PROPOSAL_LEAD_RE =
+  /^(i\s+(can|could|would|will|'ll|'d|propose|suggest|recommend)|let\s+me|we\s+(can|could|should)|next|the\s+next\s+step|to\s+fix|one\s+option)/i;
+const VAGUE_ACTION_RE =
+  /^(do|try|go\s+ahead\s+with|proceed\s+with|make|apply|run|handle)?\s*(that|it|this|those|these|so)?\s*(now|for\s+you)?$|^(proceed|go\s+ahead|continue|do\s+that|do\s+it)$/i;
+
+function clip(s: string, max = 170): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+/**
+ * Work out a short description of what the agent is asking permission for.
+ * "Want me to do that?" is meaningless alone, so prefer the concrete action in
+ * the question, else the proposal sentence from the same/previous paragraph.
+ */
+export function summarizeProposal(
+  lines: string[],
+  question: string | undefined,
+): string | undefined {
+  if (question) {
+    const m = question.match(
+      /(?:want\s+me\s+to|would\s+you\s+like\s+me\s+to|should\s+i|shall\s+i|do\s+you\s+want\s+me\s+to|ready\s+for\s+me\s+to)\s+(.+?)\?*$/i,
+    );
+    const action = m?.[1]?.trim();
+    if (action && !VAGUE_ACTION_RE.test(action) && action.split(/\s+/).length >= 3) {
+      return clip(action.charAt(0).toUpperCase() + action.slice(1));
+    }
+  }
+  const nonEmpty = lines.map((l) => stripMarkdown(l.trim())).filter(Boolean);
+  const sentences: string[] = [];
+  for (let i = nonEmpty.length - 1; i >= 0 && sentences.length < 6; i--) {
+    const parts = nonEmpty[i]!
+      .replace(/^[-*•]\s+/, "")
+      .split(/(?<=[.!?])\s+/)
+      .filter((x) => x && x !== question && !x.endsWith("?"));
+    sentences.unshift(...parts);
+    if (parts.length > 0 && sentences.length >= 2) break;
+  }
+  if (sentences.length === 0) return undefined;
+  const lead = sentences.find((x) => PROPOSAL_LEAD_RE.test(x));
+  return clip(lead ?? sentences[0]!);
 }
 
 function stripMarkdown(s: string): string {
@@ -116,6 +161,10 @@ export function extractDecisionPrompt(rawText: string): ExtractedDecision | null
         kind: "options",
         prompt,
         question: lastQuestionSentence(lastLine),
+        context: summarizeProposal(
+          nonEmptyLines.slice(0, Math.max(0, nonEmptyLines.length - 1)).filter((l) => !/^\s*(?:option\s+)?\d+[.)]\s/i.test(l)),
+          lastQuestionSentence(lastLine),
+        ),
         options: parsedOptions.map((o) => ({
           index: o.index,
           label: o.label,
@@ -135,6 +184,7 @@ export function extractDecisionPrompt(rawText: string): ExtractedDecision | null
       kind: "confirm",
       prompt: stripMarkdown(lastLine),
       question: lastQuestionSentence(lastLine),
+      context: summarizeProposal(nonEmptyLines, lastQuestionSentence(lastLine)),
       options: [
         {
           index: 1,
@@ -158,9 +208,10 @@ const CursorPopup: React.FC<{
   x: number;
   y: number;
   question?: string;
+  context?: string;
   title: string;
   body: string;
-}> = ({ x, y, question, title, body }) => {
+}> = ({ x, y, question, context, title, body }) => {
   const width = 320;
   const left = Math.min(x + 16, window.innerWidth - width - 12);
   const flipUp = y > window.innerHeight - 220;
@@ -175,10 +226,17 @@ const CursorPopup: React.FC<{
       }}
       className="pointer-events-none z-[90] rounded-lg border border-cyan-500/40 bg-[#0d1117] p-3 shadow-2xl"
     >
-      {question && (
-        <div className="mb-1.5 text-[11px] font-semibold leading-snug text-cyan-200">
-          {question}
+      {context ? (
+        <div className="mb-1.5 text-[11px] leading-snug text-cyan-200">
+          <span className="font-semibold">Asking: </span>
+          {context}
         </div>
+      ) : (
+        question && (
+          <div className="mb-1.5 text-[11px] font-semibold leading-snug text-cyan-200">
+            {question}
+          </div>
+        )
       )}
       <div className="text-xs font-semibold text-slate-100">{title}</div>
       <div className="mt-1 text-[11px] leading-relaxed text-slate-300">
@@ -210,7 +268,7 @@ function describeOptionOutcome(
       return {
         title: "Yes — proceed",
         body: `Sends “${opt.replyText}” as your reply. The agent will go ahead and carry out what it just proposed${
-          decision.question ? ` (${decision.question.replace(/\?$/, "")})` : ""
+          decision.context ? `: ${decision.context.replace(/[.!]$/, "")}` : ""
         }, then report back.`,
       };
     }
@@ -253,6 +311,7 @@ const DecisionChoiceButton: React.FC<{
           x={pos.x}
           y={pos.y}
           question={decision.question ?? decision.prompt}
+          context={decision.context}
           title={outcome.title}
           body={outcome.body}
         />

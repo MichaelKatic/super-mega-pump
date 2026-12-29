@@ -8,6 +8,12 @@ export interface ProjectLogoCandidate {
   dataUrl: string;
 }
 
+export interface SavedCommand {
+  commandLine: string;
+  label: string;
+  category: "server" | "test" | "build" | "other";
+}
+
 export interface ProjectLogoState {
   selectedLogoDataUrl: string | null;
   selectedLogoId: string | null;
@@ -22,6 +28,7 @@ interface PersistedWorkspacePrefs {
   monochromeLogos: boolean;
   invertedLogosByProject: Record<string, boolean>;
   starredRunsByProject: Record<string, string[]>;
+  savedCommandsByProject: Record<string, SavedCommand[]>;
 }
 
 function loadPrefs(): PersistedWorkspacePrefs {
@@ -42,6 +49,11 @@ function loadPrefs(): PersistedWorkspacePrefs {
           typeof parsed.starredRunsByProject === "object"
             ? parsed.starredRunsByProject
             : {},
+        savedCommandsByProject:
+          parsed.savedCommandsByProject &&
+          typeof parsed.savedCommandsByProject === "object"
+            ? parsed.savedCommandsByProject
+            : {},
       };
     }
   } catch {
@@ -52,6 +64,7 @@ function loadPrefs(): PersistedWorkspacePrefs {
     monochromeLogos: false,
     invertedLogosByProject: {},
     starredRunsByProject: {},
+    savedCommandsByProject: {},
   };
 }
 
@@ -69,6 +82,7 @@ function snapshotPrefs(s: PersistedWorkspacePrefs): PersistedWorkspacePrefs {
     monochromeLogos: s.monochromeLogos,
     invertedLogosByProject: s.invertedLogosByProject,
     starredRunsByProject: s.starredRunsByProject,
+    savedCommandsByProject: s.savedCommandsByProject,
   };
 }
 
@@ -109,6 +123,7 @@ interface WorkspaceSettingsStore {
   logosByProject: Record<string, ProjectLogoState>;
   scanningLogos: boolean;
   starredRunsByProject: Record<string, string[]>;
+  savedCommandsByProject: Record<string, SavedCommand[]>;
   setShowProjectLogos: (show: boolean) => void;
   setMonochromeLogos: (on: boolean) => void;
   toggleInvertedLogo: (projectId: string) => void;
@@ -130,6 +145,8 @@ interface WorkspaceSettingsStore {
     },
   ) => Promise<void>;
   toggleStarredRun: (projectId: string, runKey: string) => void;
+  addSavedCommand: (projectId: string, command: SavedCommand) => void;
+  removeSavedCommand: (projectId: string, commandLine: string) => void;
 }
 
 const initialPrefs = loadPrefs();
@@ -143,6 +160,7 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>(
     logosByProject: loadCachedLogos(),
     scanningLogos: false,
     starredRunsByProject: initialPrefs.starredRunsByProject,
+    savedCommandsByProject: initialPrefs.savedCommandsByProject,
 
     setShowProjectLogos(show) {
       set({ showProjectLogos: show });
@@ -229,6 +247,32 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>(
           starredRunsByProject: nextMap,
         });
         return { starredRunsByProject: nextMap };
+      });
+    },
+
+    addSavedCommand(projectId, command) {
+      set((state) => {
+        const existing = state.savedCommandsByProject[projectId] ?? [];
+        if (existing.some((c) => c.commandLine === command.commandLine)) return state;
+        const next = {
+          ...state.savedCommandsByProject,
+          [projectId]: [...existing, command],
+        };
+        savePrefs({ ...snapshotPrefs(state), savedCommandsByProject: next });
+        return { savedCommandsByProject: next };
+      });
+    },
+
+    removeSavedCommand(projectId, commandLine) {
+      set((state) => {
+        const next = {
+          ...state.savedCommandsByProject,
+          [projectId]: (state.savedCommandsByProject[projectId] ?? []).filter(
+            (c) => c.commandLine !== commandLine,
+          ),
+        };
+        savePrefs({ ...snapshotPrefs(state), savedCommandsByProject: next });
+        return { savedCommandsByProject: next };
       });
     },
   }),

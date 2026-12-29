@@ -414,9 +414,33 @@ describe("ModelRoutingManager + Cost Estimator", () => {
         },
         cliStatuses,
       );
+      router.updatePlan(
+        {
+          provider: "agy",
+          planName: "Google AI Ultra",
+          monthlyCostUsd: 99.99,
+          utilizationPct: 4,
+        },
+        cliStatuses,
+      );
+
+      // Recording pay-as-you-go API cost from CLI turns must NOT inflate subscription utilization spend
+      store.recordUsage({
+        sessionId: "sess-api-cost",
+        taskId: "task:pump_routing",
+        provider: "claude",
+        modelId: "claude:sonnet",
+        tokensUsed: 500_000,
+        costUsd: 472.91,
+      });
 
       const baseline = router.estimateCost(cliStatuses);
-      expect(baseline.currentEstimatedSpendUsd).toBeCloseTo(20, 1);
+      // 99.99 rounded to 100 -> 200 (claude) + 20 (codex default) + 100 (agy) = 320
+      expect(baseline.totalMonthlyPlanBudgetUsd).toBe(320);
+      // 200*10% + 20*0% + 100*4% = $24 used of $320 = 7.5% (API ledger cost ignored)
+      expect(baseline.planUsedUsd).toBe(24);
+      expect(baseline.planUtilizationPct).toBe(7.5);
+      expect(baseline.currentEstimatedSpendUsd).toBeCloseTo(24, 1);
 
       // Swapping auto_code_review from claude:fable (2.0x) to agy:gemini-3-nano (0.08x) should drop projected spend
       const draft = router.estimateCost(cliStatuses, {

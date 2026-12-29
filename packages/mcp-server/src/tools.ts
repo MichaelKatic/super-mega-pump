@@ -4,8 +4,14 @@ import path from "node:path";
 import type { ProviderId } from "@pump/shared";
 import {
   detectAllProviders,
+  generateImageWithTool,
+  getImageQuota,
+  isImageTool,
   getProjectChanges,
   runAdapterTurn,
+  runImageBatch,
+  type ImageJob,
+  type ImageToolOptions,
 } from "@pump/core";
 import { McpServer, type McpToolResult } from "./protocol.js";
 
@@ -200,6 +206,165 @@ export function registerClientMcpTools(server: McpServer): void {
       } catch {
         return jsonText({ running: false, port: state.port });
       }
+    },
+  });
+
+  registerImageMcpTools(server);
+}
+
+const IMAGE_JOB_PROPS = {
+  prompt: { type: "string", description: "What the image should show." },
+  name: {
+    type: "string",
+    description: "Output file name without extension (letters, digits, . _ -). Defaults to a slug of the prompt.",
+  },
+  aspect: { type: "string", description: 'Aspect ratio such as "16:9", "1:1", "9:16".' },
+  size: { type: "string", description: 'Exact pixel size such as "512x512".' },
+  format: { type: "string", enum: ["png", "jpg"] },
+  references: {
+    type: "array",
+    items: { type: "string" },
+    description: "Absolute paths of reference images for style/subject consistency.",
+  },
+  style: { type: "string", description: "Art direction for this image." },
+} as const;
+
+function toImageJob(raw: unknown, index: number): ImageJob | string {
+  if (!raw || typeof raw !== "object") return `jobs[${index}] must be an object`;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.prompt !== "string" || !o.prompt.trim()) return `jobs[${index}].prompt is required`;
+  return {
+    name: typeof o.name === "string" && o.name.trim() ? o.name : `image-${index + 1}`,
+    prompt: o.prompt,
+    ...(typeof o.aspect === "string" ? { aspect: o.aspect } : {}),
+    ...(typeof o.size === "string" ? { size: o.size } : {}),
+    ...(o.format === "png" || o.format === "jpg" ? { format: o.format } : {}),
+    ...(Array.isArray(o.references)
+      ? { references: o.references.filter((r): r is string => typeof r === "string") }
+      : {}),
+    ...(typeof o.style === "string" ? { style: o.style } : {}),
+  };
+}
+
+/**
+ * Which engine draws images (and with what key / model) is chosen in Models → Image
+ * generation. The daemon writes the choice into this server's environment when a chat starts.
+ */
+function imageToolEnv(): Pick<ImageToolOptions, "tool" | "codeModel"> {
+  const raw = process.env.SMP_IMAGE_TOOL;
+  const tool = isImageTool(raw) ? raw : "nano_banana";
+  const provider = process.env.SMP_IMAGE_CODE_PROVIDER;
+  return {
+    tool,
+    ...(provider
+      ? {
+          codeModel: {
+            provider: provider as ProviderId,
+            model: process.env.SMP_IMAGE_CODE_MODEL ?? null,
+          },
+        }
+      : {}),
+  };
+}
+
+export function registerImageMcpTools(server: McpServer): void {
+  server.registerTool({
+    name: "smp_generate_image",
+    description:
+      "Generate one image with the engine the user picked in Models → Image generation (Nano Banana / Gemini through their Antigravity login, ChatGPT image generation through the Codex CLI, or a coding model drawing it procedurally). This IS your image-generation tool: never say you cannot generate images, and never ask the user for an API key; call this. Takes up to a minute or two. Saves the file to outDir and returns its path and pixel size. For more than a few images use smp_generate_images. The chat client displays every generated image inline automatically, so never answer with just the file path or a link: refer to the image itself and mention the path at most as a side note.",
+    inputSchema: {
+      type: "object",
+      required: ["prompt", "outDir"],
+      properties: {
+        ...IMAGE_JOB_PROPS,
+        outDir: { type: "string", description: "Directory to save the image in (created if missing)." },
+        overwrite: { type: "boolean", description: "Regenerate even if the file already exists." },
+      },
+    },
+    async handler(args) {
+      const job = toImageJob(args, 0);
+      if (typeof job === "string") return jsonText({ error: job }, true);
+      if (typeof args.outDir !== "string" || !args.outDir.trim()) {
+        return jsonText({ error: "outDir is required" }, true);
+      }
+      const result = await generateImageWithTool(job, {
+        outDir: args.outDir,
+        overwrite: args.overwrite === true,
+        ...imageToolEnv(),
+      });
+      return jsonText(result, result.status === "failed");
+    },
+  });
+
+  server.registerTool({
+    name: "smp_generate_images",
+    description:
+      "Generate many images with the engine chosen in Models → Image generation. Runs up to 4 in parallel, skips images that already exist (so it is safe to re-run after an interruption), and stops early if Antigravity quota gets low (Nano Banana only). Each image takes about a minute; large batches can outlast an MCP client's timeout, so for those prefer the `smp image batch <file>` CLI. The chat client displays each finished image inline automatically; never just hand the user file paths.",
+    inputSchema: {
+      type: "object",
+      required: ["jobs", "outDir"],
+      properties: {
+        jobs: {
+          type: "array",
+          items: { type: "object", required: ["prompt"], properties: IMAGE_JOB_PROPS },
+          description: "Images to generate.",
+        },
+        outDir: { type: "string", description: "Directory to save images in (created if missing)." },
+        style: { type: "string", description: "Art direction applied to every image without its own style." },
+        concurrency: { type: "number", description: "Parallel runs, 1-4 (default 2)." },
+        minQuotaPct: {
+          type: "number",
+          description: "Stop when remaining Antigravity quota drops below this percent (default 5, 0 disables).",
+        },
+        overwrite: { type: "boolean" },
+      },
+    },
+    async handler(args) {
+      if (!Array.isArray(args.jobs) || args.jobs.length === 0) {
+        return jsonText({ error: "jobs must be a non-empty array" }, true);
+      }
+      if (typeof args.outDir !== "string" || !args.outDir.trim()) {
+        return jsonText({ error: "outDir is required" }, true);
+      }
+      const jobs: ImageJob[] = [];
+      for (let i = 0; i < args.jobs.length; i++) {
+        const job = toImageJob(args.jobs[i], i);
+        if (typeof job === "string") return jsonText({ error: job }, true);
+        jobs.push(job);
+      }
+      const env = imageToolEnv();
+      const summary = await runImageBatch(jobs, {
+        ...(env.tool !== "nano_banana"
+          ? {
+              generate: (job: ImageJob) =>
+                generateImageWithTool(job, {
+                  outDir: args.outDir as string,
+                  overwrite: args.overwrite === true,
+                  ...(typeof args.style === "string" ? { style: args.style } : {}),
+                  ...env,
+                }),
+            }
+          : {}),
+        outDir: args.outDir,
+        ...(typeof args.style === "string" ? { style: args.style } : {}),
+        ...(typeof args.concurrency === "number" ? { concurrency: args.concurrency } : {}),
+        ...(typeof args.minQuotaPct === "number" ? { minQuotaPct: args.minQuotaPct } : {}),
+        overwrite: args.overwrite === true,
+      });
+      return jsonText(summary, summary.failed > 0 && summary.ok === 0 && summary.exists === 0);
+    },
+  });
+
+  server.registerTool({
+    name: "smp_image_quota",
+    description:
+      "Report how much Antigravity Gemini quota remains (the pool image generation draws from), so large image jobs can be sized or deferred.",
+    inputSchema: { type: "object", properties: {} },
+    async handler() {
+      const quota = await getImageQuota();
+      return quota
+        ? jsonText({ quota })
+        : jsonText({ quota: null, detail: "Could not read quota. Is agy installed and signed in?" });
     },
   });
 }

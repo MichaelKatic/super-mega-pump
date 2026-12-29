@@ -274,6 +274,9 @@ export function parseClaudeStreamLine(
               : "Claude needs your input:",
           options: Array.isArray(first.options) ? first.options : [],
           multiSelect: Boolean(first.multiSelect),
+          // Claude requires the original `questions` echoed back in updatedInput when
+          // the question is answered, so keep the full tool input with the prompt.
+          input,
         },
       });
     } else {
@@ -597,7 +600,10 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
             if (promptId) {
               pendingControlInputs.set(promptId, {
                 toolName: "AskUserQuestion",
-                input: {},
+                input:
+                  item.payload.input && typeof item.payload.input === "object"
+                    ? (item.payload.input as Record<string, unknown>)
+                    : {},
                 question:
                   typeof item.payload.question === "string"
                     ? item.payload.question
@@ -670,6 +676,15 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
         pendingControlInputs.delete(requestId);
 
         let updatedInput: Record<string, unknown>;
+        // Without the original `questions`, Claude rejects the answer as a schema error
+        // and the model never sees it. In that case (e.g. the daemon restarted and lost
+        // the prompt) deliver the answer as the tool's denial message instead, which the
+        // model does read.
+        const answeringWithoutQuestions =
+          pending?.toolName === "AskUserQuestion" &&
+          payload.approved &&
+          !payload.updatedInput &&
+          !Array.isArray(pending.input.questions);
         if (payload.updatedInput) {
           updatedInput = payload.updatedInput;
         } else if (pending?.toolName === "AskUserQuestion") {
@@ -681,7 +696,7 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
           updatedInput = pending?.input ?? {};
         }
 
-        const responseMsg = payload.approved
+        const responseMsg = payload.approved && !answeringWithoutQuestions
           ? {
               type: "control_response",
               response: {
@@ -700,7 +715,9 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
                 request_id: requestId,
                 response: {
                   behavior: "deny",
-                  message: payload.responseText ?? "User denied request",
+                  message: answeringWithoutQuestions
+                    ? `The user answered your question: ${payload.responseText ?? ""}`
+                    : (payload.responseText ?? "User denied request"),
                 },
               },
             };

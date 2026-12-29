@@ -32,6 +32,22 @@ describe("extractDecisionPrompt", () => {
     expect(decision?.options).toHaveLength(2);
   });
 
+  it("summarizes what a vague 'do that?' question refers to", () => {
+    const sample =
+      "Partly. There is a benchmark harness, but it is not in the test suite.\n\nI can add a vitest test that runs a few short fixtures through `transcriber.ts` and checks the text against a WER threshold. It would skip itself if the model isn't installed. Want me to do that?";
+    const decision = extractDecisionPrompt(sample);
+    expect(decision?.kind).toBe("confirm");
+    expect(decision?.context).toMatch(/^I can add a vitest test/);
+    expect(decision?.context).not.toMatch(/Want me/);
+  });
+
+  it("uses the concrete action from the question when it has one", () => {
+    const decision = extractDecisionPrompt(
+      "Done.\n\nWant me to delete the temporary migration script and rerun the build?",
+    );
+    expect(decision?.context).toBe("Delete the temporary migration script and rerun the build");
+  });
+
   it("ignores non-decision numbered summaries", () => {
     const sample = [
       "All done! Here is what I updated:",

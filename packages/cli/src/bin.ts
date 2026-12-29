@@ -13,6 +13,7 @@ import {
 } from "@pump/core";
 import { startSmpMcpServer } from "@pump/mcp-server";
 import { parseSmpArgs } from "./args.js";
+import { runImageCommand } from "./image.js";
 
 const SMP_VERSION = "0.1.0";
 
@@ -25,6 +26,8 @@ Usage:
   smp whoami [--provider <id>]     Zero-token auth check (alias: smp auth status)
   smp login [provider]             Launch provider login flow
   smp daemon [status|start|stop]   Manage the detached pump-daemon
+  smp image "<prompt>" [options]   Generate an image with Nano Banana (see: smp image --help)
+  smp image batch <file>           Generate many images, resumable and quota-aware
   smp mcp [options]                Start the Super Mega Pump MCP server
 
 Run options:
@@ -208,6 +211,10 @@ async function main(): Promise<number> {
       process.stdout.write("pump-daemon is not running.\n");
       return 1;
     }
+  }
+
+  if (cmd.kind === "image") {
+    return runImageCommand(cmd);
   }
 
   if (cmd.kind === "mcp") {

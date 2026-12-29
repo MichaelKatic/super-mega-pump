@@ -47,6 +47,7 @@ import type {
   JournalEvent,
   ModelCatalogEntry,
   OriginTool,
+  ModelRoutingInfo,
   ProviderId,
 } from "@pump/shared";
 import {
@@ -55,6 +56,12 @@ import {
   type AttachedImageDraft,
 } from "../store/useChatImageDraftsStore.js";
 import { collectChatImages } from "../lib/chatImages.js";
+import {
+  computePrependScrollDelta,
+  isPrependTransition,
+  shouldAutoScrollToBottom,
+  type ScrollAnchorCandidate,
+} from "../lib/timelineScroll.js";
 import { useImageViewerStore } from "../store/useImageViewerStore.js";
 import { useChatPrefsStore } from "../store/useChatPrefsStore.js";
 import type { MarkdownFormat } from "../lib/composerMarkdown.js";
@@ -71,8 +78,35 @@ import {
   DecisionPromptCard,
   extractDecisionPrompt,
 } from "./DecisionPromptCard.js";
+import { startPcmRecorder, type PcmRecorder } from "../lib/pcmRecorder.js";
+import { resolveImageSrc } from "../lib/imageSource.js";
+import {
+  collapseRepeats,
+  joinTranscript,
+  mergeOverlap,
+  SEGMENT_HARD_SECONDS,
+  SEGMENT_OVERLAP_SECONDS,
+  SEGMENT_SOFT_SECONDS,
+} from "../lib/dictationSegments.js";
+import { usePlaceholderPrefsStore } from "../store/usePlaceholderPrefsStore.js";
+import { noteScroll } from "../store/useNavHistoryStore.js";
+import { useNavRestore } from "../lib/useNavRestore.js";
+import {
+  createSpeechDetectorState,
+  scrambleLengthForPendingSeconds,
+  stepSpeechDetector,
+  type DictationPlaceholderState,
+  type SpeechDetectorSnapshot,
+} from "../lib/dictationFx.js";
+import {
+  blobToWav16k,
+  bytesToBase64,
+  encodeWav,
+  WHISPER_SAMPLE_RATE,
+} from "../lib/wav.js";
 import { MarkdownMessage } from "./MarkdownMessage.js";
 import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
+import { ModelSelectionRow } from "./ModelSelectionRow.js";
 import { useModalLayer } from "../hooks/useModalLayer.js";
 
 const EMPTY_EVENTS: JournalEvent[] = [];
@@ -248,6 +282,54 @@ const CollapsibleUserText: React.FC<{ text: string }> = memo(({ text: rawText })
   );
 });
 
+/** Full-size images by saved path, filled in while a selection covers them (see the copy handler). */
+const originalImageCache = new Map<string, string>();
+
+interface DictSegment {
+  /** Segment id in the message box. */
+  id: number;
+  /** First and (once closed) last sample of the audio this segment covers. */
+  start: number;
+  end: number | null;
+  /** Latest transcript text (overlap with the previous segment already removed). */
+  text: string;
+  /** The segment before this one in the same run of dictation. */
+  prevId: number | null;
+}
+
+interface DictationRun {
+  segs: DictSegment[];
+  /** Resolves when every queued clean-up pass has finished. */
+  refine: Promise<void>;
+}
+
+const MIC_MASK = `url("data:image/svg+xml;utf8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>',
+)}")`;
+
+/** Mic icon that jumps and color-blasts like a project icon while a chat is working. */
+const WorkingMicIcon: React.FC = () => (
+  <span className="smp-working-icon-jump relative inline-flex h-3.5 w-3.5 items-center justify-center">
+    <Mic className="h-3.5 w-3.5 text-slate-600" />
+    <span
+      aria-hidden
+      className="smp-working-icon-wipe pointer-events-none absolute inset-0"
+      style={{
+        WebkitMaskImage: MIC_MASK,
+        maskImage: MIC_MASK,
+        WebkitMaskSize: "contain",
+        maskSize: "contain",
+        WebkitMaskRepeat: "no-repeat",
+        maskRepeat: "no-repeat",
+        WebkitMaskPosition: "center",
+        maskPosition: "center",
+      }}
+    />
+  </span>
+);
+
+const COMPOSER_FOCUS_KEY = "smp:composer-focused";
+
 const MessageImagePreview: React.FC<{ img: MessageImageView; viewerId?: string }> = memo(({ img, viewerId }) => {
   const cached = img.savedPath ? imagePreviewCache.get(img.savedPath) : undefined;
   const [resolvedSrc, setResolvedSrc] = useState<string>(
@@ -308,8 +390,10 @@ const MessageImagePreview: React.FC<{ img: MessageImageView; viewerId?: string }
           src={resolvedSrc}
           alt={img.name}
           data-smp-message-image=""
+          data-smp-saved-path={img.savedPath ?? ""}
+          draggable={false}
           onError={() => setFailed(true)}
-          className="block max-h-48 max-w-[260px] object-contain"
+          className="block max-h-48 max-w-[260px] select-text object-contain"
         />
       ) : (
         <div className="px-2.5 py-1.5 font-mono text-[11px] text-cyan-200">
@@ -797,7 +881,49 @@ function formatDurationShort(ms: number): string {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
+/** Image files a Nano Banana tool call produced (smp_generate_image / smp_generate_images). */
+function generatedImageFiles(item: Extract<DisplayItem, { kind: "tool" }>): string[] {
+  if (!/smp_generate_images?$/.test(item.toolName) || !item.result || item.isError) return [];
+  try {
+    const start = item.result.indexOf("{");
+    if (start < 0) return [];
+    const parsed = JSON.parse(item.result.slice(start)) as {
+      file?: unknown;
+      status?: unknown;
+      results?: Array<{ file?: unknown; status?: unknown }>;
+    };
+    const entries = parsed.results ?? [parsed];
+    return entries
+      .filter((r) => (r.status === "ok" || r.status === "exists") && typeof r.file === "string")
+      .map((r) => r.file as string);
+  } catch {
+    return [];
+  }
+}
+
+/** Generated images always render in the chat; the tool card alone would only show a path. */
 const ToolCard: React.FC<{
+  item: Extract<DisplayItem, { kind: "tool" }>;
+}> = memo(({ item }) => {
+  const files = useMemo(() => generatedImageFiles(item), [item]);
+  return (
+    <>
+      <ToolCardInner item={item} />
+      {files.length > 0 && (
+        <div className="my-1 flex flex-wrap gap-2">
+          {files.map((file) => (
+            <MessageImagePreview
+              key={file}
+              img={{ name: file.split(/[\\/]/).pop() ?? "image", savedPath: file }}
+            />
+          ))}
+        </div>
+      )}
+    </>
+  );
+});
+
+const ToolCardInner: React.FC<{
   item: Extract<DisplayItem, { kind: "tool" }>;
 }> = memo(({ item }) => {
   const [open, setOpen] = useState(false);
@@ -1346,8 +1472,15 @@ const LiveAiActivityRow: React.FC<{
   label: string;
   model?: string | null;
   startedAt?: number;
-}> = memo(({ origin, provider, label, model, startedAt }) => {
+  candidates?: ProviderId[];
+  routing?: ModelRoutingInfo;
+}> = memo(({ origin, provider, label, model, startedAt, candidates, routing }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const plans = usePumpStore((st) => st.installedPlans);
+  const installedProviders = useMemo(
+    () => plans.filter((p) => p.installed).map((p) => p.provider),
+    [plans],
+  );
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -1358,6 +1491,19 @@ const LiveAiActivityRow: React.FC<{
     startedAt !== undefined
       ? formatDurationShort(Math.max(0, nowMs - startedAt))
       : "";
+
+  if (/^(Selecting the best tool|Equipping )/.test(label)) {
+    return (
+      <ModelSelectionRow
+        label={label}
+        model={model}
+        startedAt={startedAt ?? nowMs}
+        candidates={candidates ?? installedProviders}
+        routing={routing}
+        elapsed={elapsed}
+      />
+    );
+  }
 
   return (
     <div className="flex items-center gap-3 py-1">
@@ -1841,6 +1987,15 @@ export const SessionCanvas: React.FC = memo(() => {
     draft: string;
     images: typeof attachedImages;
   } | null>(null);
+  // Queued messages show as one line until expanded.
+  const [expandedQueuedIds, setExpandedQueuedIds] = useState<Set<string>>(() => new Set());
+  const toggleQueuedExpanded = (id: string) =>
+    setExpandedQueuedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const [editingQueuedItemId, setEditingQueuedItemId] = useState<string | null>(
     null,
   );
@@ -1859,30 +2014,38 @@ export const SessionCanvas: React.FC = memo(() => {
   );
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
   const composerRef = useRef<RichComposerHandle | null>(null);
-  // Dictation's interim slice lives inside the editor now; assigning null locks it in.
-  const interimRangeRef = useMemo(
-    () => ({
-      get current(): null {
-        return null;
-      },
-      set current(_value: null) {
-        composerRef.current?.lockDictation();
-      },
-    }),
-    [],
-  );
+  const [activeFormats, setActiveFormats] = useState<
+    Partial<Record<MarkdownFormat, boolean>>
+  >({});
   const recordingActiveRef = useRef(false);
-  const nativeSpeechUnsubRef = useRef<(() => void) | null>(null);
-  const recognitionRef = useRef<{
-    stop: () => void;
-    abort: () => void;
-  } | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const pcmRecorderRef = useRef<PcmRecorder | null>(null);
+  const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const speechDetectorRef = useRef<SpeechDetectorSnapshot>(
+    createSpeechDetectorState(),
+  );
+  const dictationPlaceholderRef = useRef<DictationPlaceholderState>("none");
+  // Speech that has not come back from transcription yet: the spinner keeps going until it has.
+  const liveBusyRef = useRef(false);
+  const pendingVoiceStartRef = useRef<number | null>(null);
+  const finalizingRef = useRef(false);
+  const voiceLevelRef = useRef(0);
+  // Dictation is split into segments (overlapping slices of the recording). Each is anchored in
+  // the message box; its transcript is kept up to date there and finally cleaned up by the AI.
+  const segmentRef = useRef<DictationRun>({ segs: [], refine: Promise.resolve() });
+  const dictationApiRef = useRef({ detach: () => {} });
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledSessionRef = useRef<string | null>(null);
-  const prependScrollHeightRef = useRef<number | null>(null);
+  const committedTimelineRef = useRef<{
+    sessionId: string | null;
+    headKeys: string[];
+    tailKey: string | null;
+  }>({ sessionId: null, headKeys: [], tailKey: null });
+  const pendingAnchorRef = useRef<{
+    anchors: ScrollAnchorCandidate[];
+    fallbackScrollHeight: number;
+  } | null>(null);
+  const lastScrollTopRef = useRef<number>(0);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   const activeProject = useMemo(
@@ -1916,7 +2079,7 @@ export const SessionCanvas: React.FC = memo(() => {
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_MESSAGES);
     setEditingTitle(false);
-    prependScrollHeightRef.current = null;
+    pendingAnchorRef.current = null;
   }, [activeSessionId]);
 
   const hiddenCount = Math.max(0, items.length - visibleCount);
@@ -1924,33 +2087,127 @@ export const SessionCanvas: React.FC = memo(() => {
     () => (hiddenCount > 0 ? items.slice(hiddenCount) : items),
     [items, hiddenCount],
   );
+  const visibleKeys = useMemo(
+    () => visibleItems.map((i) => i.key),
+    [visibleItems],
+  );
+
+  // Capture live DOM anchor positions RIGHT BEFORE React commits prepended older
+  // messages so any scrolling the user did during an async fetch is preserved,
+  // and tool-group key merges fall back cleanly to the next visible message.
+  const prevCommitted = committedTimelineRef.current;
+  if (
+    prevCommitted.sessionId === activeSessionId &&
+    timelineRef.current &&
+    isPrependTransition(prevCommitted.headKeys, visibleKeys)
+  ) {
+    const el = timelineRef.current;
+    const containerTop = el.getBoundingClientRect().top;
+    const nodes = el.querySelectorAll<HTMLElement>("[data-msg-key]");
+    const anchors: ScrollAnchorCandidate[] = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > containerTop) {
+        const key = node.dataset.msgKey;
+        if (key) {
+          anchors.push({ key, offsetTop: rect.top - containerTop });
+          if (anchors.length >= 3) break;
+        }
+      }
+    }
+    pendingAnchorRef.current = {
+      anchors,
+      fallbackScrollHeight: el.scrollHeight,
+    };
+  }
 
   // Keep the image viewer's "whole chat" list in sync with this conversation
   useEffect(() => {
     useImageViewerStore.getState().setChatImages(collectChatImages(items));
   }, [items]);
 
-  // Preserve viewport position when older messages are prepended above the user
+  // Synchronously preserve viewport anchor when older messages prepend above the
+  // user (before paint), and handle bottom-pinning only on session open or new
+  // tail messages (never on prepends).
   useLayoutEffect(() => {
     const el = timelineRef.current;
-    const prevHeight = prependScrollHeightRef.current;
-    if (!el || prevHeight === null) return;
-    const delta = el.scrollHeight - prevHeight;
-    if (delta > 0) {
-      el.scrollTop += delta;
+    const prev = committedTimelineRef.current;
+    const nextHeadKeys = visibleKeys.slice(0, 4);
+    const nextTailKey =
+      visibleKeys.length > 0 ? visibleKeys[visibleKeys.length - 1]! : null;
+    const pending = pendingAnchorRef.current;
+    pendingAnchorRef.current = null;
+
+    let handledPrepend = false;
+    if (el && pending && prev.sessionId === activeSessionId) {
+      const containerTop = el.getBoundingClientRect().top;
+      const escapeAttr = (value: string) =>
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(value)
+          : value.replace(/["\\]/g, "\\$&");
+      const measureOffsetTop = (key: string): number | null => {
+        const node = el.querySelector<HTMLElement>(
+          `[data-msg-key="${escapeAttr(key)}"]`,
+        );
+        if (!node) return null;
+        return node.getBoundingClientRect().top - containerTop;
+      };
+      const delta =
+        computePrependScrollDelta(pending.anchors, measureOffsetTop) ??
+        el.scrollHeight - pending.fallbackScrollHeight;
+      if (delta !== 0) {
+        el.scrollTop += delta;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      handledPrepend = true;
     }
-    prependScrollHeightRef.current = null;
-  }, [visibleItems.length]);
+
+    if (el && activeSessionId && visibleItems.length > 0) {
+      const isNewSession = lastScrolledSessionRef.current !== activeSessionId;
+      const distanceFromBottom =
+        el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (
+        shouldAutoScrollToBottom({
+          isNewSession,
+          wasPrepend: handledPrepend,
+          prevTailKey: prev.sessionId === activeSessionId ? prev.tailKey : null,
+          nextTailKey,
+          distanceFromBottom,
+        })
+      ) {
+        if (isNewSession) {
+          lastScrolledSessionRef.current = activeSessionId;
+        }
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+        if (isNewSession) {
+          requestAnimationFrame(() => {
+            if (
+              timelineRef.current &&
+              lastScrolledSessionRef.current === activeSessionId
+            ) {
+              timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
+              lastScrollTopRef.current = timelineRef.current.scrollTop;
+            }
+          });
+        }
+      }
+    }
+
+    committedTimelineRef.current = {
+      sessionId: activeSessionId,
+      headKeys: nextHeadKeys,
+      tailKey: nextTailKey,
+    };
+  }, [activeSessionId, visibleKeys, visibleItems.length]);
 
   const triggerLoadOlder = useCallback(() => {
-    const el = timelineRef.current;
     if (hiddenCount > 0) {
-      if (el) prependScrollHeightRef.current = el.scrollHeight;
       setVisibleCount((c) => c + 60);
       return;
     }
     if (activeSessionId && hasMoreBefore && !loadingOlder) {
-      if (el) prependScrollHeightRef.current = el.scrollHeight;
       setVisibleCount((c) => c + 120);
       void loadOlderEvents(activeSessionId, 120);
     }
@@ -1959,35 +2216,28 @@ export const SessionCanvas: React.FC = memo(() => {
   const handleTimelineScroll = useCallback(() => {
     const el = timelineRef.current;
     if (!el) return;
-    if (el.scrollTop < 180 && (hiddenCount > 0 || (hasMoreBefore && !loadingOlder))) {
+    const curTop = el.scrollTop;
+    const scrolledUp = curTop < lastScrollTopRef.current;
+    lastScrollTopRef.current = curTop;
+    if (activeSessionId) {
+      noteScroll(`chat:${activeSessionId}`, curTop, activeSession?.title ?? "Chat");
+    }
+    if (
+      scrolledUp &&
+      curTop < 180 &&
+      (hiddenCount > 0 || (hasMoreBefore && !loadingOlder))
+    ) {
       triggerLoadOlder();
     }
   }, [hasMoreBefore, hiddenCount, loadingOlder, triggerLoadOlder]);
 
-  // Always start at the bottom when opening a conversation (once its events load),
-  // and stay pinned to the bottom when new messages arrive if the user hasn't scrolled up.
-  useEffect(() => {
+  useNavRestore(activeSessionId ? `chat:${activeSessionId}` : null, (req) => {
     const el = timelineRef.current;
-    if (!el || !activeSessionId || items.length === 0) return;
-    const isNewSession = lastScrolledSessionRef.current !== activeSessionId;
-    if (isNewSession) {
-      lastScrolledSessionRef.current = activeSessionId;
-      requestAnimationFrame(() => {
-        if (timelineRef.current) {
-          timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
-        }
-      });
-      return;
+    if (el && req.scrollTop !== undefined) {
+      el.scrollTop = req.scrollTop;
+      lastScrollTopRef.current = req.scrollTop;
     }
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom < 140) {
-      requestAnimationFrame(() => {
-        if (timelineRef.current) {
-          timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
-        }
-      });
-    }
-  }, [activeSessionId, items.length]);
+  });
 
   const autoModelLabel = useMemo(() => {
     const rule = taskRules.find((r) => r.taskKey === "task:pump_routing" && r.enabled);
@@ -2022,17 +2272,152 @@ export const SessionCanvas: React.FC = memo(() => {
     }
   }, [setAttachedImages]);
 
+  // Keep extending a text selection while the mouse button is held, even when the pointer
+  // leaves the chat (over the sidebar, another panel or outside the window), by clamping the
+  // pointer into the chat and extending to the nearest text position.
+  const chatRootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    let dragging = false;
+    const caretAt = (x: number, y: number): { node: Node; offset: number } | null => {
+      const doc = document as Document & {
+        caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      };
+      const pos = doc.caretPositionFromPoint?.(x, y);
+      if (pos) return { node: pos.offsetNode, offset: pos.offset };
+      const range = doc.caretRangeFromPoint?.(x, y);
+      return range ? { node: range.startContainer, offset: range.startOffset } : null;
+    };
+    // The browser's own drag handling runs after our listener and snaps the selection back to
+    // where it last could reach, so the extension is re-applied every frame while the pointer
+    // is outside the chat.
+    let outsideAt: { x: number; y: number } | null = null;
+    let raf: number | null = null;
+    const applyOutside = () => {
+      raf = null;
+      const root = chatRootRef.current;
+      if (!dragging || !root || !outsideAt) return;
+      const sel = window.getSelection();
+      if (sel && sel.anchorNode && root.contains(sel.anchorNode)) {
+        const rect = root.getBoundingClientRect();
+        const x = Math.min(Math.max(outsideAt.x, rect.left + 2), rect.right - 2);
+        const y = Math.min(Math.max(outsideAt.y, rect.top + 2), rect.bottom - 2);
+        const caret = caretAt(x, y);
+        if (caret) sel.extend(caret.node, caret.offset);
+      }
+      raf = requestAnimationFrame(applyOutside);
+    };
+    const stop = () => {
+      dragging = false;
+      outsideAt = null;
+      if (raf !== null) cancelAnimationFrame(raf);
+      raf = null;
+    };
+    const onDown = (e: MouseEvent) => {
+      const root = chatRootRef.current;
+      dragging = e.button === 0 && !!root && root.contains(e.target as Node);
+      outsideAt = null;
+    };
+    const onMove = (e: MouseEvent) => {
+      const root = chatRootRef.current;
+      if (!dragging || !root) return;
+      if (!(e.buttons & 1)) {
+        stop();
+        return;
+      }
+      const rect = root.getBoundingClientRect();
+      const outside =
+        e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom;
+      if (!outside) {
+        outsideAt = null; // inside the chat the browser extends the selection itself
+        return;
+      }
+      outsideAt = { x: e.clientX, y: e.clientY };
+      if (raf === null) raf = requestAnimationFrame(applyOutside);
+    };
+    document.addEventListener("mousedown", onDown, true);
+    window.addEventListener("mouseup", stop, true);
+    window.addEventListener("mousemove", onMove, true);
+    return () => {
+      stop();
+      document.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("mouseup", stop, true);
+      window.removeEventListener("mousemove", onMove, true);
+    };
+  }, []);
+
+  // Remember whether the message box had focus so a restart/reload can put it back.
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      const inComposer = Boolean(
+        (e.target as HTMLElement | null)?.closest?.(".smp-composer-editor"),
+      );
+      try {
+        localStorage.setItem(COMPOSER_FOCUS_KEY, inComposer ? "1" : "0");
+      } catch {
+        // storage unavailable
+      }
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
+
+  const restoredComposerFocusRef = useRef(false);
+  useEffect(() => {
+    if (restoredComposerFocusRef.current || !activeSessionId) return;
+    restoredComposerFocusRef.current = true;
+    let wasFocused = false;
+    try {
+      wasFocused = localStorage.getItem(COMPOSER_FOCUS_KEY) === "1";
+    } catch {
+      // storage unavailable
+    }
+    if (!wasFocused) return;
+    const focusComposer = () => {
+      if (!composerRef.current?.dom()?.contains(document.activeElement)) {
+        composerRef.current?.focus();
+      }
+    };
+    const t1 = setTimeout(focusComposer, 350);
+    const t2 = setTimeout(focusComposer, 1500); // after the startup splash / late layout
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [activeSessionId]);
+
   // Copying a selection that includes message image attachments stashes those
   // images on the clipboard so pasting into the composer restores them too.
   useEffect(() => {
+    const selectedMessageImages = (sel: Selection) =>
+      Array.from(
+        document.querySelectorAll<HTMLImageElement>("img[data-smp-message-image]"),
+      ).filter((img) => sel.containsNode(img, true));
+
+    // Chat previews are often thumbnails. Load the saved originals as soon as they are
+    // selected so the (synchronous) copy event can put the full-size image on the clipboard.
+    const onSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      for (const img of selectedMessageImages(sel)) {
+        const savedPath = img.dataset.smpSavedPath;
+        if (!savedPath || originalImageCache.has(savedPath)) continue;
+        void resolveImageSrc({ path: savedPath }).then((url) => {
+          if (url) originalImageCache.set(savedPath, url);
+        });
+      }
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+
     const onCopy = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && /^(INPUT|TEXTAREA)$/.test(target.tagName)) return;
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-      const imgs = Array.from(
-        document.querySelectorAll<HTMLImageElement>("img[data-smp-message-image]"),
-      ).filter((img) => sel.containsNode(img, true) && img.src.startsWith("data:"));
+      const imgs = selectedMessageImages(sel).filter((img) => {
+        const original = originalImageCache.get(img.dataset.smpSavedPath ?? "");
+        return Boolean(original) || img.src.startsWith("data:");
+      });
       if (imgs.length === 0 || !e.clipboardData) return;
       const wrapper = document.createElement("div");
       wrapper.appendChild(sel.getRangeAt(0).cloneContents());
@@ -2040,12 +2425,18 @@ export const SessionCanvas: React.FC = memo(() => {
       e.clipboardData.setData("text/html", wrapper.innerHTML);
       e.clipboardData.setData(
         "application/x-smp-images",
-        JSON.stringify(imgs.map((img) => ({ name: img.alt || "image", dataUrl: img.src }))),
+        JSON.stringify(imgs.map((img) => ({
+          name: img.alt || "image",
+          dataUrl: originalImageCache.get(img.dataset.smpSavedPath ?? "") ?? img.src,
+        }))),
       );
       e.preventDefault();
     };
     document.addEventListener("copy", onCopy);
-    return () => document.removeEventListener("copy", onCopy);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("copy", onCopy);
+    };
   }, []);
 
   const handlePaste = useCallback(
@@ -2186,7 +2577,8 @@ export const SessionCanvas: React.FC = memo(() => {
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const typed = draft.trim();
+    // A typing animation may still be running; `draft` only catches up when it ends.
+    const typed = (composerRef.current?.flushDictation() ?? draft).trim();
     const text = typed ? `${encodeQuotes(pendingQuotes)}${typed}` : "";
 
     // If editing a queued follow-up message, save it back into its queue slot
@@ -2302,41 +2694,118 @@ export const SessionCanvas: React.FC = memo(() => {
     });
   };
 
-  // Insert dictated text at the caret, preserving any edits the user makes while
-  // still recording. Interim results replace the previous interim slice.
-  const insertDictatedText = useCallback(
-    (rawText: string, mode: "final" | "interim") => {
-      composerRef.current?.dictate(rawText.trim(), mode === "final");
+  const setDictationPlaceholder = useCallback(
+    (next: DictationPlaceholderState, length?: number, amp?: number) => {
+      dictationPlaceholderRef.current = next;
+      // Always forward: the composer dedupes, and it forgets the placeholder when the
+      // user clicks or types mid-recording, so re-asserting it brings it back.
+      composerRef.current?.dictationPlaceholder(next, length, amp);
     },
     [],
   );
+
+  /**
+   * Spinning characters while anyone is talking or any speech is still being transcribed
+   * (longer the more audio is waiting); the static dots only once everything is transcribed.
+   */
+  const refreshDictationPlaceholder = () => {
+    if (!recordingActiveRef.current && !finalizingRef.current) return;
+    const det = speechDetectorRef.current;
+    const pendingStart = pendingVoiceStartRef.current;
+    if (det.state === "idle" && pendingStart === null) return;
+    const speakingNow = det.state === "speaking";
+    const working =
+      speakingNow || liveBusyRef.current || pendingStart !== null || finalizingRef.current;
+    if (!working) {
+      setDictationPlaceholder("paused");
+      return;
+    }
+    const voiceEnd = speakingNow ? performance.now() : (det.lastVoiceMs ?? performance.now());
+    const pendingSeconds =
+      pendingStart === null ? 0 : Math.max(0, voiceEnd - pendingStart) / 1000;
+    setDictationPlaceholder(
+      "speaking",
+      scrambleLengthForPendingSeconds(pendingSeconds),
+      voiceLevelRef.current,
+    );
+  };
 
   // Stop any active speech recognition / recorder on unmount
   useEffect(() => {
     return () => {
       recordingActiveRef.current = false;
-      nativeSpeechUnsubRef.current?.();
-      nativeSpeechUnsubRef.current = null;
-      const desktop = (
-        window as unknown as {
-          pumpDesktop?: { stopNativeSpeech?: () => Promise<{ ok: boolean }> };
-        }
-      ).pumpDesktop;
-      void desktop?.stopNativeSpeech?.().catch(() => {});
-      try {
-        recognitionRef.current?.abort();
-      } catch {
-        // ignore
-      }
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-        try {
-          mediaRecorderRef.current.stop();
-        } catch {
-          // ignore
-        }
-      }
+      stopLivePreview();
+      pcmRecorderRef.current?.stop();
+      pcmRecorderRef.current = null;
+      setDictationPlaceholder("none");
     };
   }, []);
+
+  /** Show live progress of the one-time speech model download in the hint. */
+  // Messages are transient: dismiss after a while unless a download is being tracked.
+  useEffect(() => {
+    if (!audioHint || audioHint.startsWith("Downloading")) return;
+    const t = setTimeout(() => setAudioHint(null), 8000);
+    return () => clearTimeout(t);
+  }, [audioHint]);
+
+  const watchWhisperDownload = () => {
+    const transport = usePumpStore.getState().transport;
+    if (!transport) return;
+    const tick = async () => {
+      try {
+        const st = await transport.call("dictation.getStatus", {});
+        if (st.download.state === "downloading") {
+          setAudioHint(
+            `Downloading speech model (one-time): ${st.download.item ?? ""} ${st.download.percent ?? 0}%`,
+          );
+          setTimeout(() => void tick(), 1000);
+        } else if (st.download.state === "error") {
+          setAudioHint(`Speech model download failed: ${st.download.error ?? "unknown error"}`);
+        } else {
+          setAudioHint("Speech model ready. Click the mic and speak.");
+        }
+      } catch {
+        setAudioHint(null);
+      }
+    };
+    setAudioHint("Downloading speech model (one-time)…");
+    void tick();
+  };
+
+  const buildDictationContext = () => {
+    const lastAssistant = [...items].reverse().find((it) => it.kind === "assistant");
+    return [
+      lastAssistant && "text" in lastAssistant ? lastAssistant.text.slice(-1500) : "",
+      draft.slice(-400),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  };
+
+  /** Runs a clip through the full model + AI clean-up, with a timeout. */
+  const transcribeClip = async (samples: Float32Array) => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      transcribeAudio(
+        bytesToBase64(encodeWav(samples, WHISPER_SAMPLE_RATE)),
+        "audio/wav",
+        buildDictationContext(),
+      ),
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("Transcription timed out after 90s.")), 90_000);
+      }),
+    ]).finally(() => {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    });
+  };
+
+  /** Shows why a clip produced no text. */
+  const explainEmpty = (res: { downloading?: boolean; warning?: string }) => {
+    if (res.downloading) watchWhisperDownload();
+    else if (res.warning) setAudioHint(res.warning);
+    else setAudioHint("No speech detected in recording.");
+  };
 
   const transcribeBlob = async (blob: Blob) => {
     if (blob.size < 256) {
@@ -2346,31 +2815,21 @@ export const SessionCanvas: React.FC = memo(() => {
     setTranscribing(true);
     setAudioHint(null);
     try {
-      const arrayBuf = await blob.arrayBuffer();
-      const bytes = new Uint8Array(arrayBuf);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i++) {
-        binary += String.fromCharCode(bytes[i]!);
-      }
-      const base64 = btoa(binary);
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const wav = await blobToWav16k(blob);
       const res = await Promise.race([
-        transcribeAudio(base64, blob.type || "audio/webm"),
-        new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(
-            () => reject(new Error("Transcription timed out after 30s.")),
-            30_000,
-          );
-        }),
-      ]).finally(() => {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-      });
+        transcribeAudio(bytesToBase64(wav), "audio/wav", buildDictationContext()),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Transcription timed out after 90s.")), 90_000),
+        ),
+      ]);
       if (res.text) {
-        insertDictatedText(res.text, "final");
-      } else if (res.warning) {
-        setAudioHint(res.warning);
+        const composer = composerRef.current;
+        const id = composer?.createSegment(null) ?? -1;
+        composer?.setSegmentText(id, res.text);
+        composer?.lockSegment(id);
+        if (res.cleanupNote) setAudioHint(res.cleanupNote);
       } else {
-        setAudioHint("No speech detected in recording.");
+        explainEmpty(res);
       }
     } catch (err: unknown) {
       setAudioHint(
@@ -2383,35 +2842,179 @@ export const SessionCanvas: React.FC = memo(() => {
     }
   };
 
-  const startMediaRecorderFallback = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      audioChunksRef.current = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
-      };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (mediaRecorderRef.current === recorder) {
-          mediaRecorderRef.current = null;
+  const LIVE_POLL_MS = 80;
+  const LIVE_MIN_SECONDS = 0.5;
+  /** Don't start another update until this much new audio has arrived. */
+  const LIVE_MIN_NEW_SECONDS = 0.25;
+
+  const openSegment = (prev: DictSegment | null, start: number): DictSegment | null => {
+    const id = composerRef.current?.createSegment(prev ? prev.id : null) ?? -1;
+    if (id < 0) return null;
+    const seg: DictSegment = { id, start, end: null, text: "", prevId: prev ? prev.id : null };
+    segmentRef.current.segs.push(seg);
+    return seg;
+  };
+
+  const prevSegmentText = (seg: DictSegment): string =>
+    segmentRef.current.segs.find((s) => s.id === seg.prevId)?.text ?? "";
+
+  /**
+   * A closed segment is re-transcribed with the full model and the AI clean-up (which uses the
+   * conversation as context), one at a time in the background. The result is merged into the
+   * message box (keeping any edits the user made meanwhile), then the segment's gradient
+   * wipes to the normal text color.
+   */
+  const refineSegment = (seg: DictSegment, samples: Float32Array) => {
+    const run = segmentRef.current;
+    run.refine = run.refine.then(async () => {
+      try {
+        if (samples.length >= WHISPER_SAMPLE_RATE * 0.4) {
+          const res = await transcribeClip(samples);
+          if (res.text) {
+            seg.text = collapseRepeats(mergeOverlap(prevSegmentText(seg), res.text));
+          } else if (!res.downloading && !res.warning) {
+            seg.text = ""; // the live preview was noise
+          }
+          composerRef.current?.setSegmentText(seg.id, seg.text);
         }
-        const blob = new Blob(audioChunksRef.current, {
-          type: recorder.mimeType || "audio/webm",
+      } catch {
+        // Keep the live wording when the clean-up pass fails.
+      } finally {
+        composerRef.current?.lockSegment(seg.id);
+      }
+    });
+  };
+
+  const closeSegment = (recorder: PcmRecorder, seg: DictSegment, endSample: number) => {
+    seg.end = endSample;
+    refineSegment(seg, recorder.slice(seg.start, endSample));
+  };
+
+  const openSegmentOf = (): DictSegment | undefined => {
+    const segs = segmentRef.current.segs;
+    for (let i = segs.length - 1; i >= 0; i--) if (segs[i]!.end === null) return segs[i];
+    return undefined;
+  };
+
+  // The user moved the caret away from the dictated text. Audio up to this moment finishes
+  // where it was; audio after it starts a new stream of text at the new caret.
+  dictationApiRef.current.detach = () => {
+    const recorder = pcmRecorderRef.current;
+    if (!recordingActiveRef.current || !recorder) return;
+    const total = recorder.sampleCount();
+    const open = openSegmentOf();
+    if (open) closeSegment(recorder, open, total);
+    openSegment(null, total);
+    recorder.release(total);
+  };
+
+  const startLivePreview = (recorder: PcmRecorder) => {
+    let busy = false;
+    let lastTotal = 0;
+    // Updates run back to back: the next one starts the moment the last finished (and there is
+    // fresh audio), instead of waiting for a fixed timer, so latency is just transcription time.
+    const schedule = (ms: number) => {
+      if (recordingActiveRef.current) liveTimerRef.current = setTimeout(tick, ms);
+    };
+    const tick = () => {
+      if (!recordingActiveRef.current) return;
+      const seg = openSegmentOf();
+      if (busy || !seg) return schedule(LIVE_POLL_MS);
+      const total = recorder.sampleCount();
+      const segSamples = total - seg.start;
+      if (
+        segSamples < WHISPER_SAMPLE_RATE * LIVE_MIN_SECONDS ||
+        total - lastTotal < WHISPER_SAMPLE_RATE * LIVE_MIN_NEW_SECONDS
+      ) {
+        return schedule(LIVE_POLL_MS);
+      }
+      lastTotal = total;
+      // Only the open segment is re-transcribed, so cost stays flat however long the take is.
+      // It closes at a pause once it is long enough, or regardless when it gets too long.
+      const speaking = speechDetectorRef.current.state === "speaking";
+      const closing =
+        segSamples >= WHISPER_SAMPLE_RATE * SEGMENT_HARD_SECONDS ||
+        (segSamples >= WHISPER_SAMPLE_RATE * SEGMENT_SOFT_SECONDS && !speaking);
+      const samples = recorder.slice(seg.start, total);
+      busy = true;
+      liveBusyRef.current = true;
+      const snapshotAt = performance.now();
+      refreshDictationPlaceholder();
+      void transcribeAudio(
+        bytesToBase64(encodeWav(samples, WHISPER_SAMPLE_RATE)),
+        "audio/wav",
+        buildDictationContext(),
+        true,
+      )
+        .then((res) => {
+          // A closed segment's text now comes from its clean-up pass; ignore late live replies.
+          if (!res.text || seg.end !== null) return;
+          seg.text = collapseRepeats(mergeOverlap(prevSegmentText(seg), res.text));
+          composerRef.current?.setSegmentText(seg.id, seg.text);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (closing && recordingActiveRef.current && seg.end === null) {
+            // The next segment re-hears a little of the end of this one so words on the
+            // boundary are not cut in half; the overlap is removed when they are joined.
+            const nextStart = Math.max(seg.start + 1, total - WHISPER_SAMPLE_RATE * SEGMENT_OVERLAP_SECONDS);
+            closeSegment(recorder, seg, total);
+            openSegment(seg, nextStart);
+            recorder.release(nextStart);
+          }
+          busy = false;
+          liveBusyRef.current = false;
+          // Audio up to the snapshot is transcribed; anything spoken after it is still pending.
+          const det = speechDetectorRef.current;
+          const voiceAfter = det.state === "speaking" || (det.lastVoiceMs ?? 0) > snapshotAt;
+          pendingVoiceStartRef.current = voiceAfter ? snapshotAt : null;
+          refreshDictationPlaceholder();
+          schedule(0);
         });
-        if (blob.size < 256) {
-          setAudioHint("No audio recorded (stopped too quickly).");
-          return;
-        }
-        void transcribeBlob(blob);
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start();
+    };
+    schedule(LIVE_POLL_MS);
+  };
+
+  const stopLivePreview = () => {
+    if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
+    liveTimerRef.current = null;
+  };
+
+  const startRecording = async () => {
+    try {
+      speechDetectorRef.current = createSpeechDetectorState();
+      segmentRef.current = { segs: [], refine: segmentRef.current.refine };
+      liveBusyRef.current = false;
+      pendingVoiceStartRef.current = null;
+      finalizingRef.current = false;
+      composerRef.current?.beginDictation();
+      setDictationPlaceholder("none");
+      const recorder = await startPcmRecorder({
+        onLevel: (rms) => {
+          if (!recordingActiveRef.current) return;
+          const next = stepSpeechDetector(
+            speechDetectorRef.current,
+            rms,
+            performance.now(),
+          );
+          speechDetectorRef.current = next;
+          voiceLevelRef.current = voiceLevelRef.current * 0.7 + Math.min(1, rms * 14) * 0.3;
+          if (next.state === "speaking" && pendingVoiceStartRef.current === null) {
+            pendingVoiceStartRef.current = performance.now();
+          }
+          refreshDictationPlaceholder();
+        },
+      });
+      pcmRecorderRef.current = recorder;
       recordingActiveRef.current = true;
+      openSegment(null, 0); // anchored at the caret
       setRecording(true);
+      startLivePreview(recorder);
     } catch (err: unknown) {
       recordingActiveRef.current = false;
       setRecording(false);
+      setDictationPlaceholder("none");
+      composerRef.current?.endDictation();
       setAudioHint(
         err instanceof Error
           ? `Microphone error: ${err.message}`
@@ -2420,191 +3023,61 @@ export const SessionCanvas: React.FC = memo(() => {
     }
   };
 
-  const toggleRecording = async () => {
-    const desktop = (
-      window as unknown as {
-        pumpDesktop?: {
-          startNativeSpeech?: () => Promise<{ ok: boolean; error?: string }>;
-          stopNativeSpeech?: () => Promise<{ ok: boolean }>;
-          onNativeSpeechEvent?: (
-            cb: (ev: {
-              type: "ready" | "interim" | "final" | "stopped" | "error";
-              text?: string;
-              message?: string;
-            }) => void,
-          ) => () => void;
-        };
-      }
-    ).pumpDesktop;
+  const finishRecording = () => {
+    stopLivePreview();
+    const recorder = pcmRecorderRef.current;
+    pcmRecorderRef.current = null;
+    if (!recorder) {
+      setDictationPlaceholder("none");
+      composerRef.current?.endDictation();
+      return;
+    }
+    recorder.stop();
+    voiceLevelRef.current = 0.5; // keep the animation lively while the last audio is transcribed
+    const run = segmentRef.current;
+    const open = openSegmentOf();
+    if (open) closeSegment(recorder, open, recorder.sampleCount());
+    // Keep spinning until the clean-up passes (this segment and any still queued) are done.
+    finalizingRef.current = true;
+    {
+      const det = speechDetectorRef.current;
+      const start = pendingVoiceStartRef.current;
+      const seconds =
+        start === null ? 0 : Math.max(0, (det.lastVoiceMs ?? performance.now()) - start) / 1000;
+      setDictationPlaceholder("speaking", scrambleLengthForPendingSeconds(seconds));
+    }
+    setTranscribing(true);
+    setAudioHint(null);
+    void run.refine
+      .catch(() => {})
+      .finally(() => {
+        finalizingRef.current = false;
+        pendingVoiceStartRef.current = null;
+        setDictationPlaceholder("none");
+        composerRef.current?.endDictation();
+        setTranscribing(false);
+      });
+  };
 
+  const toggleRecording = async () => {
     if (recording) {
       recordingActiveRef.current = false;
-      interimRangeRef.current = null;
       setRecording(false);
-      nativeSpeechUnsubRef.current?.();
-      nativeSpeechUnsubRef.current = null;
-      void desktop?.stopNativeSpeech?.().catch(() => {});
-      if (recognitionRef.current) {
-        const rec = recognitionRef.current;
-        recognitionRef.current = null;
-        try {
-          rec.stop();
-        } catch {
-          // ignore
-        }
-      }
-      if (mediaRecorderRef.current) {
-        const rec = mediaRecorderRef.current;
-        if (rec.state !== "inactive") {
-          try {
-            rec.stop();
-          } catch {
-            // ignore if already stopped
-          }
-        }
-      }
+      finishRecording();
       return;
     }
 
     setAudioHint(null);
-    interimRangeRef.current = null;
 
-    // 1. Prefer native offline Windows speech recognition in Electron main process
-    // (100% offline, zero API key, live cursor streaming while allowing concurrent edits)
-    if (desktop?.startNativeSpeech && desktop?.onNativeSpeechEvent) {
-      nativeSpeechUnsubRef.current?.();
-      nativeSpeechUnsubRef.current = desktop.onNativeSpeechEvent((ev) => {
-        if (ev.type === "interim" && ev.text) {
-          insertDictatedText(ev.text, "interim");
-        } else if (ev.type === "final" && ev.text) {
-          insertDictatedText(ev.text, "final");
-        } else if (ev.type === "error") {
-          recordingActiveRef.current = false;
-          setRecording(false);
-          interimRangeRef.current = null;
-          setAudioHint(ev.message ?? "Native speech recognition failed.");
-        } else if (ev.type === "stopped") {
-          recordingActiveRef.current = false;
-          setRecording(false);
-          interimRangeRef.current = null;
-        }
-      });
-      const res = await desktop.startNativeSpeech();
-      if (res.ok) {
-        recordingActiveRef.current = true;
-        setRecording(true);
-        composerRef.current?.focus();
-        return;
-      }
-      nativeSpeechUnsubRef.current?.();
-      nativeSpeechUnsubRef.current = null;
-    }
-
-    // Prefer live browser SpeechRecognition so words stream directly into the cursor
-    // while allowing full concurrent editing in the textarea.
-    type SpeechRecognitionCtor = new () => {
-      continuous: boolean;
-      interimResults: boolean;
-      lang: string;
-      onresult: ((ev: {
-        resultIndex: number;
-        results: ArrayLike<{
-          isFinal: boolean;
-          0: { transcript: string };
-        }>;
-      }) => void) | null;
-      onerror: ((ev: { error: string }) => void) | null;
-      onend: (() => void) | null;
-      start: () => void;
-      stop: () => void;
-      abort: () => void;
-    };
-
-    const win = window as unknown as {
-      SpeechRecognition?: SpeechRecognitionCtor;
-      webkitSpeechRecognition?: SpeechRecognitionCtor;
-    };
-    const SpeechRec = win.SpeechRecognition ?? win.webkitSpeechRecognition;
-
-    if (SpeechRec) {
-      try {
-        const rec = new SpeechRec();
-        rec.continuous = true;
-        rec.interimResults = true;
-        rec.lang = navigator.language || "en-US";
-
-        rec.onresult = (ev) => {
-          let finalChunk = "";
-          let interimChunk = "";
-          for (let i = ev.resultIndex; i < ev.results.length; i++) {
-            const res = ev.results[i];
-            if (!res) continue;
-            const text = res[0]?.transcript ?? "";
-            if (res.isFinal) finalChunk += text;
-            else interimChunk += text;
-          }
-          if (finalChunk.trim()) {
-            insertDictatedText(finalChunk, "final");
-          }
-          if (interimChunk.trim()) {
-            insertDictatedText(interimChunk, "interim");
-          } else if (finalChunk.trim()) {
-            interimRangeRef.current = null;
-          }
-        };
-
-        rec.onerror = (ev) => {
-          if (ev.error === "no-speech" || ev.error === "aborted") return;
-          // If live Web Speech service is unavailable (e.g. offline/network), fall back to MediaRecorder
-          if (ev.error === "network" || ev.error === "service-not-allowed") {
-            recognitionRef.current = null;
-            interimRangeRef.current = null;
-            try {
-              rec.abort();
-            } catch {
-              // ignore
-            }
-            void startMediaRecorderFallback();
-            return;
-          }
-          recordingActiveRef.current = false;
-          recognitionRef.current = null;
-          interimRangeRef.current = null;
-          setRecording(false);
-          setAudioHint(`Speech recognition error: ${ev.error}`);
-        };
-
-        rec.onend = () => {
-          // Keep listening seamlessly across natural pauses until the user clicks Stop
-          if (recordingActiveRef.current && recognitionRef.current === rec) {
-            interimRangeRef.current = null;
-            try {
-              rec.start();
-            } catch {
-              recordingActiveRef.current = false;
-              recognitionRef.current = null;
-              setRecording(false);
-            }
-          }
-        };
-
-        recognitionRef.current = rec;
-        recordingActiveRef.current = true;
-        setRecording(true);
-        rec.start();
-        composerRef.current?.focus();
-        return;
-      } catch {
-        recognitionRef.current = null;
-        recordingActiveRef.current = false;
-      }
-    }
-
-    await startMediaRecorderFallback();
+    // Record locally; the daemon transcribes with free local Whisper (live preview + final).
+    await startRecording();
   };
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#090b10]">
+    <div
+      ref={chatRootRef}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#090b10]"
+    >
       {/* Conversation Title Header */}
       <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-[#0d1117]/80 px-4 py-2">
         <div className="min-w-0 flex-1">
@@ -2702,6 +3175,7 @@ export const SessionCanvas: React.FC = memo(() => {
       <div
         ref={timelineRef}
         onScroll={handleTimelineScroll}
+        style={{ overflowAnchor: "none" }}
         className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5"
       >
         {!activeProject && (
@@ -2733,24 +3207,24 @@ export const SessionCanvas: React.FC = memo(() => {
           </div>
         )}
 
-        {loadingOlder && (
-          <div className="flex items-center justify-center gap-2 pb-1 text-[11px] text-slate-400">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
-            <span>Loading older messages…</span>
-          </div>
-        )}
-
-        {!loadingOlder && (hiddenCount > 0 || hasMoreBefore) && (
-          <div className="flex items-center justify-center gap-2 pb-1">
-            <button
-              type="button"
-              onClick={triggerLoadOlder}
-              className="rounded-md border border-slate-700/80 bg-[#0d1117] px-3 py-1 text-[11px] font-medium text-cyan-300 transition hover:border-cyan-500/60 hover:bg-slate-800/80"
-            >
-              {hiddenCount > 0
-                ? `Load older messages (${hiddenCount}${hasMoreBefore ? "+" : ""} hidden)`
-                : "Load older messages"}
-            </button>
+        {(loadingOlder || hiddenCount > 0 || hasMoreBefore) && (
+          <div className="flex h-8 items-center justify-center gap-2 text-[11px] text-slate-400">
+            {loadingOlder ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                <span>Loading older messages…</span>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={triggerLoadOlder}
+                className="rounded-md border border-slate-700/80 bg-[#0d1117] px-3 py-1 text-[11px] font-medium text-cyan-300 transition hover:border-cyan-500/60 hover:bg-slate-800/80"
+              >
+                {hiddenCount > 0
+                  ? `Load older messages (${hiddenCount}${hasMoreBefore ? "+" : ""} hidden)`
+                  : "Load older messages"}
+              </button>
+            )}
           </div>
         )}
 
@@ -2763,68 +3237,69 @@ export const SessionCanvas: React.FC = memo(() => {
             }
           }
           return visibleItems.map((item, idx) => (
-            <MessageItemRow
-              key={item.key}
-              item={item}
-              isLastItem={idx === visibleItems.length - 1}
-              isLatestUserMessage={idx === latestUserIdx}
-              sessionRunning={activeSession?.status === "running"}
-              sessionOrigin={activeSession?.originTool}
-              sessionProvider={activeSession?.provider}
-              respondInput={respondInput}
-              onQuickReply={(replyText) => {
-                void sendPrompt(
-                  replyText,
-                  permissionMode,
-                  selectedModelId === "auto" ? undefined : selectedModelId,
-                );
-                requestAnimationFrame(() => {
-                  endRef.current?.scrollIntoView({ behavior: "smooth" });
-                });
-              }}
-              onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
-              onQuoteReply={handleQuoteReply}
-              onRequestRewind={
-                activeSessionId
-                  ? (seq, role, text) => {
-                      setRewindRevertFiles(true);
-                      setRewindTarget({ seq, role, text });
-                    }
-                  : undefined
-              }
-              onEditUserMessage={
-                activeSessionId
-                  ? (seq, text) => {
-                      // Editing the latest message while the AI is still working on it
-                      // cancels that run: the edit replaces it anyway.
-                      const latestUser = [...items]
-                        .reverse()
-                        .find((it) => it.kind === "user");
-                      if (
-                        latestUser?.kind === "user" &&
-                        latestUser.seq === seq &&
-                        (activeSession?.status === "running" ||
-                          activeSession?.status === "waiting_input")
-                      ) {
-                        void abortSession(activeSessionId);
+            <div key={item.key} data-msg-key={item.key}>
+              <MessageItemRow
+                item={item}
+                isLastItem={idx === visibleItems.length - 1}
+                isLatestUserMessage={idx === latestUserIdx}
+                sessionRunning={activeSession?.status === "running"}
+                sessionOrigin={activeSession?.originTool}
+                sessionProvider={activeSession?.provider}
+                respondInput={respondInput}
+                onQuickReply={(replyText) => {
+                  void sendPrompt(
+                    replyText,
+                    permissionMode,
+                    selectedModelId === "auto" ? undefined : selectedModelId,
+                  );
+                  requestAnimationFrame(() => {
+                    endRef.current?.scrollIntoView({ behavior: "smooth" });
+                  });
+                }}
+                onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
+                onQuoteReply={handleQuoteReply}
+                onRequestRewind={
+                  activeSessionId
+                    ? (seq, role, text) => {
+                        setRewindRevertFiles(true);
+                        setRewindTarget({ seq, role, text });
                       }
-                      setEditingQueuedItemId(null);
-                      if (editingMessageSeq === null) {
-                        stashedComposerRef.current = {
-                          draft,
-                          images: attachedImages,
-                        };
+                    : undefined
+                }
+                onEditUserMessage={
+                  activeSessionId
+                    ? (seq, text) => {
+                        // Editing the latest message while the AI is still working on it
+                        // cancels that run: the edit replaces it anyway.
+                        const latestUser = [...items]
+                          .reverse()
+                          .find((it) => it.kind === "user");
+                        if (
+                          latestUser?.kind === "user" &&
+                          latestUser.seq === seq &&
+                          (activeSession?.status === "running" ||
+                            activeSession?.status === "waiting_input")
+                        ) {
+                          void abortSession(activeSessionId);
+                        }
+                        setEditingQueuedItemId(null);
+                        if (editingMessageSeq === null) {
+                          stashedComposerRef.current = {
+                            draft,
+                            images: attachedImages,
+                          };
+                        }
+                        setEditingMessageSeq(seq);
+                        setAttachedImages([]);
+                        loadDraftWithQuotes(text);
+                        requestAnimationFrame(() => {
+                          composerRef.current?.moveCaretToEnd();
+                        });
                       }
-                      setEditingMessageSeq(seq);
-                      setAttachedImages([]);
-                      loadDraftWithQuotes(text);
-                      requestAnimationFrame(() => {
-                        composerRef.current?.moveCaretToEnd();
-                      });
-                    }
-                  : undefined
-              }
-            />
+                    : undefined
+                }
+              />
+            </div>
           ));
         })()}
         {activeSession?.status === "running" &&
@@ -2835,6 +3310,8 @@ export const SessionCanvas: React.FC = memo(() => {
               label={liveActivity?.label ?? "Thinking..."}
               model={liveActivity?.model}
               startedAt={liveActivity?.startedAt ?? activeSession.updatedAt}
+              candidates={liveActivity?.candidates}
+              routing={liveActivity?.routing}
             />
           )}
         <div ref={endRef} />
@@ -2878,6 +3355,10 @@ export const SessionCanvas: React.FC = memo(() => {
               </div>
               {queuedItems.map((qItem, qIdx) => {
                 const isBeingEdited = editingQueuedItemId === qItem.id;
+                const expanded = isBeingEdited || expandedQueuedIds.has(qItem.id);
+                const attachmentCount = qItem.images?.length ?? 0;
+                const bodyText = qItem.text ? parseQuotes(qItem.text).body || "(quoted reply)" : "";
+                const firstLine = bodyText.split(/\r?\n/).find((l) => l.trim()) ?? "";
                 return (
                   <div
                     key={qItem.id}
@@ -2891,6 +3372,17 @@ export const SessionCanvas: React.FC = memo(() => {
                       <span className="mt-0.5 shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
                         #{qIdx + 1}
                       </span>
+                      {!expanded ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          {attachmentCount > 0 && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-200">
+                              <Paperclip className="h-2.5 w-2.5" />
+                              {attachmentCount} attachment{attachmentCount === 1 ? "" : "s"}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 truncate">{firstLine}</span>
+                        </div>
+                      ) : (
                       <div className="min-w-0 flex-1 space-y-1.5">
                         {qItem.images && qItem.images.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -2933,8 +3425,23 @@ export const SessionCanvas: React.FC = memo(() => {
                           </span>
                         )}
                       </div>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleQueuedExpanded(qItem.id)}
+                        disabled={isBeingEdited}
+                        title={expanded ? "Collapse" : "Expand to see the whole message"}
+                        aria-expanded={expanded}
+                        className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-40"
+                      >
+                        {expanded ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -3101,6 +3608,8 @@ export const SessionCanvas: React.FC = memo(() => {
             )}
             <RichComposer
               ref={composerRef}
+              onDictationDetach={() => dictationApiRef.current.detach()}
+              onActiveFormatsChange={setActiveFormats}
               value={draft}
               onChange={setDraft}
               autoCorrect={autoCorrectSpelling}
@@ -3147,6 +3656,16 @@ export const SessionCanvas: React.FC = memo(() => {
                 }
               }}
             />
+            {audioHint && (
+              <button
+                type="button"
+                onClick={() => setAudioHint(null)}
+                title="Click to dismiss"
+                className="mt-1.5 block max-w-full text-left text-[11px] leading-snug text-amber-300 hover:text-amber-200"
+              >
+                {audioHint}
+              </button>
+            )}
             <div className="mt-2 grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-t pt-2">
               <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                 <ComposerModelOverridePicker
@@ -3180,7 +3699,12 @@ export const SessionCanvas: React.FC = memo(() => {
                     onClick={() => {
                       composerRef.current?.applyFormat(format);
                     }}
-                    className="rounded p-1 text-slate-600 transition hover:bg-slate-800/70 hover:text-slate-300"
+                    aria-pressed={Boolean(activeFormats[format])}
+                    className={`rounded p-1 transition hover:bg-slate-800/70 ${
+                      activeFormats[format]
+                        ? "text-cyan-300 hover:text-cyan-200"
+                        : "text-slate-600 hover:text-slate-300"
+                    }`}
                   >
                     <Icon className="h-3 w-3" />
                   </button>
@@ -3188,11 +3712,6 @@ export const SessionCanvas: React.FC = memo(() => {
               </div>
 
               <div className="flex items-center justify-end gap-2">
-                {audioHint && (
-                  <span className="max-w-xs truncate text-[11px] text-amber-300" title={audioHint}>
-                    {audioHint}
-                  </span>
-                )}
                 <input
                   ref={audioInputRef}
                   type="file"
@@ -3216,6 +3735,10 @@ export const SessionCanvas: React.FC = memo(() => {
                 <button
                   type="button"
                   onClick={() => void toggleRecording()}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    usePlaceholderPrefsStore.getState().openMenu(e.clientX, e.clientY);
+                  }}
                   disabled={transcribing}
                   title={recording ? "Stop recording & transcribe" : "Dictate with microphone"}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs transition ${
@@ -3224,12 +3747,13 @@ export const SessionCanvas: React.FC = memo(() => {
                       : "bg-[#131922] text-slate-300 hover:border-cyan-500 hover:text-white"
                   }`}
                 >
-                  {recording ? (
+                  {transcribing ? (
+                    <WorkingMicIcon />
+                  ) : recording ? (
                     <MicOff className="h-3.5 w-3.5" />
                   ) : (
                     <Mic className="h-3.5 w-3.5" />
                   )}
-                  {transcribing ? "Transcribing..." : recording ? "Stop" : ""}
                 </button>
                 {editingMessageSeq !== null ? (
                   <button

@@ -75,6 +75,12 @@ const RUNNER_META: Record<RunnerKind, RunnerMeta> = {
     bg: "bg-slate-500/20 border-slate-500/40",
     text: "text-slate-300",
   },
+  rojo: {
+    short: "Rj",
+    title: "Rojo",
+    bg: "bg-rose-500/20 border-rose-500/40",
+    text: "text-rose-300",
+  },
   custom: {
     short: "$_",
     title: "Shell",

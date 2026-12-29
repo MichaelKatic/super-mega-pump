@@ -2,14 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  CostEstimateSummary,
-  InstalledToolPlan,
-  ModelCatalogEntry,
-  ProviderCliStatus,
-  ProviderId,
-  TaskCostBreakdown,
-  TaskModelRule,
+import {
+  summarizePlanUsage,
+  type CostEstimateSummary,
+  type InstalledToolPlan,
+  type ModelCatalogEntry,
+  type ModelFallbackGroup,
+  type ModelRoutingInfo,
+  type PlanUsageLimit,
+  type ProviderCliStatus,
+  type ProviderId,
+  type TaskCostBreakdown,
+  type TaskModelRule,
 } from "@pump/shared";
 import type { PumpStore } from "../db/repositories.js";
 import {
@@ -162,6 +166,17 @@ export const MODEL_CATALOG: ModelCatalogEntry[] = [
     outputCostPer1MUsd: 0,
     tier: "local",
   },
+  {
+    id: "ollama:llama3.2-3b",
+    provider: "ollama",
+    providerLabel: "Local (Ollama)",
+    modelName: "llama3.2:3b",
+    displayName: "Llama 3.2 3B (Offline, free)",
+    relativeCostMultiplier: 0,
+    inputCostPer1MUsd: 0,
+    outputCostPer1MUsd: 0,
+    tier: "local",
+  },
 ];
 
 /** Retired catalog ids -> replacements, so saved task rules and picks keep working. */
@@ -256,12 +271,48 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     taskKey: "audio_transcription",
     label: "Audio Transcription",
     description:
-      "Converts recorded voice prompts or uploaded audio clips into text inside the prompt composer.",
+      "Converts recorded voice prompts or uploaded audio clips into text with free local Whisper (no AI credits).",
     presetType: "audio",
     modelId: "codex:gpt-6-luna",
     locked: true,
     enabled: true,
     sortOrder: 7,
+  },
+  {
+    id: "task:audio_cleanup",
+    taskKey: "audio_cleanup",
+    label: "Dictation Cleanup",
+    description:
+      "Optional: fixes misheard words in dictated text using chat context. Pick a cheap model, or set cleanup to Smart/Off under Voice dictation to avoid using any AI.",
+    presetType: "audio",
+    modelId: "claude:haiku",
+    locked: true,
+    enabled: true,
+    sortOrder: 8,
+  },
+  {
+    id: "task:image_generation",
+    taskKey: "image_generation",
+    label: "Image Generation",
+    description:
+      "When a chat needs a picture, it uses this engine. Pick Nano Banana (Gemini), ChatGPT through the Codex CLI, or a code-drawn image.",
+    presetType: "image",
+    modelId: "agy:gemini-4-neon",
+    locked: true,
+    enabled: true,
+    sortOrder: 9,
+  },
+  {
+    id: "task:code_image_generation",
+    taskKey: "code_image_generation",
+    label: "Code Image Generation",
+    description:
+      "When image generation is set to \"Code-drawn image\", this model writes and runs the script that draws the picture.",
+    presetType: "coding",
+    modelId: "claude:sonnet",
+    locked: true,
+    enabled: true,
+    sortOrder: 10,
   },
   // Starter user-defined tasks
   {
@@ -301,6 +352,97 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
     sortOrder: 102,
   },
 ];
+
+export const DEFAULT_FALLBACK_GROUPS: ModelFallbackGroup[] = [
+  {
+    id: "fb:frontier",
+    label: "Frontier reasoning",
+    description:
+      "Hardest planning, architecture and review work. If Fable is maxed, Opus on the same plan is tried before leaving Claude.",
+    modelIds: [
+      "claude:fable",
+      "claude:opus",
+      "codex:gpt-6.3-astra",
+      "agy:gemini-4-neon",
+      "claude:sonnet",
+    ],
+    sortOrder: 1,
+  },
+  {
+    id: "fb:balanced",
+    label: "Balanced coding",
+    description: "Everyday coding and review. Sonnet first, then the equivalent mid-tier models.",
+    modelIds: [
+      "claude:sonnet",
+      "codex:gpt-6.2-sol",
+      "agy:gemini-4-carbon",
+      "claude:opus",
+      "agy:gemini-4-neon",
+    ],
+    sortOrder: 2,
+  },
+  {
+    id: "fb:fast",
+    label: "Fast & cheap",
+    description: "Notes, summaries, cleanup and routing chatter. Cheapest cloud models, then local.",
+    modelIds: [
+      "claude:haiku",
+      "codex:gpt-6-luna",
+      "agy:gemini-helium",
+      "agy:gemini-4-hydrogen",
+      "ollama:llama3.2-3b",
+    ],
+    sortOrder: 3,
+  },
+  {
+    id: "fb:local",
+    label: "Local / offline",
+    description: "Free models running on this machine.",
+    modelIds: ["ollama:qwen3-coder", "ollama:llama3.2-3b"],
+    sortOrder: 4,
+  },
+];
+
+const FALLBACK_GROUPS_KEY = "model_fallback_groups";
+const USAGE_FULL_PCT = 99.5;
+
+/** "Claude Fable" -> "fable", "GPT-6.3 Astra" -> "astra": how usage limits name a model. */
+function modelToken(m: ModelCatalogEntry): string {
+  const words = m.displayName
+    .toLowerCase()
+    .replace(/\(.*\)/, "")
+    .trim()
+    .split(/\s+/);
+  return words[words.length - 1] ?? m.modelName.toLowerCase();
+}
+
+/**
+ * True when a usage limit that covers this model is full. Model-specific limits
+ * ("Weekly (Fable)") only block that model; provider-wide ones ("all models") block all of
+ * the provider's models; limits scoped to something else (a surface) are ignored.
+ */
+export function isModelOutOfUsage(
+  model: ModelCatalogEntry,
+  limits: PlanUsageLimit[],
+  catalog: ModelCatalogEntry[] = MODEL_CATALOG,
+  now = Date.now(),
+): boolean {
+  const siblings = catalog.filter((m) => m.provider === model.provider);
+  for (const limit of limits) {
+    if (limit.usedPct < USAGE_FULL_PCT) continue;
+    if (limit.resetsAt !== undefined && limit.resetsAt <= now) continue;
+    const label = limit.label.toLowerCase();
+    const scoped = siblings.filter((m) => label.includes(modelToken(m)));
+    if (scoped.length > 0) {
+      if (scoped.some((m) => m.id === model.id)) return true;
+      continue;
+    }
+    const paren = /\(([^)]+)\)/.exec(label)?.[1];
+    if (paren && !/all models|all|any/.test(paren) && model.provider === "claude") continue;
+    return true;
+  }
+  return false;
+}
 
 /** The Antigravity desktop app (the `agy` CLI may not be installed alongside it). */
 export function detectAntigravityApp(): boolean {
@@ -361,6 +503,9 @@ const DEFAULT_TASK_WEIGHTS: Record<string, number> = {
   "task:user_code_review": 0.1,
   "task:ai_notes": 0.05,
   "task:audio_transcription": 0.03,
+  "task:audio_cleanup": 0.01,
+  "task:image_generation": 0.01,
+  "task:code_image_generation": 0.01,
 };
 
 export class ModelRoutingManager {
@@ -411,6 +556,140 @@ export class ModelRoutingManager {
   getModelById(modelId: string): ModelCatalogEntry | undefined {
     const id = LEGACY_MODEL_IDS[modelId] ?? modelId;
     return MODEL_CATALOG.find((m) => m.id === id || m.modelName === id);
+  }
+
+  /**
+   * Finds a model the user explicitly asked for in their prompt, e.g. "work on this with
+   * gemini neon" or "use Opus". Requires an intent phrase before the name so incidental
+   * mentions ("the Gemini Neon docs") don't switch models. Longest name wins.
+   */
+  detectModelInPrompt(prompt: string): ModelCatalogEntry | undefined {
+    const text = prompt.toLowerCase().replace(/\s+/g, " ");
+    const intent =
+      "(?:with|using|use|via|on|through|switch(?:ing)? to|change(?: the)? model to|try|let)";
+    const names = MODEL_CATALOG.flatMap((m) => {
+      const display = m.displayName.toLowerCase().replace(/\s*\(.*\)\s*$/, "");
+      return [{ m, name: display }];
+    }).sort((a, b) => b.name.length - a.name.length);
+    for (const { m, name } of names) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\b${intent} ${escaped}\\b`).test(text)) return m;
+    }
+    return undefined;
+  }
+
+  listFallbackGroups(): ModelFallbackGroup[] {
+    const raw = this.store.getSetting(FALLBACK_GROUPS_KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as ModelFallbackGroup[];
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((g) => ({
+              ...g,
+              modelIds: g.modelIds.map((id) => LEGACY_MODEL_IDS[id] ?? id),
+            }))
+            .sort((a, b) => a.sortOrder - b.sortOrder);
+        }
+      } catch {
+        // fall through to defaults
+      }
+    }
+    return DEFAULT_FALLBACK_GROUPS;
+  }
+
+  /** Pass null to restore the built-in groups. */
+  saveFallbackGroups(groups: ModelFallbackGroup[] | null): ModelFallbackGroup[] {
+    if (groups === null) {
+      this.store.setSetting(FALLBACK_GROUPS_KEY, "");
+      return this.listFallbackGroups();
+    }
+    const clean = groups
+      .filter((g) => g.label.trim())
+      .map((g, i) => ({
+        id: g.id || `fb:custom_${crypto.randomUUID().slice(0, 8)}`,
+        label: g.label.trim(),
+        description: g.description ?? "",
+        modelIds: [...new Set(g.modelIds.filter((id) => this.getModelById(id)))],
+        sortOrder: i + 1,
+      }));
+    this.store.setSetting(FALLBACK_GROUPS_KEY, JSON.stringify(clean));
+    return this.listFallbackGroups();
+  }
+
+  /** Refreshes Claude/Codex usage when the cache is older than `maxAgeMs` (cheap calls only). */
+  async refreshQuickUsage(maxAgeMs = 2 * 60_000): Promise<void> {
+    const now = Date.now();
+    const stale = (p: ProviderId) => now - (this.usageCache.get(p)?.checkedAt ?? 0) > maxAgeMs;
+    const tasks: Array<Promise<void>> = [];
+    if (stale("claude")) {
+      tasks.push(
+        Promise.race([
+          fetchClaudeUsage().catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), 4000)),
+        ]).then((r) => {
+          if (r) this.usageCache.set("claude", { ...r, checkedAt: Date.now() });
+        }),
+      );
+    }
+    if (stale("codex")) {
+      try {
+        this.usageCache.set("codex", { ...readCodexUsage(), checkedAt: now });
+      } catch {
+        // no codex usage data
+      }
+    }
+    await Promise.all(tasks);
+  }
+
+  isModelAvailable(model: ModelCatalogEntry): boolean {
+    const u = this.usageCache.get(model.provider);
+    if (!u || u.status !== "live") return true;
+    return !isModelOutOfUsage(model, u.limits);
+  }
+
+  /**
+   * Picks `modelId`, or the next usable model in its fallback group(s) when it is out of
+   * usage or its CLI is missing. Returns the original when nothing in the group is usable,
+   * so the run fails with the provider's own message instead of silently doing nothing.
+   */
+  resolveWithFallback(
+    modelId: string,
+    isInstalled: (provider: ProviderId) => boolean,
+  ): {
+    model: ModelCatalogEntry | undefined;
+    fallback?: NonNullable<ModelRoutingInfo["fallbackFrom"]> & { groupLabel: string };
+  } {
+    const wanted = this.getModelById(modelId);
+    if (!wanted) return { model: undefined };
+    const skipReason = (m: ModelCatalogEntry): string | null =>
+      !isInstalled(m.provider)
+        ? `${m.providerLabel} CLI is not installed`
+        : !this.isModelAvailable(m)
+          ? `${m.displayName} has hit its usage limit`
+          : null;
+    const reason = skipReason(wanted);
+    if (!reason) return { model: wanted };
+    for (const group of this.listFallbackGroups()) {
+      const ids = group.modelIds.map((id) => this.getModelById(id)?.id ?? id);
+      const at = ids.indexOf(wanted.id);
+      if (at < 0) continue;
+      for (const id of [...ids.slice(at + 1), ...ids.slice(0, at)]) {
+        const candidate = this.getModelById(id);
+        if (candidate && !skipReason(candidate)) {
+          return {
+            model: candidate,
+            fallback: {
+              modelId: wanted.id,
+              displayName: wanted.displayName,
+              reason,
+              groupLabel: group.label,
+            },
+          };
+        }
+      }
+    }
+    return { model: wanted };
   }
 
   listTasks(): TaskModelRule[] {
@@ -511,7 +790,7 @@ export class ModelRoutingManager {
         executablePath: cli?.executablePath,
         version: cli?.version,
         planName: p?.planName ?? "Free / Pay-as-you-go",
-        monthlyCostUsd: p?.monthlyCostUsd ?? 0,
+        monthlyCostUsd: Math.round(p?.monthlyCostUsd ?? 0),
         utilizationPct: p?.utilizationPct ?? 0,
         ...this.usageFields(provider, cli?.installed ?? provider === "ollama"),
       };
@@ -627,7 +906,7 @@ export class ModelRoutingManager {
       this.store.upsertProviderPlan({
         provider,
         planName: detectedName ?? prev?.planName ?? "Free / Pay-as-you-go",
-        monthlyCostUsd: r.monthlyCostUsd ?? prev?.monthlyCostUsd ?? 0,
+        monthlyCostUsd: Math.round(r.monthlyCostUsd ?? prev?.monthlyCostUsd ?? 0),
         utilizationPct: live ? combineUsage(r.limits) : prev?.utilizationPct ?? 0,
       });
     }
@@ -643,7 +922,10 @@ export class ModelRoutingManager {
     },
     cliStatuses: ProviderCliStatus[],
   ): InstalledToolPlan[] {
-    this.store.upsertProviderPlan(input);
+    this.store.upsertProviderPlan({
+      ...input,
+      monthlyCostUsd: Math.round(input.monthlyCostUsd),
+    });
     return this.listPlans(cliStatuses);
   }
 
@@ -653,27 +935,21 @@ export class ModelRoutingManager {
   ): CostEstimateSummary {
     const tasks = this.listTasks();
     const plans = this.listPlans(cliStatuses);
-    const totalMonthlyPlanBudgetUsd = plans.reduce(
-      (sum, p) => sum + p.monthlyCostUsd,
-      0,
-    );
+    const planSummary = summarizePlanUsage(plans);
+    const totalMonthlyPlanBudgetUsd = planSummary.totalMonthlyCostUsd;
 
-    // 30-day ledger entries
+    // 30-day ledger entries (tracked for token/turn counts only; pay-as-you-go
+    // API costs reported by CLIs are excluded from subscription utilization spend)
     const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const ledger = this.store.listUsage(thirtyDaysAgo);
 
-    const ledgerByTask = new Map<
-      string,
-      { tokens: number; costUsd: number; turns: number }
-    >();
+    const ledgerByTask = new Map<string, { tokens: number; turns: number }>();
     for (const row of ledger) {
       const prev = ledgerByTask.get(row.taskId) ?? {
         tokens: 0,
-        costUsd: 0,
         turns: 0,
       };
       prev.tokens += row.tokensUsed;
-      prev.costUsd += row.costUsd;
       prev.turns += 1;
       ledgerByTask.set(row.taskId, prev);
     }
@@ -713,16 +989,13 @@ export class ModelRoutingManager {
       const currentProv = currentModel?.provider ?? "claude";
       const ledgerStats = ledgerByTask.get(task.id) ?? {
         tokens: 0,
-        costUsd: 0,
         turns: 0,
       };
 
       const provPlanSpend = planSpendByProvider.get(currentProv) ?? 0;
       const provTotalWeight = weightByProvider.get(currentProv) || 1;
       const taskWeight = DEFAULT_TASK_WEIGHTS[task.id] ?? 0.05;
-      const attributedPlanSpend = provPlanSpend * (taskWeight / provTotalWeight);
-
-      const currentCost = ledgerStats.costUsd + attributedPlanSpend;
+      const currentCost = provPlanSpend * (taskWeight / provTotalWeight);
 
       const draftModelId = draftAssignments?.[task.id] ?? task.modelId;
       const draftModel = this.getModelById(draftModelId);
@@ -756,6 +1029,15 @@ export class ModelRoutingManager {
       });
     }
 
+    // Include utilization from any paid provider that has no task rules routed to it
+    // so Current spend always matches total utilized subscription cost.
+    for (const [prov, spend] of planSpendByProvider) {
+      if (spend > 0 && !weightByProvider.has(prov)) {
+        currentEstimatedSpendUsd += spend;
+        projectedSpendUsd += spend;
+      }
+    }
+
     const totalForShare = projectedSpendUsd > 0 ? projectedSpendUsd : 1;
     const breakdown: TaskCostBreakdown[] = rawBreakdown.map((r) => ({
       taskId: r.task.id,
@@ -778,6 +1060,8 @@ export class ModelRoutingManager {
 
     return {
       totalMonthlyPlanBudgetUsd,
+      planUsedUsd: planSummary.usedUsd,
+      planUtilizationPct: planSummary.weightedUtilizationPct,
       currentEstimatedSpendUsd: Math.round(currentEstimatedSpendUsd * 100) / 100,
       projectedSpendUsd: Math.round(projectedSpendUsd * 100) / 100,
       deltaUsd,

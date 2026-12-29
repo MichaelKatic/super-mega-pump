@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { summarizePlanUsage } from "@pump/shared";
 import {
   combineUsage,
   describeClaudePlan,
@@ -193,5 +194,30 @@ describe("Codex usage parsing", () => {
 
   it("is unavailable when there is no session data", () => {
     expect(readCodexUsage(tmp()).status).toBe("unavailable");
+  });
+});
+
+describe("summarizePlanUsage", () => {
+  it("computes cost-weighted utilization and rounds .99 prices to whole dollars", () => {
+    const summary = summarizePlanUsage([
+      { monthlyCostUsd: 200, utilizationPct: 1 },
+      { monthlyCostUsd: 20, utilizationPct: 39 },
+      { monthlyCostUsd: 99.99, utilizationPct: 4 },
+      { monthlyCostUsd: 0, utilizationPct: 0 },
+    ]);
+    // 200*0.01 + 20*0.39 + 100*0.04 = 2 + 7.8 + 4 = 13.80 out of $320 -> 4.3125% -> 4.3%
+    expect(summary).toEqual({
+      totalMonthlyCostUsd: 320,
+      usedUsd: 13.8,
+      weightedUtilizationPct: 4.3,
+    });
+  });
+
+  it("handles zero-budget plans cleanly", () => {
+    expect(summarizePlanUsage([{ monthlyCostUsd: 0, utilizationPct: 50 }])).toEqual({
+      totalMonthlyCostUsd: 0,
+      usedUsd: 0,
+      weightedUtilizationPct: 0,
+    });
   });
 });

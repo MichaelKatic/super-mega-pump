@@ -5,6 +5,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { AudioTranscriptionResult } from "@pump/shared";
 import { findExecutable } from "../providers/claudeAdapter.js";
+import {
+  canAutoInstallRuntime,
+  DEFAULT_WHISPER_MODEL,
+  ensureWhisperInstalled,
+  managedBinaryPath,
+  modelFilePath,
+  runWhisperCli,
+} from "./whisperRuntime.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -21,7 +29,16 @@ export async function transcribeAudioBuffer(options: {
   audioBase64: string;
   mimeType: string;
   tmpDir: string;
+  /** Pump home dir; managed Whisper engine + models live under it. */
+  homeDir?: string;
   openAiApiKey?: string | null;
+  whisperModel?: string;
+  /** Vocabulary hint that biases Whisper toward project terms. */
+  prompt?: string;
+  /** Live preview: use the fast decoding settings. */
+  fast?: boolean;
+  /** Don't start model downloads (used for live previews). */
+  noAutoInstall?: boolean;
 }): Promise<AudioTranscriptionResult> {
   fs.mkdirSync(options.tmpDir, { recursive: true });
   const id = crypto.randomUUID().slice(0, 8);
@@ -39,6 +56,57 @@ export async function transcribeAudioBuffer(options: {
       };
     }
     fs.writeFileSync(audioFile, buf);
+
+    // 0. Managed whisper.cpp (auto-downloaded, free, offline). Expects 16 kHz WAV.
+    if (options.homeDir) {
+      const modelId = options.whisperModel ?? DEFAULT_WHISPER_MODEL;
+      const binary = managedBinaryPath(options.homeDir);
+      const modelPath = modelFilePath(options.homeDir, modelId);
+      if (binary && fs.existsSync(modelPath)) {
+        if (ext !== "wav") {
+          return {
+            text: "",
+            engine: "local_whisper",
+            warning: "Local Whisper needs WAV audio; the recording was not converted.",
+          };
+        }
+        try {
+          const text = await runWhisperCli({
+            binary,
+            model: modelPath,
+            wavFile: audioFile,
+            prompt: options.prompt,
+            english: modelId.endsWith(".en"),
+            // The shortcut decoding settings make small and larger models loop and add words
+            // (57% WER measured on small.en), so they are only used with tiny/base.
+            fast: options.fast && /^(tiny|base)/.test(modelId),
+          });
+          return { text, engine: "local_whisper", model: modelId };
+        } catch (err: unknown) {
+          return {
+            text: "",
+            engine: "local_whisper",
+            warning:
+              err instanceof Error
+                ? `Whisper failed: ${err.message.slice(0, 160)}`
+                : "Whisper failed.",
+          };
+        }
+      }
+      if (!options.noAutoInstall && canAutoInstallRuntime() && !(await findExecutable("whisper-cli"))) {
+        void ensureWhisperInstalled(options.homeDir, modelId).catch(() => {});
+        const apiKey = options.openAiApiKey ?? process.env.OPENAI_API_KEY;
+        if (!apiKey) {
+          return {
+            text: "",
+            engine: "none",
+            downloading: true,
+            warning:
+              "Downloading the free local Whisper speech model (one-time). Try again in a minute; progress is under Models → Voice dictation.",
+          };
+        }
+      }
+    }
 
     // 1. Offline local Whisper CLI (`whisper` or `whisper-cli`)
     const whisperExe =

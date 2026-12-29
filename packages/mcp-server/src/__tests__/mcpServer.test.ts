@@ -26,6 +26,26 @@ describe("Super Mega Pump MCP Server", () => {
     expect(names).toContain("smp_list_providers");
     expect(names).toContain("smp_whoami");
     expect(names).toContain("smp_get_diff");
+    expect(names).toContain("smp_generate_image");
+    expect(names).toContain("smp_generate_images");
+    expect(names).toContain("smp_image_quota");
+  });
+
+  it("validates image tool input before spending any quota", async () => {
+    const server = createSmpMcpServer("client");
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await server.handleRequest({
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      return res?.result as { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect((await call("smp_generate_image", { outDir: "x" })).isError).toBe(true);
+    expect((await call("smp_generate_image", { prompt: "a cat" })).content[0]!.text).toMatch(/outDir/);
+    expect((await call("smp_generate_images", { jobs: [], outDir: "x" })).isError).toBe(true);
+    expect((await call("smp_generate_images", { jobs: [{ name: "n" }], outDir: "x" })).content[0]!.text).toMatch(/prompt/);
   });
 
   it("exposes built-in adapter tools in tools mode", async () => {

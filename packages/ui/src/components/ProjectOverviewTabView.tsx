@@ -31,6 +31,7 @@ import { usePumpStore } from "../store/usePumpStore.js";
 import { useThemeStore } from "../store/useThemeStore.js";
 import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
+import { ProjectGitSections } from "./ProjectGitSections.js";
 import { ProjectMediaSections } from "./ProjectMediaSections.js";
 import { RunnerIcon } from "./RunnerIcon.js";
 import { SmpBrandText } from "./SettingsModal.js";
@@ -344,6 +345,8 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                   </div>
                 </div>
               </div>
+
+              <ProjectGitSections projectId={projectId} />
 
               {/* Project Dates + Conversations Breakdown + AI Notes */}
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">

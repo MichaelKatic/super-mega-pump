@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import type {
   AccountProfile,
   ProviderAuthStatus,
@@ -10,10 +12,53 @@ import type {
   ProviderTurnHandle,
   ProviderTurnOptions,
 } from "./types.js";
+import { findExecutableSync } from "./claudeAdapter.js";
 
 function resolveOllamaHost(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.OLLAMA_HOST?.trim() || "http://127.0.0.1:11434";
   return raw.endsWith("/") ? raw.slice(0, -1) : raw;
+}
+
+/** The `ollama` binary: on PATH, or in the default per-user / system install folders. */
+export function findOllamaExecutable(): string | undefined {
+  const onPath = findExecutableSync("ollama");
+  if (onPath) return onPath;
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, "Programs", "Ollama", "ollama.exe"));
+    }
+    candidates.push("C:\\Program Files\\Ollama\\ollama.exe");
+  } else if (process.platform === "darwin") {
+    candidates.push("/Applications/Ollama.app/Contents/Resources/ollama", "/usr/local/bin/ollama");
+  } else {
+    candidates.push("/usr/local/bin/ollama", "/usr/bin/ollama");
+  }
+  return candidates.find((c) => fs.existsSync(c));
+}
+
+async function isReachable(host: string, timeoutMs: number): Promise<boolean> {
+  try {
+    return (await fetch(`${host}/api/tags`, { signal: AbortSignal.timeout(timeoutMs) })).ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Starts `ollama serve` in the background when it is installed but not running. */
+async function ensureOllamaRunning(host: string): Promise<void> {
+  if (await isReachable(host, 800)) return;
+  const exe = findOllamaExecutable();
+  if (!exe) return;
+  try {
+    spawn(exe, ["serve"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  } catch {
+    return;
+  }
+  for (let i = 0; i < 16; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (await isReachable(host, 800)) return;
+  }
 }
 
 export class OllamaAdapter implements ProviderAdapter {
@@ -33,18 +78,9 @@ export class OllamaAdapter implements ProviderAdapter {
     const host = resolveOllamaHost();
     try {
       const res = await fetch(`${host}/api/tags`, {
-        signal: AbortSignal.timeout(400),
+        signal: AbortSignal.timeout(1000),
       });
-      if (!res.ok) {
-        return {
-          provider: this.provider,
-          displayName: this.displayName,
-          installed: false,
-          supportedInMilestone1: true,
-          supported: true,
-          capabilities: this.capabilities,
-        };
-      }
+      if (!res.ok) return this.detectInstalledButStopped();
       const data = (await res.json()) as { models?: Array<{ name: string }> };
       const count = Array.isArray(data.models) ? data.models.length : 0;
       return {
@@ -58,15 +94,22 @@ export class OllamaAdapter implements ProviderAdapter {
         capabilities: this.capabilities,
       };
     } catch {
-      return {
-        provider: this.provider,
-        displayName: this.displayName,
-        installed: false,
-        supportedInMilestone1: true,
-        supported: true,
-        capabilities: this.capabilities,
-      };
+      return this.detectInstalledButStopped();
     }
+  }
+
+  /** The server isn't answering: still installed if the binary exists (SMP starts it on demand). */
+  private detectInstalledButStopped(): ProviderCliStatus {
+    const exe = findOllamaExecutable();
+    return {
+      provider: this.provider,
+      displayName: this.displayName,
+      installed: Boolean(exe),
+      ...(exe ? { executablePath: exe, version: "not running" } : {}),
+      supportedInMilestone1: true,
+      supported: true,
+      capabilities: this.capabilities,
+    };
   }
 
   async checkAuth(
@@ -125,6 +168,7 @@ export class OllamaAdapter implements ProviderAdapter {
 
     const run = async () => {
       try {
+        await ensureOllamaRunning(host);
         options.callbacks.onEvent("session_started", {
           subtype: "init",
           model,

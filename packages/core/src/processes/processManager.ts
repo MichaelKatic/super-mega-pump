@@ -13,9 +13,15 @@ interface InternalProcessEntry {
   logs: string[];
   logSizeBytes: number;
   manuallyStopped: boolean;
+  readyTimer?: NodeJS.Timeout;
 }
 
 const MAX_LOG_BYTES = 256 * 1024;
+const MAX_AGENT_HISTORY = 500;
+/** Output that means a server finished starting (in addition to printing a localhost URL). */
+const READY_REGEX =
+  /(listening|ready|started|serving|running at|compiled successfully|server is up|local:)/i;
+const READY_FALLBACK_MS = 8000;
 const URL_REGEX = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):\d{2,5}[^\s"'`)]*/gi;
 
 function killProcessTree(pid: number): Promise<void> {
@@ -90,6 +96,15 @@ export class ProcessManager {
       entry.logSizeBytes -= Buffer.byteLength(removed, "utf8");
     }
 
+    if (
+      !entry.meta.ready &&
+      entry.meta.status === "running" &&
+      READY_REGEX.test(chunk)
+    ) {
+      entry.meta.ready = true;
+      this.emitUpdated({ ...entry.meta });
+    }
+
     const matches = chunk.match(URL_REGEX);
     if (matches) {
       let changed = false;
@@ -100,6 +115,7 @@ export class ProcessManager {
           changed = true;
         }
       }
+      if (entry.meta.status === "running") entry.meta.ready = true;
       if (changed) {
         this.emitUpdated({ ...entry.meta });
       }
@@ -142,6 +158,8 @@ export class ProcessManager {
     category?: ProcessCategory;
     sessionId?: string | null;
     sessionTitle?: string | null;
+    /** Run through the shell (compound commands restored from an AI command). */
+    shell?: boolean;
   }): ManagedProcess {
     const id = crypto.randomUUID();
     const args = options.args ?? [];
@@ -164,7 +182,7 @@ export class ProcessManager {
 
     const child = spawn(options.command, args, {
       cwd: options.cwd,
-      shell: needsWinShell,
+      shell: options.shell || needsWinShell,
       detached: !isWin,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -188,6 +206,7 @@ export class ProcessManager {
       status: "running",
       exitCode: null,
       urls: [],
+      ready: false,
       startedAt: Date.now(),
       stoppedAt: null,
     };
@@ -202,6 +221,14 @@ export class ProcessManager {
     this.entries.set(id, entry);
     this.emitUpdated({ ...meta });
 
+    // Servers that print nothing recognizable are treated as ready once they have stayed up.
+    entry.readyTimer = setTimeout(() => {
+      if (entry.meta.status === "running" && !entry.meta.ready) {
+        entry.meta.ready = true;
+        this.emitUpdated({ ...entry.meta });
+      }
+    }, READY_FALLBACK_MS);
+
     child.stdout?.on("data", (buf: Buffer) => {
       this.appendLog(entry, buf.toString("utf8"), "stdout");
     });
@@ -211,6 +238,7 @@ export class ProcessManager {
     });
 
     child.on("error", (err) => {
+      if (entry.readyTimer) clearTimeout(entry.readyTimer);
       this.appendLog(entry, `\n[error] ${err.message}\n`, "stderr");
       entry.meta.status = "failed";
       entry.meta.stoppedAt = Date.now();
@@ -218,6 +246,8 @@ export class ProcessManager {
     });
 
     child.on("close", (code) => {
+      if (entry.readyTimer) clearTimeout(entry.readyTimer);
+      entry.meta.ready = false;
       entry.meta.exitCode = code;
       entry.meta.stoppedAt = Date.now();
       entry.meta.status = entry.manuallyStopped
@@ -285,6 +315,7 @@ export class ProcessManager {
       category: entry.meta.category,
       sessionId: entry.meta.sessionId,
       sessionTitle: entry.meta.sessionTitle,
+      shell: entry.meta.origin === "chat_agent",
     });
   }
 
@@ -292,6 +323,8 @@ export class ProcessManager {
     for (const [id, entry] of this.entries.entries()) {
       if (
         entry.meta.status !== "running" &&
+        // The AI command history is cleared by age, not by the Servers tab's clear button.
+        (entry.meta.origin === "shortcut" || entry.meta.category === "server") &&
         (!projectId || entry.meta.projectId === projectId)
       ) {
         this.entries.delete(id);
@@ -315,11 +348,6 @@ export class ProcessManager {
     if (!cmdLine) return;
     const category = classifyAgentCommand(cmdLine);
     const runnerKind = detectRunnerKindFromCommand(cmdLine);
-    // Track all server/test/build commands and any recognized runner commands
-    if (category === "other" && runnerKind === "custom") {
-      return;
-    }
-
     const parts = cmdLine.split(/\s+/);
     const id = `agent-${input.toolId || crypto.randomUUID()}`;
     const meta: ManagedProcess = {
@@ -339,6 +367,7 @@ export class ProcessManager {
       status: "running",
       exitCode: null,
       urls: [],
+      ready: true,
       startedAt: Date.now(),
       stoppedAt: null,
     };
@@ -351,10 +380,23 @@ export class ProcessManager {
     };
 
     this.entries.set(id, entry);
+    this.trimAgentHistory();
     if (input.toolId) {
       this.activeAgentCmdByToolId.set(input.toolId, id);
     }
     this.emitUpdated({ ...meta });
+  }
+
+  /** Keeps the AI command history bounded; the oldest finished entries go first. */
+  private trimAgentHistory(): void {
+    const finished = Array.from(this.entries.values())
+      .filter((e) => e.meta.origin === "chat_agent" && e.meta.status !== "running")
+      .sort((a, b) => a.meta.startedAt - b.meta.startedAt);
+    let excess = finished.length - MAX_AGENT_HISTORY;
+    for (const e of finished) {
+      if (excess-- <= 0) break;
+      this.entries.delete(e.meta.id);
+    }
   }
 
   recordChatToolFinish(input: {

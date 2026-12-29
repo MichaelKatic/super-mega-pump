@@ -25,6 +25,7 @@ import type {
   JournalEvent,
   ManagedProcess,
   ModelCatalogEntry,
+  ModelRoutingInfo,
   ProcessCategory,
   Project,
   ProjectAiNotesState,
@@ -166,7 +167,14 @@ interface PumpState {
   hasMoreBeforeBySession: Record<string, boolean>;
   activityBySession: Record<
     string,
-    { label: string; model?: string | null; startedAt: number } | undefined
+    | {
+        label: string;
+        model?: string | null;
+        startedAt: number;
+        candidates?: ProviderId[];
+        routing?: ModelRoutingInfo;
+      }
+    | undefined
   >;
   changesSnapshot: ProjectChangesSnapshot | null;
   selectedDiff: GitDiffDetail | null;
@@ -189,6 +197,7 @@ interface PumpState {
   costEstimate: CostEstimateSummary | null;
   projectAiNotes: ProjectAiNotesState | null;
   processesOpen: boolean;
+  runTab: "commands" | "servers" | "ai";
   runnersSnapshot: ProjectRunnersSnapshot | null;
   processes: ManagedProcess[];
   processLogs: Record<string, string>;
@@ -210,6 +219,9 @@ interface PumpState {
   pinTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
   setExplorerOpen: (open: boolean) => void;
+  /** Pending request for the explorer to expand to and highlight a project file. */
+  explorerReveal: { projectId: string; relativePath: string; nonce: number } | null;
+  revealInExplorer: (relativePath: string) => void;
   openProjectExplorer: (projectId: string) => Promise<void>;
   loadDirectory: (projectId: string, relativePath?: string) => Promise<FsDirEntry[]>;
   openFileTab: (
@@ -353,8 +365,14 @@ interface PumpState {
   applyNotesChange: (requestText: string, removeRuleIds?: string[]) => Promise<void>;
   toggleNoteRule: (ruleId: string, active: boolean) => Promise<void>;
   removeNoteRule: (ruleId: string) => Promise<void>;
-  transcribeAudio: (audioBase64: string, mimeType: string) => Promise<AudioTranscriptionResult>;
+  transcribeAudio: (audioBase64: string, mimeType: string, context?: string, interim?: boolean) => Promise<AudioTranscriptionResult>;
   sendSelfEditPrompt: (prompt: string, customRepoPath?: string) => Promise<void>;
+  /** Opens a new read-only (plan mode) chat in the project and sends `prompt`; returns the session id. */
+  startReviewSession: (
+    projectId: string,
+    title: string,
+    prompt: string,
+  ) => Promise<string | null>;
   openToolsModal: (mode: "global" | "session") => void;
   closeToolsModal: () => void;
   refreshToolPolicies: (rescan?: boolean) => Promise<void>;
@@ -366,6 +384,7 @@ interface PumpState {
   addMcpServer: (name: string, command: string, args: string[]) => Promise<void>;
   removeMcpServer: (toolId: string) => Promise<void>;
   setProcessesOpen: (open: boolean) => void;
+  setRunTab: (tab: "commands" | "servers" | "ai") => void;
   refreshRunnersAndProcesses: () => Promise<void>;
   runShortcut: (shortcut: CommandShortcut) => Promise<void>;
   startCustomProcess: (commandLine: string, category?: ProcessCategory) => Promise<void>;
@@ -402,6 +421,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     set({ externalDragSessionId: sessionId });
   },
   explorerOpen: false,
+  explorerReveal: null,
   fsEntriesByKey: initialUiCache?.fsEntriesByKey ?? {},
   fsLoadingByKey: {},
   fileContentsByKey: initialUiCache?.fileContentsByKey ?? {},
@@ -448,6 +468,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   costEstimate: null,
   projectAiNotes: null,
   processesOpen: false,
+  runTab: "commands",
   runnersSnapshot: null,
   processes: [],
   processLogs: {},
@@ -561,6 +582,10 @@ export const usePumpStore = create<PumpState>((set, get) => ({
             next[msg.data.sessionId] = {
               label: msg.data.label,
               model: msg.data.model ?? null,
+              candidates:
+                msg.data.candidates ??
+                state.activityBySession[msg.data.sessionId]?.candidates,
+              routing: msg.data.routing,
               startedAt:
                 msg.data.startedAt ??
                 state.activityBySession[msg.data.sessionId]?.startedAt ??
@@ -804,6 +829,17 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           },
         };
       });
+      // Never show only AI output: keep backloading until a user message is present.
+      if (isInitialLoad) {
+        for (let i = 0; i < 50; i++) {
+          const evs = get().eventsBySession[sessionId] ?? [];
+          if (evs.length === 0 || evs.some((e) => e.type === "user_message")) break;
+          if (!get().hasMoreBeforeBySession[sessionId]) break;
+          const before = evs.length;
+          await get().loadOlderEvents(sessionId, 120);
+          if ((get().eventsBySession[sessionId]?.length ?? 0) === before) break;
+        }
+      }
     } finally {
       if (isInitialLoad) {
         set((state) => ({
@@ -916,6 +952,8 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         .sort((a, b) => b.updatedAt - a.updatedAt);
       return { sessions: nextSessions, projects: nextProjects };
     });
+    // Starting a side chat reveals it: a parent with side chats is otherwise collapsed.
+    useSidebarPrefsStore.getState().expandSideChats(parentSessionId);
     await get().selectSession(created.id, { pin: true });
     return created;
   },
@@ -1404,8 +1442,8 @@ export const usePumpStore = create<PumpState>((set, get) => ({
             )
           : undefined;
       const initialActivityLabel = overrideEntry
-        ? `Starting ${overrideEntry.displayName}...`
-        : "Selecting model...";
+        ? `Equipping ${overrideEntry.displayName}`
+        : "Selecting the best tool for the job";
       set((state) => ({
         eventsBySession: {
           ...state.eventsBySession,
@@ -2064,12 +2102,12 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     set({ projectAiNotes });
   },
 
-  async transcribeAudio(audioBase64, mimeType) {
+  async transcribeAudio(audioBase64, mimeType, context, interim) {
     const t = get().transport;
     if (!t) {
       return { text: "", engine: "none", warning: "Daemon not connected" };
     }
-    return t.call("audio.transcribe", { audioBase64, mimeType });
+    return t.call("audio.transcribe", { audioBase64, mimeType, context, interim });
   },
 
   async sendSelfEditPrompt(prompt, customRepoPath) {
@@ -2095,6 +2133,28 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       selfEditModalOpen: false,
     }));
     await get().sendPrompt(prompt, "acceptEdits");
+  },
+
+  async startReviewSession(projectId, title, prompt) {
+    const t = get().transport;
+    if (!t) return null;
+    if (get().activeProjectId !== projectId) {
+      await get().selectProject(projectId);
+    }
+    const defaultAccount =
+      get().accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ??
+      null;
+    const created = await t.call("sessions.create", {
+      projectId,
+      provider: "claude",
+      accountId: defaultAccount,
+      title,
+    });
+    set((state) => ({ sessions: [created, ...state.sessions] }));
+    await get().selectSession(created.id, { pin: true });
+    // Don't block the caller on the whole review turn.
+    void get().sendPrompt(prompt, "plan");
+    return created.id;
   },
 
   openToolsModal(mode) {
@@ -2186,6 +2246,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   },
 
   setProcessesOpen: (processesOpen) => set({ processesOpen }),
+  setRunTab: (runTab) => set({ runTab }),
 
   async refreshRunnersAndProcesses() {
     const t = get().transport;
@@ -2195,7 +2256,11 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       t.call("processes.list", {}),
       projectId ? t.call("processes.shortcuts", { projectId }) : Promise.resolve(null),
     ]);
-    set({ processes, runnersSnapshot });
+    // A slower reply for a project the user already left must not replace the current one.
+    set({
+      processes,
+      runnersSnapshot: get().activeProjectId === projectId ? runnersSnapshot : get().runnersSnapshot,
+    });
   },
 
   async runShortcut(shortcut) {
@@ -2210,7 +2275,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       category: shortcut.category,
       sessionId: get().activeSessionId,
     });
-    set({ activeProcessId: proc.id, processesOpen: true });
+    set({ activeProcessId: proc.id, processesOpen: true, runTab: "servers" });
   },
 
   async startCustomProcess(commandLine, category = "other") {
@@ -2226,7 +2291,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       category,
       sessionId: get().activeSessionId,
     });
-    set({ activeProcessId: proc.id, processesOpen: true });
+    set({ activeProcessId: proc.id, processesOpen: true, runTab: "servers" });
   },
 
   async stopProcess(processId) {
@@ -2419,6 +2484,16 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     }
   },
 
+  revealInExplorer(relativePath) {
+    const projectId = get().activeProjectId;
+    if (!projectId) return;
+    set({
+      explorerOpen: true,
+      explorerReveal: { projectId, relativePath, nonce: Date.now() },
+    });
+    useDockLayoutStore.getState().openTool("explorer");
+  },
+
   async openProjectExplorer(projectId) {
     if (get().activeProjectId !== projectId) {
       await get().selectProject(projectId);
@@ -2605,6 +2680,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       };
     });
     void get().refreshChanges();
+    window.dispatchEvent(new CustomEvent("smp:nav-save", { detail: { tabId: tid } }));
   },
 
   openScratchTab() {

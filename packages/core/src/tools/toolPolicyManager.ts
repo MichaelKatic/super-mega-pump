@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   EffectiveToolItem,
   EffectiveToolPolicy,
@@ -19,7 +20,31 @@ export interface CompiledClaudeToolArgs {
   systemPromptNotice?: string;
 }
 
+/** What the built-in image-generation MCP server is told about the user's engine choice. */
+export interface ImageMcpConfig {
+  tool: string;
+  codeProvider?: string | null;
+  codeModel?: string | null;
+}
+
+/** Where the `smp` CLI (which hosts the MCP server) lives, in a dev checkout or a packaged app. */
+function resolveCliBin(): string | null {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const resources = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    process.env.SMP_CLI_BIN,
+    path.resolve(here, "../../../cli/dist/bin.js"),
+    resources ? path.resolve(resources, "cli/bin.js") : undefined,
+    resources ? path.resolve(resources, "dist/cli/bin.js") : undefined,
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
 export class ToolPolicyManager {
+  private imageConfig: (() => ImageMcpConfig) | null = null;
   private cachedCatalog: ToolDefinition[] | null = null;
   private scannedProjects = new Set<string>();
   private projectMcpsByProject = new Map<string, ToolDefinition[]>();
@@ -28,6 +53,25 @@ export class ToolPolicyManager {
     private readonly store: PumpStore,
     private readonly pumpHomeDir: string,
   ) {}
+
+  /** Lets the daemon say which image engine / model / key to hand to chat sessions. */
+  setImageConfigProvider(provider: () => ImageMcpConfig): void {
+    this.imageConfig = provider;
+  }
+
+  private buildImageMcp(): Record<string, unknown> | null {
+    const cli = resolveCliBin();
+    if (!cli) return null;
+    const cfg = this.imageConfig?.() ?? { tool: "nano_banana" };
+    const env: Record<string, string> = {
+      // Harmless under plain node; makes an Electron binary behave like node.
+      ELECTRON_RUN_AS_NODE: "1",
+      SMP_IMAGE_TOOL: cfg.tool,
+    };
+    if (cfg.codeProvider) env.SMP_IMAGE_CODE_PROVIDER = cfg.codeProvider;
+    if (cfg.codeModel) env.SMP_IMAGE_CODE_MODEL = cfg.codeModel;
+    return { command: "node", args: [cli, "mcp", "--mode", "images"], env };
+  }
 
   async getCatalog(refresh = false): Promise<ToolDefinition[]> {
     if (!this.cachedCatalog || refresh) {
@@ -303,13 +347,18 @@ export class ToolPolicyManager {
       }
     }
 
+    // Every chat can generate images with the engine chosen in Models → Image generation.
+    const imageMcp = enabledMcps["smp-images"] ? null : this.buildImageMcp();
+    if (imageMcp) enabledMcps["smp-images"] = imageMcp;
+
     const tmpDir = path.join(this.pumpHomeDir, "tmp");
     fs.mkdirSync(tmpDir, { recursive: true });
     const mcpConfigPath = path.join(tmpDir, `mcp-${sessionId}.json`);
+    // May contain an API key, so keep it readable by this user only.
     fs.writeFileSync(
       mcpConfigPath,
       JSON.stringify({ mcpServers: enabledMcps }, null, 2),
-      "utf8",
+      { encoding: "utf8", mode: 0o600 },
     );
 
     const noticeParts: string[] = [];
@@ -321,6 +370,12 @@ export class ToolPolicyManager {
     if (enabledCliNames.length > 0) {
       noticeParts.push(
         `Permitted machine CLI tools for this session: ${enabledCliNames.join(", ")}.`,
+      );
+    }
+
+    if (imageMcp) {
+      noticeParts.push(
+        "Image generation: you HAVE an image tool, `smp_generate_image` / `smp_generate_images` from the MCP server `smp-images`. The user chose the engine (Nano Banana, ChatGPT or code-drawn) in Models → Image generation. Never say you cannot generate images and never ask for an API key; call the tool. The chat shows generated images itself, so do not just hand over a file path.",
       );
     }
 

@@ -13,10 +13,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Ensure-Command($name, $hint) {
-  if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
-    throw "Required tool '$name' was not found in PATH. $hint"
+function Ensure-Command($name, $hint, $wingetId) {
+  if (Get-Command $name -ErrorAction SilentlyContinue) { return }
+  if ($wingetId -and (Get-Command "winget" -ErrorAction SilentlyContinue)) {
+    Write-Host "'$name' not found; installing $wingetId via winget..." -ForegroundColor Yellow
+    winget install --id $wingetId -e --silent --accept-package-agreements --accept-source-agreements
+    # Pick up the new PATH in this session
+    $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+                [Environment]::GetEnvironmentVariable("Path", "User")
+    if (Get-Command $name -ErrorAction SilentlyContinue) { return }
   }
+  throw "Required tool '$name' was not found in PATH. $hint"
 }
 
 Write-Host ""
@@ -25,7 +32,7 @@ Write-Host "   Super Mega Pump - Windows Installer   " -ForegroundColor Cyan
 Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host ""
 
-Ensure-Command "node" "Install Node.js LTS from https://nodejs.org/"
+Ensure-Command "node" "Install Node.js LTS from https://nodejs.org/" "OpenJS.NodeJS.LTS"
 
 # Detect whether we are running inside an existing Super Mega Pump workspace
 $scriptParent = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -41,7 +48,7 @@ if (-not $InstallDir) {
 }
 
 if (-not (Test-Path (Join-Path $InstallDir "package.json"))) {
-  Ensure-Command "git" "Install Git for Windows from https://git-scm.com/"
+  Ensure-Command "git" "Install Git for Windows from https://git-scm.com/" "Git.Git"
   Write-Host "Cloning Super Mega Pump (with full .git directory) into $InstallDir..." -ForegroundColor Yellow
   git clone $RepoUrl $InstallDir
   if ($LASTEXITCODE -ne 0) { throw "git clone failed." }

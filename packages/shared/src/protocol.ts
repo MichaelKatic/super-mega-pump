@@ -4,9 +4,13 @@ import type {
   IssueHighlight,
 } from "./version.js";
 import type {
+  ImageGenSettings,
+  ImageToolId,
   AccountProfile,
   AiNotesChangeProposal,
   AudioTranscriptionResult,
+  DictationSettings,
+  DictationStatus,
   ChatImageAttachment,
   CostEstimateSummary,
   DaemonStatus,
@@ -14,7 +18,11 @@ import type {
   EffectiveToolPolicy,
   FsDirEntry,
   FsFileContent,
+  GitBranchDetail,
   GitDiffDetail,
+  GitPublishMode,
+  GitPublishResult,
+  GitWorkflowSnapshot,
   InstalledToolPlan,
   JournalEvent,
   ManagedProcess,
@@ -27,6 +35,8 @@ import type {
   ProjectOverviewStats,
   ProjectMediaResult,
   ProjectFileActivityStat,
+  ModelFallbackGroup,
+  ModelRoutingInfo,
   ProjectRunnersSnapshot,
   ProviderCliStatus,
   ProviderId,
@@ -312,6 +322,36 @@ export type DaemonMethodMap = {
     params: { projectId: string; title: string; body: string; draft?: boolean };
     result: { url: string; output: string };
   };
+  "git.workflow": {
+    params: { projectId: string };
+    result: GitWorkflowSnapshot;
+  };
+  "git.publish": {
+    params: {
+      projectId: string;
+      mode: GitPublishMode;
+      message: string;
+      /** Optional branch name to use when mode is "pr" and HEAD is the default branch. */
+      branchName?: string;
+    };
+    result: GitPublishResult;
+  };
+  "git.branchDetail": {
+    params: { projectId: string; branch: string };
+    result: GitBranchDetail;
+  };
+  "git.createBranchPr": {
+    params: { projectId: string; branch: string; title?: string; body?: string };
+    result: { url: string; output: string };
+  };
+  "git.mergePr": {
+    params: {
+      projectId: string;
+      number: number;
+      method?: "merge" | "squash" | "rebase";
+    };
+    result: { output: string };
+  };
   "pty.create": {
     params: { cwd: string; cols?: number; rows?: number; accountId?: string | null; command?: string[] };
     result: { ptyId: string };
@@ -458,6 +498,22 @@ export type DaemonMethodMap = {
     };
     result: InstalledToolPlan[];
   };
+  "imagegen.getSettings": {
+    params: Record<string, never>;
+    result: ImageGenSettings;
+  };
+  "imagegen.setSettings": {
+    params: { tool?: ImageToolId };
+    result: ImageGenSettings;
+  };
+  "models.listFallbackGroups": {
+    params: Record<string, never>;
+    result: ModelFallbackGroup[];
+  };
+  "models.saveFallbackGroups": {
+    params: { groups: ModelFallbackGroup[] | null };
+    result: ModelFallbackGroup[];
+  };
   "models.estimateCost": {
     params: { draftAssignments?: Record<string, string> };
     result: CostEstimateSummary;
@@ -491,8 +547,27 @@ export type DaemonMethodMap = {
     result: ProjectAiNotesState;
   };
   "audio.transcribe": {
-    params: { audioBase64: string; mimeType: string };
+    params: {
+      audioBase64: string;
+      mimeType: string;
+      /** Recent chat text; used only to bias spelling of project terms. */
+      context?: string;
+      /** Quick live preview while recording: fastest installed model, no cleanup. */
+      interim?: boolean;
+    };
     result: AudioTranscriptionResult;
+  };
+  "dictation.getStatus": {
+    params: Record<string, never>;
+    result: DictationStatus;
+  };
+  "dictation.setSettings": {
+    params: Partial<DictationSettings>;
+    result: DictationStatus;
+  };
+  "dictation.install": {
+    params: { model?: string };
+    result: DictationStatus;
   };
   "self.getRepoInfo": {
     params: Record<string, never>;
@@ -645,6 +720,10 @@ export type DaemonBroadcast =
         label: string | null;
         model?: string | null;
         startedAt?: number;
+        /** Providers SMP is choosing between (shown cycling while it decides). */
+        candidates?: ProviderId[];
+        /** Set once a model is picked. */
+        routing?: ModelRoutingInfo;
       };
     }
   | { event: "daemon.status"; data: DaemonStatus }

@@ -8,6 +8,7 @@ import {
   type DaemonMethod,
   type DaemonMethodMap,
   type DaemonStatus,
+  type ImageGenSettings,
   type RpcErrorEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
@@ -16,7 +17,13 @@ import {
 import { WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { AccountProfileManager } from "../accounts/profileManager.js";
-import { transcribeAudioBuffer } from "../audio/transcriber.js";
+import {
+  getDictationSettings,
+  getDictationStatus,
+  installDictationModel,
+  setDictationSettings,
+  transcribeAndClean,
+} from "../audio/dictation.js";
 import { MultiToolCollector } from "../collector/multiToolCollector.js";
 import { openSessionInOriginTool } from "../collector/openInOrigin.js";
 import { openPumpDatabase, type PumpDatabase } from "../db/database.js";
@@ -32,11 +39,19 @@ import {
   unstageFiles,
 } from "../git/gitService.js";
 import {
+  createBranchPr,
+  getBranchDetail,
+  getGitWorkflow,
+  mergePr,
+  publishChanges,
+} from "../git/gitWorkflow.js";
+import {
   createGitHubIssue,
   listGitHubIssues,
   updateGitHubIssueState,
 } from "../issues/githubIssues.js";
 import { ModelRoutingManager } from "../models/modelRouter.js";
+import { IMAGE_TOOLS, isImageTool } from "../imagegen/backends.js";
 import { AiNotesManager } from "../notes/aiNotesManager.js";
 import { PtyManager } from "../pty/ptyManager.js";
 import { ProcessManager } from "../processes/processManager.js";
@@ -124,6 +139,35 @@ export async function startPumpDaemon(options?: {
   const accounts = new AccountProfileManager(store, paths.profilesDir);
   const toolPolicies = new ToolPolicyManager(store, paths.homeDir);
   const modelRouter = new ModelRoutingManager(store);
+  const imageGenSettings = async (): Promise<ImageGenSettings> => {
+    const saved = store.getSetting("image_tool");
+    const statuses = await runner.checkProviders();
+    const agyInstalled = statuses.find((c) => c.provider === "agy")?.installed ?? false;
+    const codexInstalled = statuses.find((c) => c.provider === "codex")?.installed ?? false;
+    return {
+      tool: isImageTool(saved) ? saved : "nano_banana",
+      codexInstalled,
+      tools: IMAGE_TOOLS.map((t) => ({
+        ...t,
+        available:
+          t.id === "nano_banana" ? agyInstalled : t.id === "chatgpt" ? codexInstalled : true,
+        ...(t.id === "nano_banana" && !agyInstalled
+          ? { note: "Antigravity (agy) is not installed or signed in." }
+          : t.id === "chatgpt" && !codexInstalled
+            ? { note: "Install the Codex CLI (bottom right) and run `codex login` to use this." }
+            : {}),
+      })),
+    };
+  };
+  toolPolicies.setImageConfigProvider(() => {
+    const tool = store.getSetting("image_tool");
+    const rule = modelRouter.getModelForTask("task:code_image_generation");
+    return {
+      tool: isImageTool(tool) ? tool : "nano_banana",
+      codeProvider: rule?.provider ?? "claude",
+      codeModel: rule?.modelName ?? null,
+    };
+  });
   const aiNotes = new AiNotesManager(
     store,
     () => modelRouter.getModelForTask("task:ai_notes")?.displayName ?? "Default",
@@ -727,6 +771,61 @@ export async function startPumpDaemon(options?: {
         )) as DaemonMethodMap[M]["result"];
       }
 
+      case "git.workflow": {
+        const p = params as DaemonMethodMap["git.workflow"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await getGitWorkflow(
+          project.id,
+          project.rootPath,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.publish": {
+        const p = params as DaemonMethodMap["git.publish"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await publishChanges(
+          project.rootPath,
+          p.mode === "pr" ? "pr" : "push",
+          p.message,
+          p.branchName,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.branchDetail": {
+        const p = params as DaemonMethodMap["git.branchDetail"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await getBranchDetail(
+          project.rootPath,
+          p.branch,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.createBranchPr": {
+        const p = params as DaemonMethodMap["git.createBranchPr"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await createBranchPr(
+          project.rootPath,
+          p.branch,
+          p.title,
+          p.body,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "git.mergePr": {
+        const p = params as DaemonMethodMap["git.mergePr"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        return (await mergePr(
+          project.rootPath,
+          p.number,
+          p.method,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
       case "pty.create": {
         const p = params as DaemonMethodMap["pty.create"]["params"];
         const account = p.accountId ? store.getAccount(p.accountId) : null;
@@ -944,6 +1043,23 @@ export async function startPumpDaemon(options?: {
         return modelRouter.updatePlan(p, cliStatuses) as DaemonMethodMap[M]["result"];
       }
 
+      case "imagegen.getSettings":
+        return (await imageGenSettings()) as DaemonMethodMap[M]["result"];
+
+      case "imagegen.setSettings": {
+        const p = params as DaemonMethodMap["imagegen.setSettings"]["params"];
+        if (p.tool && isImageTool(p.tool)) store.setSetting("image_tool", p.tool);
+        return (await imageGenSettings()) as DaemonMethodMap[M]["result"];
+      }
+
+      case "models.listFallbackGroups":
+        return modelRouter.listFallbackGroups() as DaemonMethodMap[M]["result"];
+
+      case "models.saveFallbackGroups": {
+        const p = params as DaemonMethodMap["models.saveFallbackGroups"]["params"];
+        return modelRouter.saveFallbackGroups(p.groups) as DaemonMethodMap[M]["result"];
+      }
+
       case "models.estimateCost": {
         const p = params as DaemonMethodMap["models.estimateCost"]["params"];
         const cliStatuses = await runner.checkProviders();
@@ -999,13 +1115,17 @@ export async function startPumpDaemon(options?: {
 
       case "audio.transcribe": {
         const p = params as DaemonMethodMap["audio.transcribe"]["params"];
-        const res = await transcribeAudioBuffer({
+        const res = await transcribeAndClean({
+          store,
+          router: modelRouter,
+          homeDir: paths.homeDir,
+          tmpDir: path.join(paths.homeDir, "tmp"),
           audioBase64: p.audioBase64,
           mimeType: p.mimeType,
-          tmpDir: path.join(paths.homeDir, "tmp"),
-          openAiApiKey: store.getSetting("openai_api_key"),
+          context: p.context,
+          interim: p.interim,
         });
-        if (res.text) {
+        if (res.text && !p.interim) {
           const audioModel = modelRouter.getModelForTask("task:audio_transcription");
           store.recordUsage({
             taskId: "task:audio_transcription",
@@ -1016,6 +1136,23 @@ export async function startPumpDaemon(options?: {
           });
         }
         return res as DaemonMethodMap[M]["result"];
+      }
+
+      case "dictation.getStatus":
+        return getDictationStatus(store, paths.homeDir, modelRouter) as DaemonMethodMap[M]["result"];
+
+      case "dictation.setSettings": {
+        const p = params as DaemonMethodMap["dictation.setSettings"]["params"];
+        const before = getDictationSettings(store).whisperModel;
+        const after = setDictationSettings(store, p);
+        if (after.whisperModel !== before) installDictationModel(store, paths.homeDir);
+        return getDictationStatus(store, paths.homeDir, modelRouter) as DaemonMethodMap[M]["result"];
+      }
+
+      case "dictation.install": {
+        const p = params as DaemonMethodMap["dictation.install"]["params"];
+        installDictationModel(store, paths.homeDir, p.model);
+        return getDictationStatus(store, paths.homeDir, modelRouter) as DaemonMethodMap[M]["result"];
       }
 
       case "self.getRepoInfo": {

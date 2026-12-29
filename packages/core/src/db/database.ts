@@ -12,7 +12,7 @@ export function openPumpDatabase(dbPath: string): PumpDatabase {
   const sqlite = new Database(dbPath);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
-  sqlite.pragma("busy_timeout = 5000");
+  sqlite.pragma("busy_timeout = 15000");
 
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS settings (

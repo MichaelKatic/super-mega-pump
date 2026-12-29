@@ -14,6 +14,12 @@ interface PersistedSidebarPrefs {
   projectGroupByProjectId: Record<string, string>;
   unreadSessionIds: Record<string, true>;
   activityCategoryLimit: number;
+  /**
+   * Parent conversations whose side chats are shown. Absent means collapsed: a
+   * conversation with side chats starts collapsed until the user expands it (or starts a
+   * new side chat from it).
+   */
+  expandedSideChatParents: Record<string, true>;
 }
 
 const STORAGE_KEY = "smp-sidebar-prefs-v1";
@@ -55,6 +61,12 @@ function normalizePrefs(
       parsed.activityCategoryLimit >= 1
         ? parsed.activityCategoryLimit
         : 5,
+    expandedSideChatParents:
+      parsed.expandedSideChatParents &&
+      typeof parsed.expandedSideChatParents === "object" &&
+      !Array.isArray(parsed.expandedSideChatParents)
+        ? parsed.expandedSideChatParents
+        : {},
   };
 }
 
@@ -102,6 +114,8 @@ export interface SidebarPrefsState extends PersistedSidebarPrefs {
   markSessionUnread: (sessionId: string) => void;
   markSessionRead: (sessionId: string) => void;
   markAllSessionsRead: () => void;
+  toggleSideChatsExpanded: (parentSessionId: string) => void;
+  expandSideChats: (parentSessionId: string) => void;
 }
 
 const initial = loadPrefs();
@@ -117,6 +131,8 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
       unreadSessionIds: partial.unreadSessionIds ?? state.unreadSessionIds,
       activityCategoryLimit:
         partial.activityCategoryLimit ?? state.activityCategoryLimit,
+      expandedSideChatParents:
+        partial.expandedSideChatParents ?? state.expandedSideChatParents,
     };
     savePrefs(next);
     set(next);
@@ -128,6 +144,7 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
     projectGroupByProjectId: initial?.projectGroupByProjectId ?? {},
     unreadSessionIds: initial?.unreadSessionIds ?? {},
     activityCategoryLimit: initial?.activityCategoryLimit ?? 5,
+    expandedSideChatParents: initial?.expandedSideChatParents ?? {},
 
     setSidebarTab(tab) {
       commit({ sidebarTab: tab });
@@ -201,6 +218,23 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
       const next = { ...get().unreadSessionIds };
       delete next[sessionId];
       commit({ unreadSessionIds: next });
+    },
+
+    toggleSideChatsExpanded(parentSessionId) {
+      const next = { ...get().expandedSideChatParents };
+      if (next[parentSessionId]) delete next[parentSessionId];
+      else next[parentSessionId] = true;
+      commit({ expandedSideChatParents: next });
+    },
+
+    expandSideChats(parentSessionId) {
+      if (get().expandedSideChatParents[parentSessionId]) return;
+      commit({
+        expandedSideChatParents: {
+          ...get().expandedSideChatParents,
+          [parentSessionId]: true,
+        },
+      });
     },
 
     markAllSessionsRead() {

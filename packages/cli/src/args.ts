@@ -6,6 +6,30 @@ export type OutputFormat =
   | "stream-json"
   | "claude-stream-json";
 
+export interface ImageFlags {
+  outDir?: string;
+  name?: string;
+  aspect?: string;
+  size?: string;
+  format?: "png" | "jpg";
+  references: string[];
+  style?: string;
+  model?: string;
+  overwrite: boolean;
+  retries?: number;
+  concurrency?: number;
+  minQuotaPct?: number;
+  timeoutSec?: number;
+  dryRun: boolean;
+  json: boolean;
+}
+
+export type ImageCommand =
+  | { action: "generate"; prompt: string | null; flags: ImageFlags }
+  | { action: "batch"; file: string | null; flags: ImageFlags }
+  | { action: "quota"; flags: ImageFlags }
+  | { action: "help"; flags: ImageFlags };
+
 export type SmpCommand =
   | { kind: "help" }
   | { kind: "version" }
@@ -13,9 +37,10 @@ export type SmpCommand =
   | { kind: "whoami"; provider: ProviderId | "auto"; json: boolean }
   | { kind: "login"; provider: ProviderId | "auto" }
   | { kind: "daemon"; action: "status" | "start" | "stop"; port?: number }
+  | ({ kind: "image" } & ImageCommand)
   | {
       kind: "mcp";
-      mode: "client" | "tools";
+      mode: "client" | "tools" | "images";
       transport: "stdio" | "http";
       port: number;
       host: string;
@@ -105,8 +130,12 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
     return { kind: "daemon", action, port };
   }
 
+  if (first === "image" || first === "img") {
+    return { kind: "image", ...parseImageArgs(argv.slice(1)) };
+  }
+
   if (first === "mcp") {
-    let mode: "client" | "tools" = "client";
+    let mode: "client" | "tools" | "images" = "client";
     let transport: "stdio" | "http" = "stdio";
     let port = 47832;
     let host = "127.0.0.1";
@@ -114,7 +143,7 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
       const a = argv[i];
       if (a === "--mode" && argv[i + 1]) {
         const v = argv[++i];
-        if (v === "client" || v === "tools") mode = v;
+        if (v === "client" || v === "tools" || v === "images") mode = v;
       } else if (a === "--transport" && argv[i + 1]) {
         const v = argv[++i];
         if (v === "stdio" || v === "http") transport = v;
@@ -222,5 +251,60 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
     disableTools,
     noSessionPersistence,
     cwd,
+  };
+}
+
+function toInt(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number.parseInt(value, 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * Parses `smp image ...`:
+ *   smp image "<prompt>" [flags]       one image
+ *   smp image batch <file> [flags]     many images from a prompt file
+ *   smp image quota                    Antigravity Gemini quota left
+ */
+export function parseImageArgs(args: readonly string[]): ImageCommand {
+  const flags: ImageFlags = { references: [], overwrite: false, dryRun: false, json: false };
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    const next = args[i + 1];
+    const takeValue = () => args[++i];
+    if ((a === "--out" || a === "-o") && next !== undefined) flags.outDir = takeValue();
+    else if ((a === "--name" || a === "-n") && next !== undefined) flags.name = takeValue();
+    else if (a === "--aspect" && next !== undefined) flags.aspect = takeValue();
+    else if (a === "--size" && next !== undefined) flags.size = takeValue();
+    else if (a === "--format" && next !== undefined) {
+      const v = takeValue();
+      if (v === "png" || v === "jpg") flags.format = v;
+      else if (v === "jpeg") flags.format = "jpg";
+    } else if ((a === "--ref" || a === "--reference") && next !== undefined) flags.references.push(takeValue()!);
+    else if (a === "--style" && next !== undefined) flags.style = takeValue();
+    else if ((a === "--model" || a === "-m") && next !== undefined) flags.model = takeValue();
+    else if (a === "--overwrite") flags.overwrite = true;
+    else if (a === "--retries" && next !== undefined) flags.retries = toInt(takeValue());
+    else if ((a === "--concurrency" || a === "-c") && next !== undefined) flags.concurrency = toInt(takeValue());
+    else if (a === "--min-quota" && next !== undefined) flags.minQuotaPct = toInt(takeValue());
+    else if (a === "--timeout" && next !== undefined) flags.timeoutSec = toInt(takeValue());
+    else if (a === "--dry-run") flags.dryRun = true;
+    else if (a === "--json") flags.json = true;
+    else if (a === "-h" || a === "--help") return { action: "help", flags };
+    // A prompt may legitimately start with "-" (e.g. "- a red sword"); only treat
+    // single-token dashed words as flags.
+    else if (!a.startsWith("-") || /\s/.test(a)) positionals.push(a);
+  }
+
+  const sub = positionals[0];
+  if (sub === "quota") return { action: "quota", flags };
+  if (sub === "help") return { action: "help", flags };
+  if (sub === "batch") return { action: "batch", file: positionals[1] ?? null, flags };
+  return {
+    action: "generate",
+    prompt: positionals.length ? positionals.join(" ") : null,
+    flags,
   };
 }

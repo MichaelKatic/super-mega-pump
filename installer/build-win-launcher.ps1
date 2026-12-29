@@ -26,6 +26,8 @@ $cscArgs = @(
   "/target:winexe",
   "/optimize+",
   "/out:$outExe",
+  "/reference:System.Core.dll",
+  "/reference:System.Management.dll",
   "/reference:System.Windows.Forms.dll"
 )
 if (Test-Path $iconPath) {

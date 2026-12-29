@@ -18,7 +18,7 @@ const formatReset = (ms?: number): string => {
   })}`;
 };
 
-const usageColor = (pct: number): string =>
+export const usageColor = (pct: number): string =>
   pct >= 90 ? "bg-rose-500" : pct >= 70 ? "bg-amber-400" : "bg-emerald-400";
 
 const TOOLTIP_WIDTH = 256;
@@ -261,8 +261,8 @@ export const PlanUsageSection: React.FC<{
             <div className="min-w-0">
               <div className="truncate text-slate-200">{plan.planName}</div>
               <div className="text-[10px] text-slate-500">
-                {plan.monthlyCostUsd > 0
-                  ? `$${plan.monthlyCostUsd}/mo`
+                {Math.round(plan.monthlyCostUsd) > 0
+                  ? `$${Math.round(plan.monthlyCostUsd)}/mo`
                   : "No monthly fee"}
               </div>
             </div>

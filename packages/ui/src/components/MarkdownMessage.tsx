@@ -4,6 +4,7 @@ import { resolveImageSrc } from "../lib/imageSource.js";
 import { useImageViewerStore } from "../store/useImageViewerStore.js";
 import { Check, Copy } from "lucide-react";
 import { HighlightedCode } from "./HighlightedCode.js";
+import { FileRef, fileUrlToPath, filePathOf, linkifyFiles } from "./FileRef.js";
 
 export const ImageIdPrefixContext = React.createContext<string>("");
 
@@ -73,7 +74,8 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = memo(({ lang, code }
 });
 
 const INLINE_TOKEN_SOURCE =
-  "(!\\[[^\\]\\n]*\\]\\([^)\\s]+\\)|`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|_[^_\\n]+?_|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:)[^)\\s]+\\))";
+  // `_` emphasis only counts at word edges, so file names like style1_dippen_clue.jpg stay intact.
+  "(!\\[[^\\]\\n]*\\]\\([^)\\s]+\\)|`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|(?<![A-Za-z0-9_])__[^_\\n]+?__(?![A-Za-z0-9_])|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|(?<![A-Za-z0-9_])_[^_\\n]+?_(?![A-Za-z0-9_])|\\[[^\\]\\n]+\\]\\((?:https?:\\/\\/|mailto:|file:\\/\\/\\/)[^)\\s]+\\))";
 
 function renderInline(
   text: string,
@@ -91,7 +93,7 @@ function renderInline(
 
   while ((match = re.exec(text)) !== null) {
     if (match.index > lastIdx) {
-      nodes.push(text.slice(lastIdx, match.index));
+      nodes.push(...linkifyFiles(text.slice(lastIdx, match.index), `${keyPrefix}-p${tokIdx}`));
     }
     const token = match[0];
     const key = `${keyPrefix}-${tokIdx++}`;
@@ -101,6 +103,10 @@ function renderInline(
       const alt = token.slice(2, close);
       const src = token.slice(close + 2, -1);
       nodes.push(<MarkdownImage key={key} alt={alt} src={src} />);
+    } else if (token.startsWith("`") && token.endsWith("`") && filePathOf(token.slice(1, -1))) {
+      nodes.push(
+        <FileRef key={key} path={filePathOf(token.slice(1, -1))!} display={token.slice(1, -1)} code />,
+      );
     } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
         <code
@@ -139,6 +145,12 @@ function renderInline(
       if (splitIdx > 0) {
         const label = token.slice(1, splitIdx);
         const href = token.slice(splitIdx + 2, -1);
+        if (href.startsWith("file:///")) {
+          // A local file: clickable inside the project (click = show in explorer, double-click = open).
+          nodes.push(<FileRef key={key} path={fileUrlToPath(href)} display={label} />);
+          lastIdx = match.index + token.length;
+          continue;
+        }
         nodes.push(
           <a
             key={key}
@@ -161,7 +173,7 @@ function renderInline(
   }
 
   if (lastIdx < text.length) {
-    nodes.push(text.slice(lastIdx));
+    nodes.push(...linkifyFiles(text.slice(lastIdx), `${keyPrefix}-pe`));
   }
   return nodes;
 }

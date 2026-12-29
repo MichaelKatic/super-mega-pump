@@ -55,6 +55,13 @@ export {
   unstageFiles,
 } from "./git/gitService.js";
 export {
+  createBranchPr,
+  getBranchDetail,
+  getGitWorkflow,
+  mergePr,
+  publishChanges,
+} from "./git/gitWorkflow.js";
+export {
   MultiToolCollector,
   getDefaultScraperRoots,
   type ScraperRoots,
@@ -103,3 +110,53 @@ export {
 } from "./notes/aiNotesManager.js";
 export { transcribeAudioBuffer } from "./audio/transcriber.js";
 export { detectSelfRepoPath, ensureSelfProject } from "./self/selfRepo.js";
+export {
+  DEFAULT_MIN_QUOTA_PCT,
+  MAX_BATCH_CONCURRENCY,
+  getImageQuota,
+  manifestPathFor,
+  runImageBatch,
+  type BatchOptions,
+  type BatchSummary,
+  type QuotaSnapshot,
+} from "./imagegen/batch.js";
+export {
+  IMAGE_TOOLS,
+  buildCodeImagePrompt,
+  generateCodeImage,
+  generateImageWithTool,
+  generateCodexImage,
+  isImageTool,
+  buildCodexImagePrompt,
+  type ImageTool,
+  type ImageToolOptions,
+} from "./imagegen/backends.js";
+export {
+  buildImagePrompt,
+  existingImageResult,
+  findExistingImage,
+  generateImage,
+  spawnAgy,
+  type AgyRunRequest,
+  type AgyRunResult,
+  type AgyRunner,
+  type GenerateImageOptions,
+  type ImageResult,
+  type ImageStatus,
+} from "./imagegen/imageGen.js";
+export {
+  parseAspect,
+  parseSize,
+  sniffImage,
+  type ImageFormat,
+  type ImageInfo,
+} from "./imagegen/imageFile.js";
+export {
+  MAX_PROMPT_CHARS,
+  dedupeNames,
+  parsePromptFile,
+  sanitizeName,
+  slugFromPrompt,
+  type ImageJob,
+  type ParsedPromptFile,
+} from "./imagegen/promptFile.js";

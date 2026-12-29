@@ -64,6 +64,16 @@ const desktopApi = {
       ok: boolean;
     }>;
   },
+  openPath(
+    rootPath: string,
+    relativePath: string,
+    action: "open" | "openWith" | "reveal",
+  ): Promise<{ ok: boolean; error?: string }> {
+    return ipcRenderer.invoke("pump:openPath", rootPath, relativePath, action) as Promise<{
+      ok: boolean;
+      error?: string;
+    }>;
+  },
   readUiPref(key: string): Promise<unknown> {
     return ipcRenderer.invoke("pump:readUiPref", key);
   },

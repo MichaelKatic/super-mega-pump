@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } from "electron";
 import WebSocket from "ws";
 import type {
   DaemonBroadcast,
@@ -21,12 +21,106 @@ interface DaemonStateFile {
   version: string;
 }
 
+interface DesktopStateFile {
+  pid: number;
+  parentPid: number;
+  controlPort: number;
+  token: string;
+  vitePort: number | null;
+  startedAt: number;
+  repoRoot: string | null;
+  packaged: boolean;
+}
+
 const PUMP_HOME =
   process.env.PUMP_HOME_DIR ?? path.join(os.homedir(), ".super-mega-pump");
 const DAEMON_STATE_PATH = path.join(PUMP_HOME, "daemon.json");
 const DAEMON_LOG_PATH = path.join(PUMP_HOME, "daemon.log");
+const DESKTOP_STATE_PATH = path.join(PUMP_HOME, "desktop.json");
+const DESKTOP_CRASH_LOG_PATH = path.join(PUMP_HOME, "desktop-crash.log");
 const UI_PREFS_PATH = path.join(PUMP_HOME, "ui-prefs.json");
+const DEFAULT_DAEMON_PORT = 47831;
 const DESKTOP_BOOTED_AT = Date.now();
+
+function logDesktopEvent(
+  level: "info" | "warn" | "error",
+  message: string,
+  details?: unknown,
+): void {
+  const ts = new Date().toISOString();
+  let suffix = "";
+  if (details !== undefined) {
+    if (details instanceof Error) {
+      suffix = ` ${details.stack ?? details.message}`;
+    } else {
+      try {
+        suffix = ` ${JSON.stringify(details)}`;
+      } catch {
+        suffix = ` ${String(details)}`;
+      }
+    }
+  }
+  const line = `[${ts}] [desktop:${level}] (pid=${process.pid}) ${message}${suffix}`;
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.log(line);
+
+  if (level === "warn" || level === "error") {
+    try {
+      fs.mkdirSync(PUMP_HOME, { recursive: true });
+      try {
+        const st = fs.statSync(DESKTOP_CRASH_LOG_PATH);
+        if (st.size > 1024 * 1024) {
+          const prev = DESKTOP_CRASH_LOG_PATH + ".prev";
+          try {
+            fs.unlinkSync(prev);
+          } catch {
+            // ignore
+          }
+          fs.renameSync(DESKTOP_CRASH_LOG_PATH, prev);
+        }
+      } catch {
+        // file may not exist yet
+      }
+      fs.appendFileSync(DESKTOP_CRASH_LOG_PATH, line + "\n", "utf8");
+    } catch {
+      // ignore log file write errors
+    }
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+function timingSafeTokenEqual(provided: string | null, expected: string): boolean {
+  if (!provided) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+process.on("uncaughtException", (err) => {
+  logDesktopEvent("error", "uncaughtException", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  logDesktopEvent("error", "unhandledRejection", reason);
+});
+
+app.on("child-process-gone", (_event, details) => {
+  if (details.reason !== "clean-exit") {
+    logDesktopEvent("error", "child-process-gone", details);
+  }
+});
 
 function readAllUiPrefs(): Record<string, unknown> {
   try {
@@ -53,6 +147,11 @@ function writeUiPrefKey(key: string, value: unknown): void {
 
 let mainWindow: BrowserWindow | null = null;
 let daemonWs: WebSocket | null = null;
+let controlServer: http.Server | null = null;
+let relaunchStatusInterval: NodeJS.Timeout | null = null;
+let isRecreatingWindow = false;
+let isQuitting = false;
+const rendererCrashTimestamps: number[] = [];
 
 function safeSendToRenderer(channel: string, ...args: unknown[]): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -294,7 +393,12 @@ function getHealth(port: number): Promise<HealthInfo | null> {
   });
 }
 
-function requestDaemonShutdown(port: number, token: string): Promise<boolean> {
+type DaemonShutdownResult = "stopped" | "busy" | "failed";
+
+function requestDaemonShutdown(
+  port: number,
+  token: string,
+): Promise<DaemonShutdownResult> {
   return new Promise((resolve) => {
     const req = http.request(
       `http://127.0.0.1:${port}/shutdown`,
@@ -304,16 +408,57 @@ function requestDaemonShutdown(port: number, token: string): Promise<boolean> {
       },
       (res) => {
         res.resume();
-        resolve(res.statusCode === 200);
+        if (res.statusCode === 200) return resolve("stopped");
+        if (res.statusCode === 409) return resolve("busy");
+        return resolve("failed");
       },
     );
-    req.on("error", () => resolve(false));
+    req.on("error", () => resolve("failed"));
     req.setTimeout(1500, () => {
       req.destroy();
-      resolve(false);
+      resolve("failed");
     });
     req.end();
   });
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return !isPidAlive(pid);
+}
+
+async function stopDaemonCleanly(
+  state: DaemonStateFile,
+): Promise<"stopped" | "busy" | "still_alive"> {
+  const res = await requestDaemonShutdown(state.port, state.token);
+  if (res === "busy") return "busy";
+
+  if (res === "stopped") {
+    if (await waitForPidExit(state.pid, 4000)) return "stopped";
+  }
+
+  // Graceful HTTP shutdown failed or timed out; confirm there are no active sessions before forcing exit.
+  const latestHealth = await getHealth(state.port);
+  if (latestHealth?.ok && (latestHealth.activeSessions ?? 0) > 0) {
+    return "busy";
+  }
+
+  try {
+    process.kill(state.pid, "SIGTERM");
+  } catch {
+    // Ignore if already exited
+  }
+  if (await waitForPidExit(state.pid, 2500)) return "stopped";
+
+  logDesktopEvent(
+    "warn",
+    `Failed to terminate outdated pump-daemon pid=${state.pid}; reusing it to prevent duplicate SQLite writers`,
+  );
+  return "still_alive";
 }
 
 function readDaemonState(): DaemonStateFile | null {
@@ -361,25 +506,36 @@ async function ensureDetachedDaemon(): Promise<DaemonStateFile> {
       const isOutdatedDaemon =
         health.startedAt === undefined || scriptMtime > existing.startedAt;
       if (isOutdatedDaemon && (health.activeSessions ?? 0) === 0) {
-        const gracefullyStopped = await requestDaemonShutdown(
-          existing.port,
-          existing.token,
-        );
-        if (!gracefullyStopped) {
-          try {
-            process.kill(existing.pid, "SIGTERM");
-          } catch {
-            // Ignore if already exited
-          }
-        }
-        const stopDeadline = Date.now() + 3000;
-        while (Date.now() < stopDeadline && (await getHealth(existing.port))?.ok) {
-          await new Promise((r) => setTimeout(r, 100));
+        const stopStatus = await stopDaemonCleanly(existing);
+        if (stopStatus !== "stopped") {
+          // Never spawn a second daemon alongside a live one (causes SQLITE_BUSY).
+          return existing;
         }
       } else {
         return existing;
       }
     }
+  }
+
+  // Also check if an orphaned daemon is still listening on the default port (e.g. after a previous
+  // ungraceful restart) and stop it if idle so we never run two daemons against the same pump.db.
+  const defaultPortHealth = await getHealth(DEFAULT_DAEMON_PORT);
+  if (
+    defaultPortHealth?.ok &&
+    defaultPortHealth.pid &&
+    (!existing || defaultPortHealth.pid !== existing.pid) &&
+    (defaultPortHealth.activeSessions ?? 0) === 0
+  ) {
+    logDesktopEvent(
+      "warn",
+      `Stopping orphaned idle pump-daemon on default port ${DEFAULT_DAEMON_PORT} (pid=${defaultPortHealth.pid})`,
+    );
+    try {
+      process.kill(defaultPortHealth.pid, "SIGTERM");
+    } catch {
+      // Ignore if already exited
+    }
+    await waitForPidExit(defaultPortHealth.pid, 2500);
   }
 
   // Remove stale daemon.json before spawning so we only match the freshly started daemon
@@ -683,23 +839,322 @@ function createWindow(): void {
       console.error(`[renderer:${level}] ${message} (${sourceId}:${line})`);
     }
   });
-  mainWindow.webContents.on("did-fail-load", (_e, errorCode, errorDescription, validatedURL) => {
-    console.error(`[renderer:did-fail-load] ${errorCode} ${errorDescription} (${validatedURL})`);
+
+  let loadRetryCount = 0;
+  let loadRetryTimer: NodeJS.Timeout | null = null;
+
+  const loadMainWindowContent = (win: BrowserWindow): void => {
+    if (win.isDestroyed()) return;
+    if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+      void win.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+    } else {
+      void win.loadFile(
+        path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`),
+      );
+    }
+  };
+
+  mainWindow.webContents.on("did-finish-load", () => {
+    loadRetryCount = 0;
   });
+
+  mainWindow.webContents.on(
+    "did-fail-load",
+    (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      // -3 is ERR_ABORTED (normal during fast reload/redirect)
+      if (errorCode === -3 || !isMainFrame) return;
+      logDesktopEvent("error", "renderer:did-fail-load", {
+        errorCode,
+        errorDescription,
+        validatedURL,
+      });
+      if (MAIN_WINDOW_VITE_DEV_SERVER_URL && loadRetryCount < 5 && !isQuitting) {
+        loadRetryCount++;
+        if (loadRetryTimer) clearTimeout(loadRetryTimer);
+        loadRetryTimer = setTimeout(() => {
+          loadRetryTimer = null;
+          if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
+            loadMainWindowContent(mainWindow);
+          }
+        }, 800 * loadRetryCount);
+      }
+    },
+  );
+
   mainWindow.webContents.on("render-process-gone", (_e, details) => {
-    console.error("[renderer:gone]", details);
+    logDesktopEvent("error", "renderer:gone", details);
+    if (details.reason === "clean-exit" || isQuitting) return;
+
+    const now = Date.now();
+    while (
+      rendererCrashTimestamps.length > 0 &&
+      now - rendererCrashTimestamps[0]! > 30_000
+    ) {
+      rendererCrashTimestamps.shift();
+    }
+    rendererCrashTimestamps.push(now);
+
+    if (rendererCrashTimestamps.length <= 3) {
+      logDesktopEvent(
+        "warn",
+        `Auto-recovering window after renderer crash (${details.reason}, attempt ${rendererCrashTimestamps.length}/3)`,
+      );
+      setTimeout(() => {
+        if (isQuitting) return;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          loadMainWindowContent(mainWindow);
+          if (!mainWindow.isVisible()) mainWindow.show();
+        } else {
+          createWindow();
+        }
+      }, 400);
+    } else {
+      const parentWin =
+        mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const choice = parentWin
+        ? dialog.showMessageBoxSync(parentWin, {
+            type: "error",
+            title: "Super Mega Pump",
+            message: "The Super Mega Pump UI process crashed repeatedly.",
+            detail: `Reason: ${details.reason} (exit code ${details.exitCode})\nCrash log: ${DESKTOP_CRASH_LOG_PATH}`,
+            buttons: ["Reload Window", "Quit"],
+            defaultId: 0,
+            cancelId: 1,
+          })
+        : dialog.showMessageBoxSync({
+            type: "error",
+            title: "Super Mega Pump",
+            message: "The Super Mega Pump UI process crashed repeatedly.",
+            detail: `Reason: ${details.reason} (exit code ${details.exitCode})\nCrash log: ${DESKTOP_CRASH_LOG_PATH}`,
+            buttons: ["Reload Window", "Quit"],
+            defaultId: 0,
+            cancelId: 1,
+          });
+      if (choice === 0) {
+        rendererCrashTimestamps.length = 0;
+        isRecreatingWindow = true;
+        try {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.destroy();
+          }
+          createWindow();
+        } finally {
+          isRecreatingWindow = false;
+        }
+      } else {
+        isQuitting = true;
+        cleanupDesktopResources();
+        app.exit(1);
+      }
+    }
   });
 
-  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    void mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
-  } else {
-    void mainWindow.loadFile(
-      path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`),
-    );
-  }
+  mainWindow.on("unresponsive", () => {
+    logDesktopEvent("warn", "mainWindow became unresponsive");
+  });
+  mainWindow.on("responsive", () => {
+    logDesktopEvent("info", "mainWindow became responsive again");
+  });
 
-  mainWindow.on("closed", () => {
-    mainWindow = null;
+  loadMainWindowContent(mainWindow);
+
+  const createdWin = mainWindow;
+  createdWin.on("closed", () => {
+    if (loadRetryTimer) {
+      clearTimeout(loadRetryTimer);
+      loadRetryTimer = null;
+    }
+    if (mainWindow === createdWin) {
+      mainWindow = null;
+    }
+  });
+}
+
+function ensureWindowOnVisibleDisplay(win: BrowserWindow): void {
+  try {
+    const bounds = win.getBounds();
+    const displays = screen.getAllDisplays();
+    const isVisibleOnAny = displays.some((d) => {
+      const wa = d.workArea;
+      const overlapX = Math.max(
+        0,
+        Math.min(bounds.x + bounds.width, wa.x + wa.width) - Math.max(bounds.x, wa.x),
+      );
+      const overlapY = Math.max(
+        0,
+        Math.min(bounds.y + bounds.height, wa.y + wa.height) - Math.max(bounds.y, wa.y),
+      );
+      return overlapX >= 80 && overlapY >= 60;
+    });
+    if (!isVisibleOnAny) {
+      const primary = screen.getPrimaryDisplay().workArea;
+      const width = Math.min(bounds.width || 1440, primary.width);
+      const height = Math.min(bounds.height || 920, primary.height);
+      const x = Math.round(primary.x + (primary.width - width) / 2);
+      const y = Math.round(primary.y + (primary.height - height) / 2);
+      win.setBounds({ x, y, width, height });
+    }
+  } catch {
+    // ignore display query failures
+  }
+}
+
+function focusOrRecreateMainWindow(): "focused" | "recreated" {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    logDesktopEvent("warn", "Main window missing on focus request; recreating window");
+    Menu.setApplicationMenu(null);
+    createWindow();
+    return "recreated";
+  }
+  ensureWindowOnVisibleDisplay(mainWindow);
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.moveTop?.();
+  mainWindow.focus();
+  return "focused";
+}
+
+function cleanupDesktopStateFile(): void {
+  try {
+    if (!fs.existsSync(DESKTOP_STATE_PATH)) return;
+    const raw = fs.readFileSync(DESKTOP_STATE_PATH, "utf8");
+    const parsed = JSON.parse(raw) as Partial<DesktopStateFile>;
+    if (parsed.pid === process.pid) {
+      fs.unlinkSync(DESKTOP_STATE_PATH);
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function cleanupDesktopResources(): void {
+  if (relaunchStatusInterval) {
+    clearInterval(relaunchStatusInterval);
+    relaunchStatusInterval = null;
+  }
+  stopNativeSpeechProc();
+  if (daemonWs) {
+    try {
+      daemonWs.close();
+    } catch {
+      // ignore
+    }
+    daemonWs = null;
+  }
+  if (controlServer) {
+    try {
+      controlServer.closeAllConnections?.();
+      controlServer.close();
+    } catch {
+      // ignore
+    }
+    controlServer = null;
+  }
+  cleanupDesktopStateFile();
+}
+
+function getViteDevPort(): number | null {
+  if (!MAIN_WINDOW_VITE_DEV_SERVER_URL) return null;
+  try {
+    const parsed = new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+    const port = Number.parseInt(parsed.port, 10);
+    return Number.isFinite(port) && port > 0 ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+function startDesktopControlServer(): Promise<void> {
+  if (controlServer) return Promise.resolve();
+  const controlToken = crypto.randomBytes(24).toString("hex");
+
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/health" && req.method === "GET") {
+        const hasWindow = Boolean(mainWindow && !mainWindow.isDestroyed());
+        const windowVisible = Boolean(
+          hasWindow && mainWindow?.isVisible() && !mainWindow?.isMinimized(),
+        );
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            pid: process.pid,
+            hasWindow,
+            windowVisible,
+            startedAt: DESKTOP_BOOTED_AT,
+          }),
+        );
+        return;
+      }
+
+      if (req.url === "/focus" && req.method === "POST") {
+        const auth = req.headers.authorization;
+        const provided = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+        if (!timingSafeTokenEqual(provided, controlToken)) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        const action = focusOrRecreateMainWindow();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, action }));
+        return;
+      }
+
+      if (req.url === "/quit" && req.method === "POST") {
+        const auth = req.headers.authorization;
+        const provided = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+        if (!timingSafeTokenEqual(provided, controlToken)) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        isQuitting = true;
+        setTimeout(() => {
+          cleanupDesktopResources();
+          app.exit(0);
+        }, 50);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    srv.on("error", (err) => {
+      logDesktopEvent("warn", "Failed to start desktop control server", err);
+      resolve();
+    });
+
+    srv.listen(0, "127.0.0.1", () => {
+      controlServer = srv;
+      const addr = srv.address();
+      const controlPort = addr && typeof addr === "object" ? addr.port : 0;
+      if (controlPort > 0) {
+        const state: DesktopStateFile = {
+          pid: process.pid,
+          parentPid: process.ppid,
+          controlPort,
+          token: controlToken,
+          vitePort: getViteDevPort(),
+          startedAt: DESKTOP_BOOTED_AT,
+          repoRoot: resolveRepoRoot(),
+          packaged: app.isPackaged,
+        };
+        try {
+          fs.mkdirSync(PUMP_HOME, { recursive: true });
+          const tmpPath = `${DESKTOP_STATE_PATH}.${process.pid}.tmp`;
+          fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+          fs.renameSync(tmpPath, DESKTOP_STATE_PATH);
+        } catch (err) {
+          logDesktopEvent("warn", "Failed to write desktop.json", err);
+        }
+      }
+      resolve();
+    });
   });
 }
 
@@ -709,13 +1164,11 @@ if (process.platform === "win32") {
 
 const gotSingleLock = app.requestSingleInstanceLock();
 if (!gotSingleLock) {
-  app.quit();
+  app.exit(0);
 } else {
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    if (!app.isReady() || isQuitting) return;
+    focusOrRecreateMainWindow();
   });
 }
 
@@ -874,21 +1327,13 @@ function getRelaunchStatus(): { needed: boolean; reason: string | null } {
 }
 
 async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
-  // Gracefully stop the detached daemon so the relaunched app boots the fresh build
+  isQuitting = true;
+
+  // Gracefully stop the detached daemon when idle so the relaunched app boots the fresh build.
+  // If active AI sessions are running, leave the daemon untouched so sessions are never disrupted.
   const existing = readDaemonState();
   if (existing) {
-    const stopped = await requestDaemonShutdown(existing.port, existing.token);
-    if (!stopped) {
-      try {
-        process.kill(existing.pid, "SIGTERM");
-      } catch {
-        // ignore if already exited
-      }
-    }
-    const deadline = Date.now() + 2500;
-    while (Date.now() < deadline && (await getHealth(existing.port))?.ok) {
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    await stopDaemonCleanly(existing);
   }
 
   const repoRoot = resolveRepoRoot();
@@ -912,7 +1357,9 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
     if (process.platform === "win32" && fs.existsSync(winExe)) {
       // Spawn via WMI Win32_Process.Create so the relaunched process runs under WmiPrvSE.exe,
       // completely outside Electron / Electron Forge's process tree and Job Object.
-      const cmdLine = `"${winExe}" --delay 1800`;
+      // Pass --relaunch --wait-pid so the launcher waits for this process & port 5197 to exit
+      // cleanly (and force-cleans a stalled Forge/Electron tree if it hangs past the grace period).
+      const cmdLine = `"${winExe}" --relaunch --wait-pid ${process.pid}`;
       const psScript = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}'; CurrentDirectory = '${repoRoot.replace(/'/g, "''")}' }; Write-Output $r.ReturnValue`;
       const psExe = path.join(
         process.env.SystemRoot || "C:\\Windows",
@@ -983,6 +1430,14 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   }
 
   setTimeout(() => {
+    cleanupDesktopResources();
+    for (const win of BrowserWindow.getAllWindows()) {
+      try {
+        if (!win.isDestroyed()) win.destroy();
+      } catch {
+        // ignore
+      }
+    }
     app.exit(0);
   }, 150);
   return { ok: true };
@@ -1063,6 +1518,52 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
       return { ok: true };
     },
   );
+  ipcMain.handle(
+    "pump:openPath",
+    async (
+      _event,
+      rootPath: string,
+      relativePath: string,
+      action: "open" | "openWith" | "reveal",
+    ) => {
+      try {
+        if (typeof rootPath !== "string" || !rootPath.trim()) return { ok: false };
+        const root = path.resolve(rootPath);
+        const target = path.resolve(root, typeof relativePath === "string" ? relativePath : "");
+        // Keep the target inside the project root (no ../ escapes).
+        const rel = path.relative(root, target);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) {
+          return { ok: false, error: "Path is outside the project." };
+        }
+        if (!fs.existsSync(target)) return { ok: false, error: "Path does not exist." };
+
+        if (action === "reveal") {
+          if (fs.statSync(target).isDirectory()) {
+            const err = await shell.openPath(target);
+            return err ? { ok: false, error: err } : { ok: true };
+          }
+          shell.showItemInFolder(target);
+          return { ok: true };
+        }
+        if (action === "openWith") {
+          if (process.platform === "win32") {
+            // Windows "Open with" chooser dialog.
+            spawn("rundll32.exe", ["shell32.dll,OpenAs_RunDLL", target], {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: false,
+            }).unref();
+            return { ok: true };
+          }
+          // No portable chooser elsewhere; fall back to the default app.
+        }
+        const err = await shell.openPath(target);
+        return err ? { ok: false, error: err } : { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
   ipcMain.handle("pump:speechStart", () => startNativeSpeechProc());
   ipcMain.handle("pump:speechStop", () => {
     stopNativeSpeechProc();
@@ -1070,7 +1571,7 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   });
 
   let lastRelaunchSig = "";
-  setInterval(() => {
+  relaunchStatusInterval = setInterval(() => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const status = getRelaunchStatus();
     const sig = `${status.needed}:${status.reason ?? ""}`;
@@ -1082,29 +1583,47 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
 
   // Connect to or spawn detached daemon in background
   void getDaemonSocket().catch((err) => {
-    console.error("[desktop] failed to connect to pump-daemon:", err);
+    logDesktopEvent("error", "failed to connect to pump-daemon", err);
   });
 
   Menu.setApplicationMenu(null);
   createWindow();
+  await startDesktopControlServer();
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       Menu.setApplicationMenu(null);
-  createWindow();
+      createWindow();
     }
   });
+}).catch((err) => {
+  logDesktopEvent("error", "fatal error during app.whenReady", err);
+  cleanupDesktopResources();
+  app.exit(1);
 });
 
 // Intentionally keep detached pump-daemon running when Electron closes so
 // active AI sessions are never disturbed during desktop restarts/updates.
 app.on("before-quit", () => {
-  stopNativeSpeechProc();
+  isQuitting = true;
+  cleanupDesktopResources();
 });
 
 app.on("window-all-closed", () => {
-  stopNativeSpeechProc();
+  if (isRecreatingWindow) return;
+  isQuitting = true;
+  cleanupDesktopResources();
   if (process.platform !== "darwin") {
     app.quit();
+    // Fail-safe: on Windows, Chromium/Dawn teardown can occasionally hang after all
+    // windows close, leaving a headless electron.exe holding Electron Forge & port 5197.
+    const forceExitTimer = setTimeout(() => {
+      logDesktopEvent(
+        "warn",
+        "app.quit() did not terminate within 2500ms after window-all-closed; forcing app.exit(0)",
+      );
+      app.exit(0);
+    }, 2500);
+    forceExitTimer.unref();
   }
 });

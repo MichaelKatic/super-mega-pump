@@ -215,6 +215,80 @@ export interface ProjectChangesSnapshot {
   files: GitFileChange[];
 }
 
+/** How "Push / PR" on the project overview publishes local changes. */
+export type GitPublishMode = "push" | "pr";
+
+export interface GitOpenPr {
+  number: number;
+  title: string;
+  url: string;
+  headBranch: string;
+  baseBranch: string;
+  author: string;
+  isDraft: boolean;
+  updatedAt: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  /** "CLEAN" | "CONFLICTING" | "UNKNOWN" (GitHub mergeable state). */
+  mergeable: string;
+  reviewDecision: string | null;
+  /** "SUCCESS" | "FAILURE" | "PENDING" | null when no checks. */
+  checks: string | null;
+}
+
+export interface GitUnmergedBranch {
+  name: string;
+  /** Commits on the branch not in the default branch. */
+  ahead: number;
+  /** Commits on default not in the branch. */
+  behind: number;
+  lastCommitSubject: string;
+  lastCommitAt: number;
+  lastCommitAuthor: string;
+  isCurrent: boolean;
+  /** Open PR number for this branch, if any. */
+  prNumber: number | null;
+  /** True when the branch exists on origin. */
+  pushed: boolean;
+}
+
+export interface GitWorkflowSnapshot {
+  projectId: string;
+  isGitRepo: boolean;
+  currentBranch: string;
+  defaultBranch: string;
+  isOnDefaultBranch: boolean;
+  hasRemote: boolean;
+  /** gh CLI installed + authenticated for this repo. */
+  ghAvailable: boolean;
+  ghError: string | null;
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+  ahead: number;
+  behind: number;
+  openPrs: GitOpenPr[];
+  unmergedBranches: GitUnmergedBranch[];
+}
+
+export interface GitBranchDetail {
+  branch: string;
+  defaultBranch: string;
+  commits: Array<{ sha: string; subject: string; author: string; at: number }>;
+  files: Array<{ path: string; status: string; additions: number; deletions: number }>;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitPublishResult {
+  branch: string;
+  committed: boolean;
+  pushed: boolean;
+  prUrl: string | null;
+  output: string;
+}
+
 export interface ReviewChecklistResult {
   branch: string;
   filesCount: number;
@@ -289,6 +363,7 @@ export type RunnerKind =
   | "dotnet"
   | "docker"
   | "make"
+  | "rojo"
   | "custom";
 
 export type ProcessCategory = "server" | "test" | "build" | "other";
@@ -331,8 +406,50 @@ export interface ManagedProcess {
   status: ManagedProcessStatus;
   exitCode: number | null;
   urls: string[];
+  /** True once a running process looks ready (URL/"listening" seen, or it has been up a few seconds). */
+  ready?: boolean;
   startedAt: number;
   stoppedAt: number | null;
+}
+
+export type ImageToolId = "nano_banana" | "chatgpt" | "code";
+
+export interface ImageToolOption {
+  id: ImageToolId;
+  label: string;
+  description: string;
+  /** False when the engine cannot be used yet (see `note`). */
+  available: boolean;
+  note?: string;
+}
+
+export interface ImageGenSettings {
+  tool: ImageToolId;
+  tools: ImageToolOption[];
+  /** The ChatGPT engine runs through the Codex CLI. */
+  codexInstalled: boolean;
+}
+
+/** Ordered list of interchangeable models; when one is out of usage the next is used. */
+export interface ModelFallbackGroup {
+  id: string;
+  label: string;
+  description: string;
+  /** Catalog model ids, best choice first. */
+  modelIds: string[];
+  sortOrder: number;
+}
+
+/** Why SMP picked the model it did, shown when the "Equipping" row is expanded. */
+export interface ModelRoutingInfo {
+  modelId: string;
+  /** What chose the model. */
+  source: "task_rule" | "user_choice" | "prompt_mention" | "fallback";
+  ruleLabel: string;
+  ruleDescription?: string;
+  /** Set for `fallback`: the model that was wanted and why it was skipped. */
+  fallbackFrom?: { modelId: string; displayName: string; reason: string };
+  fallbackGroupLabel?: string;
 }
 
 export interface ModelCatalogEntry {
@@ -391,6 +508,42 @@ export interface InstalledToolPlan {
   usageCheckedAt?: number;
 }
 
+export interface PlanUsageSummary {
+  totalMonthlyCostUsd: number;
+  usedUsd: number;
+  weightedUtilizationPct: number;
+}
+
+/**
+ * Cost-weighted plan consumption across subscription plans:
+ * `usedUsd = Σ(round(cost_i) * pct_i / 100)` and
+ * `weightedUtilizationPct = usedUsd / Σ(round(cost_i)) * 100`.
+ */
+export function summarizePlanUsage(
+  plans: ReadonlyArray<
+    Pick<InstalledToolPlan, "monthlyCostUsd" | "utilizationPct">
+  >,
+): PlanUsageSummary {
+  let totalMonthlyCostUsd = 0;
+  let usedUsd = 0;
+  for (const p of plans) {
+    const cost = Math.round(Math.max(0, p.monthlyCostUsd));
+    const pct = Math.max(0, Math.min(100, p.utilizationPct));
+    totalMonthlyCostUsd += cost;
+    usedUsd += (cost * pct) / 100;
+  }
+  const roundedUsedUsd = Math.round(usedUsd * 100) / 100;
+  const weightedUtilizationPct =
+    totalMonthlyCostUsd > 0
+      ? Math.round((usedUsd / totalMonthlyCostUsd) * 1000) / 10
+      : 0;
+  return {
+    totalMonthlyCostUsd,
+    usedUsd: roundedUsedUsd,
+    weightedUtilizationPct,
+  };
+}
+
 export interface TaskCostBreakdown {
   taskId: string;
   taskLabel: string;
@@ -403,6 +556,8 @@ export interface TaskCostBreakdown {
 
 export interface CostEstimateSummary {
   totalMonthlyPlanBudgetUsd: number;
+  planUsedUsd?: number;
+  planUtilizationPct?: number;
   currentEstimatedSpendUsd: number;
   projectedSpendUsd: number;
   deltaUsd: number;
@@ -455,6 +610,48 @@ export interface AudioTranscriptionResult {
   text: string;
   engine: "local_whisper" | "openai_api" | "none";
   warning?: string;
+  /** Whisper model used (local engine only). */
+  model?: string;
+  /** True while the free local speech model is still being fetched. */
+  downloading?: boolean;
+  /** Raw engine output before dictionary/AI cleanup, when cleanup changed it. */
+  rawText?: string;
+  /** Whether an AI model rewrote the text. */
+  aiCleaned?: boolean;
+  /** Why AI cleanup was skipped or discarded, if relevant. */
+  cleanupNote?: string;
+}
+
+export type DictationCleanupMode = "off" | "smart" | "ai";
+
+export interface DictationSettings {
+  whisperModel: string;
+  cleanup: DictationCleanupMode;
+  /** Comma/newline separated words to always spell this way. */
+  customWords: string;
+}
+
+export interface WhisperModelOption {
+  id: string;
+  label: string;
+  sizeMb: number;
+  description: string;
+  installed: boolean;
+}
+
+export interface DictationStatus {
+  settings: DictationSettings;
+  models: WhisperModelOption[];
+  runtimeInstalled: boolean;
+  canAutoInstall: boolean;
+  download: {
+    state: "idle" | "downloading" | "error";
+    item?: string;
+    percent?: number;
+    error?: string;
+  };
+  /** Display name of the model used for AI cleanup (from task routing). */
+  cleanupModelName?: string;
 }
 
 export interface ChatImageAttachment {

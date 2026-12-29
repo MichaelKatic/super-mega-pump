@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Settings2,
   DollarSign,
   Lock,
   Plus,
@@ -16,12 +17,27 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { ModelCatalogEntry, ProviderId } from "@pump/shared";
+import {
+  summarizePlanUsage,
+  type ModelCatalogEntry,
+  type ProviderId,
+} from "@pump/shared";
 import { openLinkWithMode } from "../store/useLinkPrefsStore.js";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { ProviderBrandIcon } from "./OriginIcon.js";
-import { PlanUsageSection } from "./PlanUsageSection.js";
+import { VoiceDictationSection } from "./VoiceDictationSection.js";
+import { FallbackGroupsTab } from "./FallbackGroupsTab.js";
+import { CodexInstallPrompt, ImageEngineDropdown } from "./ImageGenSection.js";
+import { PlanUsageSection, usageColor } from "./PlanUsageSection.js";
 import { useModalLayer } from "../hooks/useModalLayer.js";
+
+const formatUsedUsd = (usd: number): string => {
+  const rounded = Math.round(usd * 100) / 100;
+  return Number.isInteger(rounded) ? `$${rounded}` : `$${rounded.toFixed(2)}`;
+};
+
+/** Providers that can run a one-shot text rewrite for dictation cleanup. */
+const CLEANUP_PROVIDERS: ProviderId[] = ["claude", "codex", "ollama"];
 
 const COMMON_TASK_PRESETS = [
   { label: "Deep Architecture & Debugging", presetType: "debugging" },
@@ -195,7 +211,9 @@ export const ModelRoutingModal: React.FC = () => {
   const [newTaskLabel, setNewTaskLabel] = useState("");
   const [newTaskDesc, setNewTaskDesc] = useState("");
   const [newTaskPreset, setNewTaskPreset] = useState("");
-  const [newTaskModelId, setNewTaskModelId] = useState("agy:gemini-3-flash");
+  const [newTaskModelId, setNewTaskModelId] = useState("agy:gemini-4-carbon");
+  const [leftTab, setLeftTab] = useState<"tasks" | "fallbacks">("tasks");
+  const [configOpen, setConfigOpen] = useState<string | null>(null);
 
   useEffect(() => {
     setDraftModels({});
@@ -207,6 +225,21 @@ export const ModelRoutingModal: React.FC = () => {
   }, [modelsModalOpen, refreshPlanUsage]);
 
   const backdrop = useModalLayer(modelsModalOpen, closeModelsModal);
+
+  const planSummary = useMemo(() => {
+    if (
+      costEstimate &&
+      typeof costEstimate.planUsedUsd === "number" &&
+      typeof costEstimate.planUtilizationPct === "number"
+    ) {
+      return {
+        totalMonthlyCostUsd: Math.round(costEstimate.totalMonthlyPlanBudgetUsd),
+        usedUsd: costEstimate.planUsedUsd,
+        weightedUtilizationPct: costEstimate.planUtilizationPct,
+      };
+    }
+    return summarizePlanUsage(installedPlans);
+  }, [costEstimate, installedPlans]);
 
   if (!modelsModalOpen) return null;
 
@@ -279,12 +312,29 @@ export const ModelRoutingModal: React.FC = () => {
         <div className="grid min-h-0 flex-1 grid-cols-1 divide-y lg:grid-cols-12 lg:divide-x lg:divide-y-0">
           {/* Left: Model -> Task Routing Table */}
           <div className="flex min-h-0 flex-col lg:col-span-7">
-            <div className="flex items-center justify-between border-b bg-[#090b10] px-4 py-2 text-xs">
-              <div className="flex gap-8 font-semibold uppercase tracking-wider text-slate-400">
-                <span className="w-52">Model</span>
-                <span>Task Description</span>
+            <div className="flex items-center justify-between border-b bg-[#090b10] px-4 text-xs">
+              <div className="flex gap-1 font-semibold uppercase tracking-wider">
+                {(
+                  [
+                    ["tasks", "Model / Task Description"],
+                    ["fallbacks", "Model Fallback Groups"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setLeftTab(id)}
+                    className={`-mb-px border-b-2 px-3 py-2.5 transition ${
+                      leftTab === id
+                        ? "border-cyan-400 text-cyan-200"
+                        : "border-transparent text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
-              {dirtyCount > 0 && (
+              {leftTab === "tasks" && dirtyCount > 0 && (
                 <div className="flex items-center gap-2">
                   <button
                     onClick={handleDiscardDrafts}
@@ -302,13 +352,18 @@ export const ModelRoutingModal: React.FC = () => {
               )}
             </div>
 
+            {leftTab === "fallbacks" && <FallbackGroupsTab />}
+            {leftTab === "tasks" && (
+              <>
             <div className="flex-1 space-y-1.5 overflow-y-auto p-4">
               {taskRules.map((rule) => {
                 const effectiveModelId = draftModels[rule.id] ?? rule.modelId;
                 const isModified = effectiveModelId !== rule.modelId;
+                const configurable = rule.taskKey === "audio_transcription";
+                const configuring = configOpen === rule.id;
                 return (
+                  <div key={rule.id} className="space-y-1.5">
                   <div
-                    key={rule.id}
                     title={rule.description}
                     className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-xs transition ${
                       isModified
@@ -316,11 +371,26 @@ export const ModelRoutingModal: React.FC = () => {
                         : "bg-[#090b10]"
                     }`}
                   >
-                    <ModelCascadeDropdown
-                      value={effectiveModelId}
-                      catalog={modelCatalog}
-                      onChange={(modelId) => handleDraftChange(rule.id, modelId)}
-                    />
+                    {rule.taskKey === "audio_transcription" ? (
+                      <span
+                        title="Transcription runs locally with Whisper (no AI credits)."
+                        className="w-52 shrink-0 rounded-md border bg-[#0d1117] px-2.5 py-1.5 text-[11px] text-emerald-300"
+                      >
+                        Local Whisper (free)
+                      </span>
+                    ) : rule.taskKey === "image_generation" ? (
+                      <ImageEngineDropdown />
+                    ) : (
+                      <ModelCascadeDropdown
+                        value={effectiveModelId}
+                        catalog={
+                          rule.taskKey === "audio_cleanup"
+                            ? modelCatalog.filter((m) => CLEANUP_PROVIDERS.includes(m.provider))
+                            : modelCatalog
+                        }
+                        onChange={(modelId) => handleDraftChange(rule.id, modelId)}
+                      />
+                    )}
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
@@ -339,6 +409,21 @@ export const ModelRoutingModal: React.FC = () => {
                       </div>
                     </div>
 
+                    {configurable && (
+                      <button
+                        type="button"
+                        onClick={() => setConfigOpen(configuring ? null : rule.id)}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition ${
+                          configuring
+                            ? "border-cyan-500/60 bg-cyan-500/10 text-cyan-200"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                      >
+                        <Settings2 className="h-3 w-3" />
+                        Configure
+                      </button>
+                    )}
+
                     {!rule.locked && (
                       <button
                         onClick={() => void removeTaskRule(rule.id)}
@@ -348,6 +433,11 @@ export const ModelRoutingModal: React.FC = () => {
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     )}
+                  </div>
+                  {configuring && rule.taskKey === "audio_transcription" && (
+                    <VoiceDictationSection />
+                  )}
+                  {rule.taskKey === "image_generation" && <CodexInstallPrompt />}
                   </div>
                 );
               })}
@@ -407,23 +497,56 @@ export const ModelRoutingModal: React.FC = () => {
                 </button>
               </div>
             </form>
+              </>
+            )}
           </div>
 
           {/* Right: Estimated Cost + Installed Tools & Plans */}
           <div className="flex min-h-0 flex-col gap-4 overflow-y-auto p-4 lg:col-span-5">
             {/* Cost & Token Consumption Estimator */}
             <div className="rounded-lg border bg-[#090b10] p-3.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
                   <DollarSign className="h-4 w-4 text-emerald-400" />
                   Estimated Cost & Plan Consumption
                 </span>
                 {costEstimate && (
                   <span className="text-[11px] text-slate-400">
-                    Total Budget: ${costEstimate.totalMonthlyPlanBudgetUsd}/mo
+                    Total Budget: ${Math.round(costEstimate.totalMonthlyPlanBudgetUsd)}/mo
                   </span>
                 )}
               </div>
+
+              {planSummary.totalMonthlyCostUsd > 0 && (
+                <div
+                  className="mt-2.5 rounded-md border bg-[#0d1117] px-2.5 py-2"
+                  title="Cost-weighted usage across all paid plans: Σ(plan price × % used) / Σ(plan price)"
+                >
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="font-mono text-slate-100">
+                      <span className="font-semibold">
+                        {planSummary.weightedUtilizationPct}%
+                      </span>
+                      <span className="mx-1.5 text-slate-500">—</span>
+                      <span className="text-slate-200">
+                        {formatUsedUsd(planSummary.usedUsd)} used of $
+                        {planSummary.totalMonthlyCostUsd}
+                      </span>
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      weighted
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full rounded-full ${usageColor(planSummary.weightedUtilizationPct)}`}
+                      style={{
+                        width: `${planSummary.weightedUtilizationPct > 0 ? Math.max(1, planSummary.weightedUtilizationPct) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {costEstimate && (
                 <div className="mt-3 space-y-3">

@@ -3,11 +3,12 @@ import { McpServer } from "./protocol.js";
 import {
   registerBuiltinAdapterTools,
   registerClientMcpTools,
+  registerImageMcpTools,
 } from "./tools.js";
 
 export const MCP_SERVER_VERSION = "0.1.0";
 
-export type SmpMcpMode = "client" | "tools";
+export type SmpMcpMode = "client" | "tools" | "images";
 
 export {
   McpServer,
@@ -25,6 +26,9 @@ export function createSmpMcpServer(mode: SmpMcpMode = "client"): McpServer {
 
   if (mode === "tools") {
     registerBuiltinAdapterTools(server);
+  } else if (mode === "images") {
+    // The small set handed to chat sessions: just image generation.
+    registerImageMcpTools(server);
   } else {
     registerClientMcpTools(server);
   }

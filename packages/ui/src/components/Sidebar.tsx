@@ -37,6 +37,17 @@ import { SmpBrandText } from "./SettingsModal.js";
 
 const HISTORY_LIMIT_OPTIONS = [1, 3, 5, 10, 25, 50, 100, 250] as const;
 
+export function historyLimitOptionsWith(current: number): number[] {
+  if (
+    !Number.isFinite(current) ||
+    current < 1 ||
+    (HISTORY_LIMIT_OPTIONS as readonly number[]).includes(current)
+  ) {
+    return [...HISTORY_LIMIT_OPTIONS];
+  }
+  return [...HISTORY_LIMIT_OPTIONS, Math.round(current)].sort((a, b) => a - b);
+}
+
 function StatusBadge({ status }: { status: SessionStatus }) {
   switch (status) {
     case "running":
@@ -199,6 +210,8 @@ export const Sidebar: React.FC = memo(() => {
     projectGroupByProjectId,
     unreadSessionIds,
     activityCategoryLimit,
+    expandedSideChatParents,
+    toggleSideChatsExpanded,
     setSidebarTab,
     setActivityCategoryLimit,
     createProjectGroup,
@@ -214,6 +227,8 @@ export const Sidebar: React.FC = memo(() => {
       projectGroupByProjectId: s.projectGroupByProjectId,
       unreadSessionIds: s.unreadSessionIds,
       activityCategoryLimit: s.activityCategoryLimit,
+      expandedSideChatParents: s.expandedSideChatParents,
+      toggleSideChatsExpanded: s.toggleSideChatsExpanded,
       setSidebarTab: s.setSidebarTab,
       setActivityCategoryLimit: s.setActivityCategoryLimit,
       createProjectGroup: s.createProjectGroup,
@@ -249,6 +264,8 @@ export const Sidebar: React.FC = memo(() => {
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   // Explicit expand state per project; falls back to "is active" when unset.
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  // Per-project "Show more" offsets so expanding one project doesn't mutate the global limit.
+  const [projectExtraLimits, setProjectExtraLimits] = useState<Record<string, number>>({});
   const [dragSessionId, setDragSessionId] = useState<string | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renamingSessionTitle, setRenamingSessionTitle] = useState("");
@@ -470,6 +487,11 @@ export const Sidebar: React.FC = memo(() => {
         ungrouped.push(p);
       }
     }
+    // Inside a folder projects are listed alphabetically (stable positions); only the
+    // ungrouped list at the top level follows activity.
+    for (const list of byGroup.values()) {
+      list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+    }
     return { byGroup, ungrouped };
   }, [projects, sessions, projectGroups, projectGroupByProjectId]);
 
@@ -504,8 +526,14 @@ export const Sidebar: React.FC = memo(() => {
   const renderSessionRow = (
     session: Session,
     siblingList: Session[],
-    options?: { nestSideChats?: boolean; isSideChat?: boolean },
+    options?: { nestSideChats?: boolean; isSideChat?: boolean; indent?: boolean },
   ): React.ReactNode => {
+    // Conversations have no expand chevron, so their icon would sit left of the project
+    // and folder icons. `indent` pushes the row's content right by a chevron (12px) plus
+    // its gap (4px) minus the row-padding difference (8px vs 6px) = 14px, which puts the
+    // conversation icon in the same column as sibling folder icons, i.e. the same
+    // distance from the project icon as a folder icon is.
+    const indent = options?.indent === true;
     const active = session.id === activeSessionId;
     const acc = session.accountId ? accountsById.get(session.accountId) : undefined;
     const isDropTarget = dragOverTarget === `sess:${session.id}`;
@@ -513,6 +541,13 @@ export const Sidebar: React.FC = memo(() => {
       options?.nestSideChats !== false
         ? sideChatsByParentId.get(session.id) ?? []
         : [];
+
+    // In the project tree a conversation with side chats starts collapsed; the user
+    // expands it with the chevron, or by starting a new side chat from it.
+    const collapsible = indent && childSideChats.length > 0;
+    const sideChatsShown = !collapsible || Boolean(expandedSideChatParents[session.id]);
+    const hiddenChildActive =
+      collapsible && !sideChatsShown && childSideChats.some((c) => c.id === activeSessionId);
 
     const isRenaming = renamingSessionId === session.id;
     const commitRename = () => {
@@ -570,7 +605,9 @@ export const Sidebar: React.FC = memo(() => {
             await selectSession(session.id, { pin: true });
           })();
         }}
-        className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition ${
+        className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-md py-1.5 text-left transition ${
+          indent ? "pl-[22px] pr-2" : "px-2"
+        } ${
           isDropTarget
             ? "border-t-2 border-cyan-400 bg-slate-800/60"
             : active
@@ -578,6 +615,31 @@ export const Sidebar: React.FC = memo(() => {
               : "text-slate-400 hover:bg-slate-800/40 hover:text-slate-200"
         }`}
       >
+        {collapsible && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleSideChatsExpanded(session.id);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            title={
+              sideChatsShown
+                ? "Hide side chats"
+                : `Show ${childSideChats.length} side chat${childSideChats.length === 1 ? "" : "s"}`
+            }
+            aria-expanded={sideChatsShown}
+            className={`absolute left-1.5 top-2 rounded transition hover:bg-slate-700/60 hover:text-violet-200 ${
+              !sideChatsShown && hiddenChildActive ? "text-cyan-300" : "text-violet-400"
+            }`}
+          >
+            {sideChatsShown ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronRight className="h-3 w-3" />
+            )}
+          </button>
+        )}
         <div
           className={`min-w-0 flex-1 ${
             isRevertedBranch ? "opacity-55" : ""
@@ -698,12 +760,14 @@ export const Sidebar: React.FC = memo(() => {
       </div>
     );
 
-    if (childSideChats.length === 0) return row;
+    if (childSideChats.length === 0 || !sideChatsShown) return row;
 
     return (
       <div key={session.id} className="space-y-0.5">
         {row}
-        <div className="ml-3 space-y-0.5 border-l border-violet-500/30 pl-1.5">
+        <div
+          className={`${indent ? "ml-[26px]" : "ml-3"} space-y-0.5 border-l border-violet-500/30 pl-1.5`}
+        >
           {childSideChats.map((child) =>
             renderSessionRow(child, childSideChats, {
               nestSideChats: true,
@@ -720,6 +784,7 @@ export const Sidebar: React.FC = memo(() => {
     parentFolderId: string | null,
     allProjectFolders: ProjectFolder[],
     allProjectSessions: Session[],
+    limit: number,
     depth = 0,
   ): React.ReactNode => {
     const childFolders = allProjectFolders.filter(
@@ -728,11 +793,12 @@ export const Sidebar: React.FC = memo(() => {
 
     return childFolders.map((folder) => {
       const collapsed = Boolean(collapsedFolders[folder.id]);
-      const folderSessions = sortSessionsForFolder(
+      const allFolderSessions = sortSessionsForFolder(
         allProjectSessions.filter(
           (s) => s.folderId === folder.id && !childSideChatIds.has(s.id),
         ),
-      ).slice(0, sidebarHistoryLimit);
+      );
+      const folderSessions = allFolderSessions.slice(0, limit);
       const isDropFolder = dragOverTarget === `folder:${folder.id}`;
 
       return (
@@ -859,23 +925,18 @@ export const Sidebar: React.FC = memo(() => {
                 folder.id,
                 allProjectFolders,
                 allProjectSessions,
+                limit,
                 depth + 1,
               )}
-              {folderSessions.map((s) => renderSessionRow(s, folderSessions))}
+              {folderSessions.map((s) =>
+                renderSessionRow(s, folderSessions, { indent: true }),
+              )}
             </div>
           )}
         </div>
       );
     });
   };
-
-  const activeTotalCount = useMemo(
-    () =>
-      activeProjectId
-        ? sessions.filter((s) => s.projectId === activeProjectId).length
-        : 0,
-    [sessions, activeProjectId],
-  );
 
   return (
     <aside className="flex h-full w-full flex-col bg-[#0d1117]">
@@ -1007,13 +1068,14 @@ export const Sidebar: React.FC = memo(() => {
           <div className="flex items-center gap-1">
             <select
               value={sidebarHistoryLimit}
-              onChange={(e) =>
-                void setSidebarHistoryLimit(Number(e.target.value))
-              }
+              onChange={(e) => {
+                setProjectExtraLimits({});
+                void setSidebarHistoryLimit(Number(e.target.value));
+              }}
               title="Max conversation history items shown per project"
               className="rounded border bg-[#090b10] px-1 py-0.5 text-[10px] text-slate-400"
             >
-              {HISTORY_LIMIT_OPTIONS.map((n) => (
+              {historyLimitOptionsWith(sidebarHistoryLimit).map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -1065,7 +1127,7 @@ export const Sidebar: React.FC = memo(() => {
               title="Top items shown per activity category"
               className="rounded border bg-[#090b10] px-1 py-0.5 text-[10px] text-slate-400"
             >
-              {HISTORY_LIMIT_OPTIONS.map((n) => (
+              {historyLimitOptionsWith(activityCategoryLimit).map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -1308,11 +1370,14 @@ export const Sidebar: React.FC = memo(() => {
                 const allProjectSessions =
                   sessionsByProject.get(project.id) ?? [];
                 const projectFolders = foldersByProject.get(project.id) ?? [];
-                const rootSessions = sortSessionsForFolder(
+                const extraLimit = projectExtraLimits[project.id] ?? 0;
+                const effectiveLimit = sidebarHistoryLimit + extraLimit;
+                const allRootSessions = sortSessionsForFolder(
                   allProjectSessions.filter(
                     (s) => !s.folderId && !childSideChatIds.has(s.id),
                   ),
-                ).slice(0, sidebarHistoryLimit);
+                );
+                const rootSessions = allRootSessions.slice(0, effectiveLimit);
 
                 return (
                   <div key={project.id} className="space-y-0.5">
@@ -1480,24 +1545,41 @@ export const Sidebar: React.FC = memo(() => {
                           null,
                           projectFolders,
                           allProjectSessions,
+                          effectiveLimit,
                         )}
                         {rootSessions.map((s) =>
-                          renderSessionRow(s, rootSessions),
+                          renderSessionRow(s, rootSessions, { indent: true }),
                         )}
-                        {activeTotalCount > sidebarHistoryLimit && (
+                        {allRootSessions.length > effectiveLimit ? (
                           <button
+                            type="button"
                             onClick={() =>
-                              void setSidebarHistoryLimit(
-                                sidebarHistoryLimit + 25,
-                              )
+                              setProjectExtraLimits((prev) => ({
+                                ...prev,
+                                [project.id]: (prev[project.id] ?? 0) + 25,
+                              }))
                             }
                             className="w-full py-1 text-center text-[10px] text-cyan-400 hover:underline"
                           >
-                            Showing{" "}
-                            {Math.min(sidebarHistoryLimit, activeTotalCount)} of{" "}
-                            {activeTotalCount} · Show more
+                            Showing {rootSessions.length} of{" "}
+                            {allRootSessions.length} · Show more
                           </button>
-                        )}
+                        ) : extraLimit > 0 &&
+                          allRootSessions.length > sidebarHistoryLimit ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setProjectExtraLimits((prev) => {
+                                const next = { ...prev };
+                                delete next[project.id];
+                                return next;
+                              })
+                            }
+                            className="w-full py-1 text-center text-[10px] text-slate-400 hover:text-cyan-400 hover:underline"
+                          >
+                            Show less
+                          </button>
+                        ) : null}
                       </div>
                     )}
                   </div>

@@ -1,9 +1,12 @@
-import React, { memo, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Loader2, RefreshCw, Save } from "lucide-react";
+import { ImageOff, Loader2, Maximize2, Minimize2, RefreshCw, Save } from "lucide-react";
 import { fileTabKey, usePumpStore } from "../store/usePumpStore.js";
 import { HighlightedCode } from "./HighlightedCode.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
+import { isPreviewableImage, resolveImageSrc } from "../lib/imageSource.js";
+import { noteLine, noteScroll } from "../store/useNavHistoryStore.js";
+import { useNavRestore } from "../lib/useNavRestore.js";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -30,6 +33,104 @@ function buildLineNumbers(count: number): string {
 
 const EDITOR_LINE_HEIGHT_PX = 19.2;
 
+
+/** Checkerboard so transparent PNG/WebP areas are visible. */
+const CHECKERBOARD_STYLE: React.CSSProperties = {
+  backgroundColor: "#0d1018",
+  backgroundImage:
+    "linear-gradient(45deg, #151a26 25%, transparent 25%, transparent 75%, #151a26 75%), linear-gradient(45deg, #151a26 25%, transparent 25%, transparent 75%, #151a26 75%)",
+  backgroundSize: "20px 20px",
+  backgroundPosition: "0 0, 10px 10px",
+};
+
+const ImagePreview: React.FC<{
+  absolutePath: string;
+  filename: string;
+  /** Bumped by the Reload button to re-read the file from disk. */
+  reloadNonce: number;
+  onDimensions: (dims: { width: number; height: number } | null) => void;
+}> = memo(({ absolutePath, filename, reloadNonce, onDimensions }) => {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [actualSize, setActualSize] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSrc(null);
+    setFailed(false);
+    onDimensions(null);
+    // Always re-read: an agent may have regenerated or overwritten the image since the
+    // last time this path was cached.
+    void resolveImageSrc({ path: absolutePath }, { fresh: true }).then((url) => {
+      if (cancelled) return;
+      if (url) setSrc(url);
+      else setFailed(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [absolutePath, reloadNonce, onDimensions]);
+
+  if (failed) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-slate-400">
+        <ImageOff className="h-8 w-8 text-slate-500" />
+        <p className="font-medium text-slate-200">{filename}</p>
+        <p className="max-w-sm text-slate-500">
+          Couldn&apos;t load this image. It may be missing, unreadable, over 20 MB, or not
+          a valid image.
+        </p>
+      </div>
+    );
+  }
+  if (!src) {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-400">
+        <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+        <span>Loading {filename}…</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative min-h-0 flex-1 overflow-auto" style={CHECKERBOARD_STYLE}>
+      <button
+        type="button"
+        onClick={() => setActualSize((v) => !v)}
+        title={actualSize ? "Fit to window" : "Show at actual size"}
+        className="absolute right-3 top-3 z-10 inline-flex items-center gap-1 rounded bg-black/60 px-2 py-1 text-[11px] text-slate-200 backdrop-blur transition hover:bg-black/80"
+      >
+        {actualSize ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+        <span>{actualSize ? "Fit" : "100%"}</span>
+      </button>
+      <div
+        className={
+          actualSize
+            ? "flex min-h-full min-w-full w-max items-center justify-center p-4"
+            : "flex h-full w-full items-center justify-center p-4"
+        }
+      >
+        <img
+          src={src}
+          alt={filename}
+          draggable={false}
+          onLoad={(e) =>
+            onDimensions({
+              width: e.currentTarget.naturalWidth,
+              height: e.currentTarget.naturalHeight,
+            })
+          }
+          onClick={() => setActualSize((v) => !v)}
+          className={actualSize ? "max-w-none cursor-zoom-out" : "max-h-full max-w-full cursor-zoom-in object-contain"}
+          style={{ imageRendering: actualSize ? "pixelated" : "auto" }}
+        />
+      </div>
+    </div>
+  );
+});
+
+const NL = String.fromCharCode(10);
+
 export const FileTabView: React.FC<{
   projectId: string;
   relativePath: string;
@@ -55,7 +156,34 @@ export const FileTabView: React.FC<{
     })),
   );
 
+  const tabId = `file:${projectId}:${relativePath}`;
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const noteCaretLine = () => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const line = ta.value.slice(0, ta.selectionStart).split(NL).length;
+    noteLine(tabId, line, relativePath);
+  };
+  useNavRestore(tabId, (req) => {
+    const ta = textareaRef.current;
+    const box = scrollRef.current;
+    if (req.line !== undefined && ta) {
+      const lines = ta.value.split(NL);
+      const offset = lines.slice(0, Math.max(0, req.line - 1)).join(NL).length + (req.line > 1 ? 1 : 0);
+      ta.setSelectionRange(offset, offset);
+      ta.focus({ preventScroll: true });
+      if (box && req.scrollTop === undefined) {
+        box.scrollTop = Math.max(0, (req.line - 5) * EDITOR_LINE_HEIGHT_PX);
+      }
+    }
+    if (req.scrollTop !== undefined && box) box.scrollTop = req.scrollTop;
+  });
+  const [imageReloadNonce, setImageReloadNonce] = useState(0);
+  const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
+  const isImage = isPreviewableImage(relativePath);
 
   useEffect(() => {
     if (!connected || file !== null || loading) return;
@@ -124,7 +252,12 @@ export const FileTabView: React.FC<{
               {formatSize(file.size)}
             </span>
           )}
-          {file?.truncated && (
+          {isImage && imageDims && (
+            <span className="shrink-0 text-[10px] text-slate-500">
+              {imageDims.width}×{imageDims.height}
+            </span>
+          )}
+          {file?.truncated && !isImage && (
             <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
               Truncated at 512 KB (read-only)
             </span>
@@ -134,12 +267,13 @@ export const FileTabView: React.FC<{
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              if (isImage) setImageReloadNonce((n) => n + 1);
               void openFileTab(projectId, relativePath, {
                 pin: true,
                 forceReload: true,
-              })
-            }
+              });
+            }}
             title="Reload from disk"
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-800 hover:text-white"
           >
@@ -171,6 +305,13 @@ export const FileTabView: React.FC<{
           <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
           <span>Loading {filename}…</span>
         </div>
+      ) : isImage && file ? (
+        <ImagePreview
+          absolutePath={file.absolutePath}
+          filename={filename}
+          reloadNonce={imageReloadNonce}
+          onDimensions={setImageDims}
+        />
       ) : file?.isBinary ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-slate-400">
           <FileTypeIcon filename={filename} className="h-8 w-8" />
@@ -180,7 +321,11 @@ export const FileTabView: React.FC<{
           </p>
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto font-mono text-[12px]">
+        <div
+          ref={scrollRef}
+          onScroll={(e) => noteScroll(tabId, e.currentTarget.scrollTop, relativePath)}
+          className="min-h-0 flex-1 overflow-auto font-mono text-[12px]"
+        >
           <div
             className="flex"
             style={{ minHeight: "100%", width: "max-content", minWidth: "100%" }}
@@ -207,6 +352,11 @@ export const FileTabView: React.FC<{
                 <HighlightedCode code={value} lang={language} />
               </pre>
               <textarea
+                ref={textareaRef}
+                onClick={noteCaretLine}
+                onKeyUp={(e) => {
+                  if (/^(Arrow|Page|Home|End)/.test(e.key)) noteCaretLine();
+                }}
                 value={value}
                 readOnly={Boolean(file?.truncated)}
                 spellCheck={false}
