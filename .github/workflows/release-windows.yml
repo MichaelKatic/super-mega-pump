@@ -13,19 +13,23 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build SuperMegaPump-Setup.exe
+      - name: Build SuperMegaPump-Setup.exe and SuperMegaPump.exe (launcher)
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force dist-release | Out-Null
           ./installer/build-win-setup.ps1 -OutDir dist-release
+          ./installer/build-win-launcher.ps1 -ProjectRoot "$PWD"
+          Move-Item SuperMegaPump.exe dist-release/SuperMegaPump.exe -Force
+      # TODO(signing): once a signing service is approved (SignPath / Azure Trusted
+      # Signing), sign both dist-release/*.exe files here, before they are uploaded.
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: SuperMegaPump-Setup
-          path: dist-release/SuperMegaPump-Setup.exe
+          path: dist-release/*.exe
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-release/SuperMegaPump-Setup.exe
+          files: dist-release/*.exe
           generate_release_notes: true
