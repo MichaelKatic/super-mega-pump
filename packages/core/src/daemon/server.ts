@@ -604,6 +604,14 @@ export async function startPumpDaemon(options?: {
         return { ok: true } as DaemonMethodMap[M]["result"];
       }
 
+      case "import.getSettings":
+        return collector.getImportSettings() as DaemonMethodMap[M]["result"];
+
+      case "import.setSettings": {
+        const p = params as DaemonMethodMap["import.setSettings"]["params"];
+        return (await collector.setImportSettings(p)) as DaemonMethodMap[M]["result"];
+      }
+
       case "collector.scanProject": {
         const p = params as DaemonMethodMap["collector.scanProject"]["params"];
         const project = store.getProject(p.projectId);

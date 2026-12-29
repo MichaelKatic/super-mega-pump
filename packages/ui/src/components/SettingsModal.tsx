@@ -5,6 +5,7 @@ import {
   AppWindow,
   Check,
   Code2,
+  Download,
   ExternalLink,
   Globe,
   Info,
@@ -33,6 +34,7 @@ import {
   type ColorMode,
   type SettingsCategoryId,
 } from "../store/useThemeStore.js";
+import { ImportSettingsPanel } from "./ImportSettingsPanel.js";
 import { HighlightedCode } from "./HighlightedCode.js";
 import { SAMPLE_CODE, SYNTAX_LANGUAGES } from "../lib/syntaxHighlight.js";
 import {
@@ -167,6 +169,7 @@ const CATEGORIES: Array<{
     icon: <AlertCircle className="h-4 w-4" />,
   },
   { id: "links", label: "Links", icon: <Link2 className="h-4 w-4" /> },
+  { id: "import", label: "Import", icon: <Download className="h-4 w-4" /> },
   { id: "info", label: "Info", icon: <Info className="h-4 w-4" /> },
 ];
 
@@ -303,6 +306,8 @@ export const SettingsModal: React.FC = memo(() => {
                   "Configure highlight-to-report and GitHub Issues integration"}
                 {category === "links" &&
                   "Choose how clicked links open by default"}
+                {category === "import" &&
+                  "Choose which local AI tools' chats are imported"}
                 {category === "info" &&
                   "Version, copyright, and component reference"}
               </p>
@@ -618,6 +623,8 @@ export const SettingsModal: React.FC = memo(() => {
                 })}
               </div>
             )}
+
+            {category === "import" && <ImportSettingsPanel />}
 
             {category === "info" && (
               <div className="space-y-4">

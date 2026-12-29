@@ -14,7 +14,7 @@ $csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
          "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe") |
        Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $csc) { throw "csc.exe (.NET Framework) not found." }
-$a = @("/nologo", "/target:exe", "/optimize+", "/out:$out")
+$a = @("/nologo", "/target:winexe", "/optimize+", "/out:$out")
 if (Test-Path $icon) { $a += "/win32icon:$icon" }
 $a += $src
 & $csc @a

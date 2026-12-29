@@ -722,6 +722,34 @@ export interface ProjectContributorStat {
   lastCommitAt: number | null;
 }
 
+export type ImportToolId = "claude" | "codex" | "antigravity";
+
+export interface ImportPrefs {
+  version: 1;
+  /** Explicit per-tool choice. A tool missing here follows `autoImportNew`. */
+  tools: Partial<Record<ImportToolId, boolean>>;
+  /** Import chats from tools installed later (or not yet decided on). */
+  autoImportNew: boolean;
+  /** False until a choice has been saved (nothing is filtered in that case). */
+  configured: boolean;
+}
+
+export interface ImportToolStatus {
+  id: ImportToolId;
+  label: string;
+  /** CLI on PATH or a chat folder exists. */
+  detected: boolean;
+  hasChats: boolean;
+  enabled: boolean;
+  explicit: boolean;
+}
+
+export interface ImportSettingsSnapshot {
+  tools: ImportToolStatus[];
+  autoImportNew: boolean;
+  configured: boolean;
+}
+
 /** A locally configured `gh` CLI account. */
 export interface GitHubAccount {
   host: string;

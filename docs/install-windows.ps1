@@ -8,7 +8,11 @@ param(
   [string]$RepoUrl = "https://github.com/MichaelKatic/super-mega-pump.git",
   [switch]$SkipInstallDeps,
   [switch]$SkipBuild,
-  [switch]$NoDesktopShortcut
+  [switch]$NoDesktopShortcut,
+  # Chat import choices from the setup wizard, e.g. "claude=1,codex=0,antigravity=1".
+  [string]$ImportChoices = "",
+  # 1 = also import chats from tools installed later.
+  [string]$AutoImportNew = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,6 +107,20 @@ if (-not (Get-Command "pnpm" -ErrorAction SilentlyContinue) -or (Test-Path (Join
   } else {
     npm install -g pnpm
   }
+}
+
+# Chat import choices (written before the app first runs so the first scan already honours them)
+if ($ImportChoices -or $AutoImportNew) {
+  $tools = [ordered]@{}
+  foreach ($pair in ($ImportChoices -split ",")) {
+    $kv = $pair.Split("=")
+    if ($kv.Length -eq 2 -and $kv[0].Trim()) { $tools[$kv[0].Trim()] = ($kv[1].Trim() -eq "1") }
+  }
+  $pumpHome = if ($env:PUMP_HOME_DIR) { $env:PUMP_HOME_DIR } else { Join-Path $env:USERPROFILE ".super-mega-pump" }
+  New-Item -ItemType Directory -Force $pumpHome | Out-Null
+  $prefs = [ordered]@{ version = 1; tools = $tools; autoImportNew = ($AutoImportNew -ne "0") }
+  $prefs | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $pumpHome "import-prefs.json") -Encoding UTF8
+  Write-Host "Saved chat import preferences." -ForegroundColor Green
 }
 
 Push-Location $InstallDir

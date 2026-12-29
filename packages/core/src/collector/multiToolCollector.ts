@@ -6,12 +6,21 @@ import chokidar, { type FSWatcher } from "chokidar";
 import { CHATS_PROJECT_ID } from "@pump/shared";
 import type {
   DiscoveredExternalProject,
+  ImportPrefs,
+  ImportSettingsSnapshot,
+  ImportToolId,
   OriginTool,
   Project,
   ProviderId,
   Session,
 } from "@pump/shared";
 import type { PumpStore } from "../db/repositories.js";
+import {
+  applyPrefsToRoots,
+  detectImportTools,
+  readImportPrefs,
+  writeImportPrefs,
+} from "./importPrefs.js";
 import { inspectGitRepo } from "../git/gitService.js";
 
 export interface ScraperRoots {
@@ -944,8 +953,54 @@ export class MultiToolCollector {
   constructor(
     private readonly store: PumpStore,
     private readonly onSessionUpdated: (session: Session) => void,
-    private readonly roots: ScraperRoots = getDefaultScraperRoots(),
-  ) {}
+    rootsOverride?: ScraperRoots,
+  ) {
+    this.baseRoots = rootsOverride ?? getDefaultScraperRoots();
+    // Per-tool import choices only apply to the real default roots (tests pass their own).
+    this.usePrefs = rootsOverride === undefined;
+    this.importPrefs = this.usePrefs ? readImportPrefs() : null;
+  }
+
+  private readonly baseRoots: ScraperRoots;
+  private readonly usePrefs: boolean;
+  private importPrefs: ImportPrefs | null;
+
+  private get roots(): ScraperRoots {
+    return this.importPrefs ? applyPrefsToRoots(this.baseRoots, this.importPrefs) : this.baseRoots;
+  }
+
+  getImportSettings(): ImportSettingsSnapshot {
+    const prefs = this.importPrefs ?? readImportPrefs();
+    return {
+      tools: detectImportTools(this.baseRoots, prefs),
+      autoImportNew: prefs.autoImportNew,
+      configured: prefs.configured,
+    };
+  }
+
+  /** Persist new import choices, rebuild the watchers, and import newly enabled tools now. */
+  async setImportSettings(update: {
+    tools?: Partial<Record<ImportToolId, boolean>>;
+    autoImportNew?: boolean;
+  }): Promise<ImportSettingsSnapshot> {
+    const cur = readImportPrefs();
+    const next: ImportPrefs = {
+      version: 1,
+      tools: { ...cur.tools, ...(update.tools ?? {}) },
+      autoImportNew: update.autoImportNew ?? cur.autoImportNew,
+      configured: true,
+    };
+    writeImportPrefs(next);
+    if (this.usePrefs) this.importPrefs = next;
+    if (this.watchers.length > 0) {
+      await this.stop();
+      this.start();
+    }
+    void this.scanChats()
+      .then(() => this.scanAllProjects())
+      .catch(() => {});
+    return this.getImportSettings();
+  }
 
   start(): void {
     if (this.watchers.length > 0) return;

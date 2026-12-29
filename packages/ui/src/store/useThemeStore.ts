@@ -28,6 +28,7 @@ export type SettingsCategoryId =
   | "code"
   | "issues"
   | "links"
+  | "import"
   | "info";
 
 export interface ColorThemeDefinition {

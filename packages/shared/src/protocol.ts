@@ -34,6 +34,8 @@ import type {
   ProjectFolder,
   ProjectOverviewStats,
   GitHubAccount,
+  ImportSettingsSnapshot,
+  ImportToolId,
   ProjectMediaResult,
   ProjectFileActivityStat,
   ModelFallbackGroup,
@@ -200,6 +202,14 @@ export type DaemonMethodMap = {
   "folders.delete": {
     params: { folderId: string };
     result: { ok: true };
+  };
+  "import.getSettings": {
+    params: Record<string, never>;
+    result: ImportSettingsSnapshot;
+  };
+  "import.setSettings": {
+    params: { tools?: Partial<Record<ImportToolId, boolean>>; autoImportNew?: boolean };
+    result: ImportSettingsSnapshot;
   };
   "collector.scanProject": {
     params: { projectId: string };
