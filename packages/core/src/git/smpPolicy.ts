@@ -10,7 +10,7 @@
 export const SMP_UPSTREAM = "MichaelKatic/super-mega-pump";
 
 /** GitHub logins allowed to push/merge directly. Extend with PUMP_MAINTAINERS (comma separated). */
-const DEFAULT_MAINTAINERS = ["michaelkatic", "mkaticags"];
+const DEFAULT_MAINTAINERS = ["michaelkatic"];
 
 /** "https://github.com/o/r.git" | "git@github.com:o/r.git" -> "o/r" */
 export function parseGithubSlug(url: string): string | null {
