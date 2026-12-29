@@ -32,7 +32,25 @@ Write-Host "   Super Mega Pump - Windows Installer   " -ForegroundColor Cyan
 Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host ""
 
-Ensure-Command "node" "Install Node.js LTS from https://nodejs.org/" "OpenJS.NodeJS.LTS"
+# Native deps (better-sqlite3, node-pty) only ship prebuilt binaries for Node LTS lines up to 24.
+# Newer Node would force a source build needing Python + C++ tools, so pin Node 22.
+$nodeOk = $false
+if (Get-Command "node" -ErrorAction SilentlyContinue) {
+  $major = [int](((node -v) -replace '^v','').Split('.')[0])
+  $nodeOk = ($major -ge 20 -and $major -le 24)
+  if (-not $nodeOk) { Write-Host "Node v$major is not supported (need 20-24); installing Node 22..." -ForegroundColor Yellow }
+}
+if (-not $nodeOk) {
+  if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
+    throw "Node.js 20-24 is required. Install Node 22 LTS from https://nodejs.org/"
+  }
+  winget install --id OpenJS.NodeJS.22 -e --silent --accept-package-agreements --accept-source-agreements
+  $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+              [Environment]::GetEnvironmentVariable("Path", "User")
+  if (-not (Get-Command "node" -ErrorAction SilentlyContinue)) { throw "Node.js install failed." }
+  $major = [int](((node -v) -replace '^v','').Split('.')[0])
+  if ($major -lt 20 -or $major -gt 24) { throw "Node v$major is active in PATH; open a new terminal and re-run, or uninstall the newer Node." }
+}
 
 # Detect whether we are running inside an existing Super Mega Pump workspace
 $scriptParent = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
