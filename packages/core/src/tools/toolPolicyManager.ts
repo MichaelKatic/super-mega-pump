@@ -83,6 +83,17 @@ export class ToolPolicyManager {
     };
   }
 
+  /** "Wait for other chats" tool; the session id tells the daemon which chat is waiting. */
+  private buildChatsMcp(sessionId: string): Record<string, unknown> | null {
+    const cli = resolveCliBin();
+    if (!cli) return null;
+    return {
+      command: "node",
+      args: [cli, "mcp", "--mode", "chats"],
+      env: { ELECTRON_RUN_AS_NODE: "1", SMP_SESSION_ID: sessionId },
+    };
+  }
+
   async getCatalog(refresh = false): Promise<ToolDefinition[]> {
     if (!this.cachedCatalog || refresh) {
       this.cachedCatalog = await detectToolCatalog(this.store);
@@ -364,6 +375,9 @@ export class ToolPolicyManager {
     const browserMcp = enabledMcps["smp-browser"] ? null : this.buildBrowserMcp();
     if (browserMcp) enabledMcps["smp-browser"] = browserMcp;
 
+    const chatsMcp = enabledMcps["smp-chats"] ? null : this.buildChatsMcp(sessionId);
+    if (chatsMcp) enabledMcps["smp-chats"] = chatsMcp;
+
     const tmpDir = path.join(this.pumpHomeDir, "tmp");
     fs.mkdirSync(tmpDir, { recursive: true });
     const mcpConfigPath = path.join(tmpDir, `mcp-${sessionId}.json`);
@@ -395,6 +409,18 @@ export class ToolPolicyManager {
     if (browserMcp) {
       noticeParts.push(
         "Browser control: the MCP server `smp-browser` (tools named browser_*) drives the user's real Chrome through the SMP extension, with their sign-ins. Call `browser_status` first; if the extension is not connected, tell the user to install it from apps/extension/chrome. Use browser_tabs to see tabs, browser_read_page to get text plus element refs, then browser_click / browser_type with those refs, and browser_screenshot to look at a page.",
+      );
+    }
+
+    {
+      // Every provider sees this; only Claude gets MCP, so give the CLI form too.
+      const cli = resolveCliBin();
+      noticeParts.push(
+        `Waiting for other chats: the user may run several SMP chats at once. If they ask you to wait for, or not start until, other chats are done (in this project, or all chats), pause at that point by calling \`smp_wait_for_chats\` (MCP server \`smp-chats\`; scope "project" or "all")${
+          cli
+            ? `, or if you don't have that tool, run: node "${cli}" wait-chats --session ${sessionId} [--all] (exit 0 = done, 3 = still waiting: run it again)`
+            : ""
+        }. Don't skip or fake the wait. Afterwards re-read files the other chats may have changed.`,
       );
     }
 

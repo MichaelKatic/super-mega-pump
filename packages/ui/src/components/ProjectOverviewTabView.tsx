@@ -21,6 +21,7 @@ import {
   Users,
 } from "lucide-react";
 import type {
+  ExternalServer,
   GitHubAccount,
   GitHubIssueItem,
   ProjectFileActivityStat,
@@ -102,13 +103,9 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
     );
 
     const openIssueModal = useThemeStore((s) => s.openIssueModal);
-    const { starredRunsByProject, toggleStarredRun } =
-      useWorkspaceSettingsStore(
-        useShallow((s) => ({
-          starredRunsByProject: s.starredRunsByProject,
-          toggleStarredRun: s.toggleStarredRun,
-        })),
-      );
+    const starredRunsByProject = useWorkspaceSettingsStore(
+      (s) => s.starredRunsByProject,
+    );
 
     const project = projects.find((p) => p.id === projectId) ?? null;
     const [projectRunners, setProjectRunners] =
@@ -134,6 +131,39 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
         cancelled = true;
       };
     }, [transport, connected, projectId]);
+
+    // Servers for this project that SMP did not start (a terminal, an earlier
+    // session...). The daemon finds them from the OS port/process tables and
+    // checks the URL answers; polled while the dashboard is open.
+    const [externalServers, setExternalServers] = useState<ExternalServer[]>([]);
+    const [externalTick, setExternalTick] = useState(0);
+    const runningCount = processes.filter((p) => p.status === "running").length;
+    useEffect(() => {
+      if (!transport || !connected) return;
+      let cancelled = false;
+      const load = () => {
+        if (document.hidden) return;
+        void transport
+          .call("processes.external", { projectId })
+          .then((list) => {
+            if (!cancelled) setExternalServers(list);
+          })
+          .catch(() => {});
+      };
+      load();
+      const timer = window.setInterval(load, 10_000);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }, [transport, connected, projectId, runningCount, externalTick]);
+
+    const stopExternal = async (stopPid: number) => {
+      if (!transport) return;
+      setExternalServers((list) => list.filter((e) => e.stopPid !== stopPid));
+      await transport.call("processes.stopExternal", { stopPid }).catch(() => {});
+      setExternalTick((n) => n + 1);
+    };
 
     const [ghAccounts, setGhAccounts] = useState<GitHubAccount[]>([]);
     const [switchingGh, setSwitchingGh] = useState(false);
@@ -637,58 +667,137 @@ export const ProjectOverviewTabView: React.FC<{ projectId: string }> = memo(
                         {starredShortcuts.map((sc) => {
                           const runningProc = activeProjectProcesses.find(
                             (p) =>
-                              p.command === sc.commandLine || p.label === sc.label,
+                              p.commandLine === sc.commandLine ||
+                              p.label === sc.label ||
+                              // chat-started runs may wrap the command, e.g. "cd app && npm run dev"
+                              p.commandLine.includes(sc.commandLine),
                           );
+                          // first match is the best one (expected port, then pages)
+                          const ext = runningProc
+                            ? undefined
+                            : externalServers.find((e) => e.shortcutId === sc.id);
+                          const openUrl = runningProc?.urls[0] ?? ext?.url;
+                          const isRunning = Boolean(runningProc || ext);
+                          const stop = () =>
+                            runningProc
+                              ? void stopProcess(runningProc.id)
+                              : ext
+                                ? void stopExternal(ext.stopPid)
+                                : undefined;
+                          const iconBtn =
+                            "inline-flex h-6 w-6 items-center justify-center rounded";
                           return (
                             <div
                               key={sc.id}
-                              className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1.5 text-xs"
+                              className="relative flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090b10] px-2.5 py-1.5 text-xs"
                             >
+                              {isRunning && (
+                                <span
+                                  title={
+                                    ext
+                                      ? `Running (started outside SMP: ${ext.rootCommandLine})`
+                                      : "Running"
+                                  }
+                                  className="absolute -left-1 -top-1 h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-[#090b10]"
+                                />
+                              )}
                               <div className="flex min-w-0 items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleStarredRun(projectId, sc.id)}
-                                  title="Unstar run operation"
-                                  className="text-amber-400 hover:text-amber-300"
-                                >
-                                  <Star className="h-3 w-3 fill-amber-400" />
-                                </button>
                                 <RunnerIcon kind={sc.runnerKind} />
                                 <span className="truncate font-medium text-slate-200">
                                   {sc.label}
                                 </span>
-                                {runningProc && (
-                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-400">
-                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-                                    running
-                                  </span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {isRunning && openUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openLinkWithMode(openUrl, "external")}
+                                    title={`Open ${openUrl} in your default browser`}
+                                    aria-label="Open"
+                                    className={`${iconBtn} bg-cyan-600/20 text-cyan-300 hover:bg-cyan-600/30`}
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {isRunning ? (
+                                  <button
+                                    type="button"
+                                    onClick={stop}
+                                    title="Stop"
+                                    aria-label="Stop"
+                                    className={`${iconBtn} bg-rose-600/20 text-rose-300 hover:bg-rose-600/30`}
+                                  >
+                                    <Square className="h-2.5 w-2.5 fill-current" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => void runShortcut(sc)}
+                                    title={`Start: ${sc.commandLine}`}
+                                    aria-label="Start"
+                                    className={`${iconBtn} bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30`}
+                                  >
+                                    <Play className="h-3 w-3 fill-current" />
+                                  </button>
                                 )}
                               </div>
-                              {runningProc ? (
-                                <button
-                                  type="button"
-                                  onClick={() => void stopProcess(runningProc.id)}
-                                  className="inline-flex shrink-0 items-center gap-1 rounded bg-rose-600/20 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-600/30"
-                                >
-                                  <Square className="h-2.5 w-2.5 fill-current" />
-                                  Stop
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => void runShortcut(sc)}
-                                  className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-600/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-600/30"
-                                >
-                                  <Play className="h-2.5 w-2.5 fill-current" />
-                                  Start
-                                </button>
-                              )}
                             </div>
                           );
                         })}
                       </div>
                     )}
                   </div>
+
+                  {/* Servers running outside SMP that aren't shown in a starred row */}
+                  {(() => {
+                    const seen = new Set<number>();
+                    const others = externalServers.filter((e) => {
+                      if (e.shortcutId && starredRunIds.has(e.shortcutId)) return false;
+                      if (seen.has(e.stopPid)) return false; // one row per server
+                      seen.add(e.stopPid);
+                      return true;
+                    });
+                    if (others.length === 0) return null;
+                    return (
+                      <div className="mb-3 space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                          Running outside SMP ({others.length})
+                        </div>
+                        {others.map((e) => {
+                          const sc = projectRunners?.shortcuts.find((s) => s.id === e.shortcutId);
+                          return (
+                            <div
+                              key={`${e.stopPid}-${e.port}`}
+                              title={e.rootCommandLine}
+                              className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-1 text-[11px]"
+                            >
+                              <span className="truncate font-mono text-emerald-200">
+                                {sc?.label ?? e.rootCommandLine}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openLinkWithMode(e.url, "external")}
+                                  title={`Open ${e.url} in your default browser`}
+                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-cyan-300 hover:bg-cyan-500/20"
+                                >
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                  Open
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void stopExternal(e.stopPid)}
+                                  className="rounded px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                                >
+                                  Stop
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
 
                   {/* Active running processes */}
                   {activeProjectProcesses.length > 0 && (

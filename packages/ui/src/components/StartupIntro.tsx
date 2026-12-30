@@ -76,6 +76,12 @@ const IntroLightning: React.FC = memo(() => {
   );
 });
 
+// The HTML boot splash fades its logo in over 420ms (apps/desktop/index.html). Taking over
+// before that finishes would snap a half-faded logo to full opacity.
+const BOOT_LOGO_FADE_MS = 460;
+
+const bootSplash = (): HTMLElement | null => document.getElementById("smp-boot-splash");
+
 const prefersReducedMotion = (): boolean =>
   typeof window !== "undefined" &&
   typeof window.matchMedia === "function" &&
@@ -89,7 +95,16 @@ export const StartupIntro: React.FC = () => {
   );
 
   const removeBootSplash = useCallback(() => {
-    document.getElementById("smp-boot-splash")?.remove();
+    bootSplash()?.remove();
+  }, []);
+
+  // Hand off from the HTML boot splash without a visible seam: the intro draws the logo on
+  // the same frame the splash logo is hidden, while the splash's glow blobs keep running
+  // underneath (restarting them would make the background jump). The splash then fades out
+  // together with the intro.
+  const hideBootLogo = useCallback(() => {
+    const logo = document.getElementById("smp-boot-logo");
+    if (logo) logo.style.visibility = "hidden";
   }, []);
 
   const skip = useCallback(() => {
@@ -111,17 +126,28 @@ export const StartupIntro: React.FC = () => {
           if (!cancelled) {
             setPhase((prev) => (prev === "done" ? "done" : "shine"));
             setStarted(true);
-            // Seamlessly hand off from the zero-JS HTML boot splash on the exact same frame
-            removeBootSplash();
+            if (hadBootSplashRef.current) hideBootLogo();
+            else removeBootSplash();
           }
         });
       });
     };
+    let begun = false;
+    const beginAfterBootFade = () => {
+      if (begun) return;
+      begun = true;
+      const wait = hadBootSplashRef.current
+        ? Math.max(0, BOOT_LOGO_FADE_MS - performance.now())
+        : 0;
+      if (wait > 0) fadeWait = window.setTimeout(begin, wait);
+      else begin();
+    };
+    let fadeWait = 0;
 
-    const safety = window.setTimeout(begin, 350);
+    const safety = window.setTimeout(beginAfterBootFade, 350);
     Promise.all([preloadImage(logoWordmark), preloadImage(logoP)]).then(() => {
       window.clearTimeout(safety);
-      begin();
+      beginAfterBootFade();
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -135,12 +161,32 @@ export const StartupIntro: React.FC = () => {
     return () => {
       cancelled = true;
       window.clearTimeout(safety);
+      window.clearTimeout(fadeWait);
       window.cancelAnimationFrame(raf1);
       window.cancelAnimationFrame(raf2);
       window.removeEventListener("keydown", onKeyDown);
       removeBootSplash();
     };
-  }, [removeBootSplash]);
+  }, [removeBootSplash, hideBootLogo]);
+
+  // Drive the boot splash's glow (left running underneath) through the same collapse and
+  // fade-out as the intro, then remove it.
+  useEffect(() => {
+    if (!hadBootSplashRef.current) return;
+    const splash = bootSplash();
+    if (!splash) return;
+    const field = splash.querySelector<HTMLElement>(".smp-nodule-field");
+    if (field) {
+      field.style.transition = "transform 480ms cubic-bezier(0.22, 1, 0.36, 1)";
+      field.style.transform =
+        phase === "collapse" || phase === "exit" ? "scale(0.86)" : "scale(1)";
+    }
+    if (phase === "exit") {
+      splash.style.transition = "opacity 360ms ease-out";
+      splash.style.opacity = "0";
+    }
+    if (phase === "done") splash.remove();
+  }, [phase]);
 
   // Run the 4-beat sequence once the wordmark is painted ("shine" -> "wash" -> "collapse" -> "exit" -> "done")
   useEffect(() => {
@@ -181,7 +227,8 @@ export const StartupIntro: React.FC = () => {
         alignItems: "center",
         justifyContent: "center",
         overflow: "hidden",
-        backgroundColor: "#090b10",
+        // With the boot splash underneath, it supplies the background and the glow.
+        backgroundColor: hadBootSplashRef.current ? "transparent" : "#090b10",
         cursor: "pointer",
         userSelect: "none",
         opacity: isExiting || (!isVisible && hadBootSplashRef.current) ? 0 : 1,
@@ -189,7 +236,9 @@ export const StartupIntro: React.FC = () => {
         transition: isExiting ? "opacity 360ms ease-out" : "none",
       }}
     >
-      {/* Organic, multi-node nodular glow that constantly drifts and morphs */}
+      {/* Organic, multi-node nodular glow that constantly drifts and morphs
+          (only without the boot splash, whose own glow keeps running underneath) */}
+      {!hadBootSplashRef.current && (
       <div
         className="smp-nodule-field"
         style={{
@@ -206,6 +255,7 @@ export const StartupIntro: React.FC = () => {
         <div className="smp-nodule smp-nodule-c" />
         <div className="smp-nodule smp-nodule-d" />
       </div>
+      )}
 
       {/* Centered wordmark stage that glides so the lightning P lands at 50% center on collapse */}
       {isVisible && (
@@ -409,7 +459,21 @@ export const StartupIntro: React.FC = () => {
               }}
             />
 
-            {!isCollapsed && !prefersReducedMotion() && <IntroLightning />}
+            {/* Faded (not unmounted) on collapse so a strike mid-glow never pops off. */}
+            {!prefersReducedMotion() && (
+              <div
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  zIndex: 4,
+                  pointerEvents: "none",
+                  opacity: isCollapsed ? 0 : 1,
+                  transition: "opacity 260ms ease-out",
+                }}
+              >
+                <IntroLightning />
+              </div>
+            )}
 
             {/* ── FLOWING SHINE OVERLAY (masked strictly to all letters) ── */}
             {phase === "shine" && (

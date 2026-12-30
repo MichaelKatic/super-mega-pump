@@ -42,6 +42,7 @@ import type {
   TaskModelRule,
 } from "@pump/shared";
 import { mergeQueuedItems } from "@pump/shared";
+import { buildBackgroundTaskPrompt } from "../lib/backgroundTaskPrompt.js";
 
 export type WorkspaceTab =
   | {
@@ -296,6 +297,13 @@ interface PumpState {
     modelId?: string,
     images?: ChatImageAttachment[],
   ) => Promise<void>;
+  dismissBackgroundNotice: (processId: string) => Promise<void>;
+  /** Hand a finished background command's result to the AI, in its chat or in a new side chat. */
+  respondToBackgroundTask: (
+    processId: string,
+    mode: "here" | "side",
+    permissionMode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions",
+  ) => Promise<void>;
   updateQueuedPrompt: (
     sessionId: string,
     action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send",
@@ -393,6 +401,8 @@ interface PumpState {
   restartProcess: (processId: string) => Promise<void>;
   selectProcess: (processId: string) => Promise<void>;
   clearExitedProcesses: () => Promise<void>;
+  /** Removes finished processes from the list (running ones are skipped). */
+  removeProcesses: (processIds: string[]) => Promise<void>;
   registerPtyListener: (ptyId: string, cb: (chunk: string) => void) => () => void;
 }
 
@@ -478,6 +488,20 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   ptyListeners: new Map(),
 
   initTransport(rawTransport) {
+    if (
+      !rawTransport ||
+      typeof rawTransport.call !== "function" ||
+      typeof rawTransport.subscribe !== "function"
+    ) {
+      set({
+        transport: null,
+        connected: false,
+        loadingProjects: false,
+        lastError:
+          "Desktop transport bridge (window.pumpDesktop) is unavailable. Open Super Mega Pump in the Electron desktop app, or restart the app if the preload script failed to load.",
+      });
+      return () => {};
+    }
     const transport: PumpTransport = {
       async call(method, params) {
         try {
@@ -831,15 +855,23 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         };
       });
       // Never show only AI output: keep backloading until a user message is present.
-      if (isInitialLoad) {
-        for (let i = 0; i < 50; i++) {
-          const evs = get().eventsBySession[sessionId] ?? [];
-          if (evs.length === 0 || evs.some((e) => e.type === "user_message")) break;
-          if (!get().hasMoreBeforeBySession[sessionId]) break;
-          const before = evs.length;
-          await get().loadOlderEvents(sessionId, 120);
-          if ((get().eventsBySession[sessionId]?.length ?? 0) === before) break;
+      // Runs on every open (not only the first), since live-streamed events can make the
+      // store non-empty before history was ever fetched.
+      for (let i = 0; i < 50; i++) {
+        const evs = get().eventsBySession[sessionId] ?? [];
+        if (evs.length === 0 || evs.some((e) => e.type === "user_message")) break;
+        if ((evs[0]?.seq ?? 1) <= 1) break;
+        if (!get().hasMoreBeforeBySession[sessionId]) {
+          set((state) => ({
+            hasMoreBeforeBySession: {
+              ...state.hasMoreBeforeBySession,
+              [sessionId]: true,
+            },
+          }));
         }
+        const before = evs.length;
+        await get().loadOlderEvents(sessionId, 120);
+        if ((get().eventsBySession[sessionId]?.length ?? 0) === before) break;
       }
     } finally {
       if (isInitialLoad) {
@@ -1443,9 +1475,13 @@ export const usePumpStore = create<PumpState>((set, get) => ({
               (m) => m.id === modelId || m.modelName === modelId,
             )
           : undefined;
+      // SMP Model Selection only runs on a chat's first prompt; later auto turns reuse it.
+      const isFirstPrompt = !existingEvents.some((e) => e.type === "user_message");
       const initialActivityLabel = overrideEntry
         ? `Equipping ${overrideEntry.displayName}`
-        : "Selecting the best tool for the job";
+        : isFirstPrompt
+          ? "Selecting the best tool for the job"
+          : "Thinking...";
       set((state) => ({
         eventsBySession: {
           ...state.eventsBySession,
@@ -2319,6 +2355,70 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     }));
   },
 
+  async dismissBackgroundNotice(processId) {
+    const t = get().transport;
+    set((state) => ({
+      processes: state.processes.map((p) =>
+        p.id === processId ? { ...p, notifyPending: false } : p,
+      ),
+    }));
+    if (!t) return;
+    await t.call("processes.dismissNotice", { processId }).catch(() => null);
+  },
+
+  async respondToBackgroundTask(processId, mode, permissionMode) {
+    const t = get().transport;
+    const proc = get().processes.find((p) => p.id === processId);
+    if (!t || !proc || !proc.sessionId) return;
+    const parentId = proc.sessionId;
+    let output = get().processLogs[processId] ?? "";
+    try {
+      output = (await t.call("processes.logs", { processId })).logs;
+    } catch {
+      // Fall back to whatever output the UI already streamed.
+    }
+    const prompt = buildBackgroundTaskPrompt(proc, output);
+    await get().dismissBackgroundNotice(processId);
+    if (mode === "side") {
+      const preview = proc.commandLine.replace(/\s+/g, " ").slice(0, 48);
+      const created = await get().createSideChat(
+        parentId,
+        null,
+        "user",
+        "",
+        `Background: ${preview}`,
+      );
+      if (!created) return;
+    } else if (get().activeSessionId !== parentId) {
+      await get().selectSession(parentId, { pin: true });
+    }
+    await get().sendPrompt(prompt, permissionMode);
+  },
+
+  async removeProcesses(processIds) {
+    const ids = new Set(
+      get()
+        .processes.filter((p) => processIds.includes(p.id) && p.status !== "running")
+        .map((p) => p.id),
+    );
+    if (ids.size === 0) return;
+    set((state) => {
+      const processLogs = { ...state.processLogs };
+      for (const id of ids) delete processLogs[id];
+      return {
+        processes: state.processes.filter((p) => !ids.has(p.id)),
+        processLogs,
+        activeProcessId:
+          state.activeProcessId && ids.has(state.activeProcessId)
+            ? null
+            : state.activeProcessId,
+      };
+    });
+    const t = get().transport;
+    if (!t) return;
+    await t.call("processes.remove", { processIds: [...ids] }).catch(() => null);
+  },
+
   async clearExitedProcesses() {
     const t = get().transport;
     if (!t) return;
@@ -3078,3 +3178,22 @@ usePumpStore.subscribe((state, prev) => {
     }, onlyEventsChanged ? 3000 : 250);
   }
 });
+
+// Publish how much background work is running (AI turns + agent-started processes) on
+// `window` so the standalone dev build-error dialog (apps/desktop/src/devErrorToast.ts),
+// which can't import app code, can say "Working on a fix" instead of only the error.
+if (typeof window !== "undefined") {
+  const w = window as unknown as { __smpBackgroundWork?: number };
+  const publishBackgroundWork = (state: PumpState) => {
+    let count = 0;
+    for (const s of state.sessions) if (s.status === "running") count++;
+    for (const p of state.processes) {
+      if (p.status === "running" && p.origin === "chat_agent") count++;
+    }
+    if (w.__smpBackgroundWork === count) return;
+    w.__smpBackgroundWork = count;
+    window.dispatchEvent(new CustomEvent("smp:background-work", { detail: count }));
+  };
+  publishBackgroundWork(usePumpStore.getState());
+  usePumpStore.subscribe(publishBackgroundWork);
+}

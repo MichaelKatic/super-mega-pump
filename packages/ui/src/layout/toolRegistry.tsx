@@ -1,5 +1,6 @@
 import type { LucideIcon } from "lucide-react";
 import {
+  Activity,
   BookOpen,
   FolderTree,
   GitPullRequest,
@@ -12,6 +13,7 @@ export type ToolWindowId =
   | "changes"
   | "notes"
   | "run"
+  | "background"
   | "terminal";
 
 export type DockPosition = "right" | "bottom";
@@ -52,6 +54,13 @@ export const TOOL_REGISTRY: Record<ToolWindowId, ToolWindowMeta> = {
     title: "Run Servers, Tests & Scripts",
     icon: Play,
     accentClass: "text-emerald-400",
+  },
+  background: {
+    id: "background",
+    label: "Background",
+    title: "Background Processes Started by AI Chats",
+    icon: Activity,
+    accentClass: "text-amber-400",
   },
   terminal: {
     id: "terminal",

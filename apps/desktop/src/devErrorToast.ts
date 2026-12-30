@@ -2,7 +2,10 @@
  * Dev-only replacement for Vite's full-screen error overlay.
  * Shows build/HMR errors in a small themed modal, flips to a green
  * "Issue resolved" state once a fix lands, and only closes when the user
- * dismisses it. Standalone on purpose (no app imports) so it still works when
+ * dismisses it. While the AI or an agent-started process is still running
+ * (published by the app on `window.__smpBackgroundWork`), the error shows as
+ * "Working on a fix" with a spinner and the error tucked into an expandable
+ * note; the resolved state keeps that note too. Standalone on purpose (no app imports) so it still works when
  * the app bundle itself fails to compile. Production builds: no-op.
  */
 interface ViteErrorPayload {
@@ -19,6 +22,7 @@ interface HotLike {
 }
 
 const STORAGE_KEY = "smp-dev-error";
+const BUSY_EVENT = "smp:background-work";
 const hot = (import.meta as unknown as { hot?: HotLike }).hot;
 
 if (hot) {
@@ -31,6 +35,16 @@ if (hot) {
     .card { width: min(560px, 100%); max-height: 70vh; display: flex; flex-direction: column; border-radius: 12px; overflow: hidden; color: var(--smp-text, #e6edf3); background: var(--smp-panel, #0d1117); border: 1px solid var(--smp-border, #1f2633); box-shadow: 0 20px 50px rgba(0,0,0,.55); }
     .bar { height: 3px; background: #f43f5e; }
     .card.ok .bar { background: #22c55e; }
+    .card.busy .bar { background: #8b5cf6; }
+    .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid rgba(139,92,246,.25); border-top-color: #a78bfa; animation: spin .8s linear infinite; box-sizing: border-box; flex: none; }
+    .busymsg { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 0 6px; }
+    .busymsg .spinner { width: 28px; height: 28px; border-width: 3px; }
+    .busymsg .sub { color: var(--smp-muted, #94a3b8); font-size: 11px; text-align: center; }
+    .note { margin-top: 10px; border: 1px solid var(--smp-border, #1f2633); border-radius: 8px; padding: 6px 10px; background: var(--smp-bg, #090b10); }
+    .note > summary { color: var(--smp-muted, #94a3b8); }
+    .note[open] > summary { margin-bottom: 6px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
     .head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--smp-border, #1f2633); }
     .title { font-size: 13px; font-weight: 600; flex: 1; }
     .badge { width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; background: rgba(244,63,94,.18); color: #fb7185; }
@@ -65,7 +79,32 @@ if (hot) {
     }
   };
 
-  const mount = (inner: string, ok: boolean): void => {
+  const backgroundBusy = (): boolean =>
+    ((window as unknown as { __smpBackgroundWork?: number }).__smpBackgroundWork ?? 0) > 0;
+
+  const locationOf = (err: ViteErrorPayload): string => {
+    const file = err.loc?.file ?? err.id ?? "";
+    return file
+      ? `${file}${err.loc?.line ? `:${err.loc.line}${err.loc.column ? `:${err.loc.column}` : ""}` : ""}`
+      : "";
+  };
+
+  /** File, message, code frame and stack of a build error. */
+  const errorDetails = (err: ViteErrorPayload): string => {
+    const where = locationOf(err);
+    const stack = (err.stack ?? "").trim();
+    return `${where ? `<div class="file">${esc(where)}</div>` : ""}
+      <div class="msg">${esc(err.message ?? "Unknown error")}</div>
+      ${err.frame ? `<pre>${esc(err.frame)}</pre>` : ""}
+      ${stack ? `<details><summary>Stack trace</summary><pre>${esc(stack)}</pre></details>` : ""}`;
+  };
+
+  const originalIssueNote = (err: ViteErrorPayload): string =>
+    `<details class="note"><summary>Original issue${
+      err.plugin ? ` · ${esc(err.plugin)}` : ""
+    }</summary>${errorDetails(err)}</details>`;
+
+  const mount = (inner: string, variant: "error" | "busy" | "ok"): void => {
     if (!host) {
       host = document.createElement("div");
       host.attachShadow({ mode: "open" });
@@ -73,7 +112,7 @@ if (hot) {
     }
     const root = host.shadowRoot!;
     root.innerHTML = `<style>${css}</style>
-      <div class="backdrop"><div class="card ${ok ? "ok" : ""}" role="alertdialog">
+      <div class="backdrop"><div class="card ${variant === "error" ? "" : variant}" role="alertdialog">
         <div class="bar"></div>${inner}
       </div></div>`;
     root.querySelectorAll("[data-close]").forEach((el) =>
@@ -88,26 +127,41 @@ if (hot) {
     } catch {
       /* ignore */
     }
-    const file = err.loc?.file ?? err.id ?? "";
-    const where = file
-      ? `${file}${err.loc?.line ? `:${err.loc.line}${err.loc.column ? `:${err.loc.column}` : ""}` : ""}`
-      : "";
-    const stack = (err.stack ?? "").trim();
+    renderError();
+  };
+
+  /** Draw the current error: "Working on a fix" while background work runs, else the error. */
+  const renderError = (): void => {
+    const err = current;
+    if (!err) return;
+    if (backgroundBusy()) {
+      mount(
+        `<div class="head"><span class="spinner" aria-hidden="true"></span>
+           <span class="title">Working on a fix</span>
+           <button class="close" data-close aria-label="Close">×</button></div>
+         <div class="body">
+           <div class="busymsg" role="status">
+             <span class="spinner" aria-hidden="true"></span>
+             <strong>Working on a fix</strong>
+             <span class="sub">The build broke while work is still running in the background.</span>
+           </div>
+           ${originalIssueNote(err)}
+         </div>`,
+        "busy",
+      );
+      return;
+    }
     mount(
       `<div class="head"><span class="badge">!</span>
          <span class="title">${esc(err.plugin ? `Build error · ${err.plugin}` : "Build error")}</span>
          <button class="close" data-close aria-label="Close">×</button></div>
-       <div class="body">
-         ${where ? `<div class="file">${esc(where)}</div>` : ""}
-         <div class="msg">${esc(err.message ?? "Unknown error")}</div>
-         ${err.frame ? `<pre>${esc(err.frame)}</pre>` : ""}
-         ${stack ? `<details><summary>Stack trace</summary><pre>${esc(stack)}</pre></details>` : ""}
-       </div>`,
-      false,
+       <div class="body">${errorDetails(err)}</div>`,
+      "error",
     );
   };
 
   const showResolved = (): void => {
+    const original = current;
     const file = current?.loc?.file ?? current?.id ?? "";
     current = null;
     try {
@@ -123,15 +177,26 @@ if (hot) {
          <span class="badge">✓</span>
          <strong>Issue resolved</strong>
          <span class="sub">${file ? `${esc(file)} compiles again.` : "The build error is fixed."}</span>
-       </div></div>
+       </div>${original ? originalIssueNote(original) : ""}</div>
        <div class="foot"><button class="btn" data-close>Close</button></div>`,
-      true,
+      "ok",
     );
   };
 
   hot.on("vite:error", ((payload: { err?: ViteErrorPayload }) => {
     if (payload?.err) showError(payload.err);
   }) as (p: never) => void);
+
+  // Background work started or finished while the error is showing: switch between
+  // "Working on a fix" and the plain error.
+  // Only redraw when busy flips, so an expanded note isn't collapsed by count changes.
+  let lastBusy = backgroundBusy();
+  window.addEventListener(BUSY_EVENT, () => {
+    const busy = backgroundBusy();
+    if (busy === lastBusy) return;
+    lastBusy = busy;
+    if (current && host) renderError();
+  });
 
   // A successful update after an error means the problem is fixed.
   hot.on("vite:afterUpdate", (() => {

@@ -110,6 +110,15 @@ const desktopApi = {
       ipcRenderer.removeListener("pump:chatPrefsChanged", handler);
     };
   },
+  onQuoteSelection(listener: (payload: { text: string }) => void): () => void {
+    const handler = (_event: Electron.IpcRendererEvent, payload: { text: string }) => {
+      listener(payload);
+    };
+    ipcRenderer.on("pump:quoteSelection", handler);
+    return () => {
+      ipcRenderer.removeListener("pump:quoteSelection", handler);
+    };
+  },
   readImageDataUrl(filePath: string): Promise<string | null> {
     return ipcRenderer.invoke("pump:readImageDataUrl", filePath) as Promise<
       string | null

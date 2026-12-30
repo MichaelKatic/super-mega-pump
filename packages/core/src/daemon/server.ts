@@ -76,6 +76,10 @@ import {
 } from "../projects/projectOverview.js";
 import { listGitHubAccounts, switchGitHubAccount } from "../github/accounts.js";
 import { detectProjectRunners } from "../processes/runnerDetector.js";
+import {
+  detectExternalServers,
+  stopExternalServer,
+} from "../processes/externalServerDetector.js";
 import { detectSelfRepoPath, ensureSelfProject } from "../self/selfRepo.js";
 import { ToolPolicyManager } from "../tools/toolPolicyManager.js";
 import { SessionRunner } from "./sessionRunner.js";
@@ -193,6 +197,10 @@ export async function startPumpDaemon(options?: {
     (proc) => broadcast({ event: "process.updated", data: proc }),
     (data) => broadcast({ event: "process.log", data }),
   );
+
+  // Chats currently inside smp_wait_for_chats (id -> expiry). They don't count as busy
+  // for other waiting chats, so two chats told to wait for "all others" can't deadlock.
+  const waitingChats = new Map<string, number>();
 
   const runner = new SessionRunner(
     store,
@@ -443,6 +451,35 @@ export async function startPumpDaemon(options?: {
         return store.listSessions(p.projectId) as DaemonMethodMap[M]["result"];
       }
 
+      case "sessions.otherChatsStatus": {
+        const p = params as DaemonMethodMap["sessions.otherChatsStatus"]["params"];
+        const self = store.getSession(p.sessionId);
+        if (!self) throw new Error(`Session not found: ${p.sessionId}`);
+        const now = Date.now();
+        for (const [id, until] of waitingChats) if (until < now) waitingChats.delete(id);
+        if (p.markWaiting) waitingChats.set(self.id, now + 45_000);
+        else waitingChats.delete(self.id);
+
+        const scope = p.scope ?? "project";
+        const projectNames = new Map(store.listProjects().map((pr) => [pr.id, pr.name]));
+        const busy: DaemonMethodMap["sessions.otherChatsStatus"]["result"]["busy"] = [];
+        const waiting: DaemonMethodMap["sessions.otherChatsStatus"]["result"]["waiting"] = [];
+        for (const s of store.listSessions(scope === "project" ? self.projectId : undefined)) {
+          if (s.id === self.id) continue;
+          // The caller's own side chats / parent are part of the same conversation.
+          if (s.parentSessionId === self.id || self.parentSessionId === s.id) continue;
+          const working = s.status === "running" || s.status === "paused_for_update";
+          if (!working) continue;
+          const projectName = projectNames.get(s.projectId) ?? "";
+          if (waitingChats.has(s.id)) {
+            waiting.push({ id: s.id, title: s.title, projectName });
+          } else {
+            busy.push({ id: s.id, title: s.title, status: s.status, projectName });
+          }
+        }
+        return { busy, waiting } as DaemonMethodMap[M]["result"];
+      }
+
       case "sessions.create": {
         const p = params as DaemonMethodMap["sessions.create"]["params"];
         const project = store.getProject(p.projectId);
@@ -454,7 +491,20 @@ export async function startPumpDaemon(options?: {
           accountId: p.accountId ?? null,
           title: p.title ?? "New Session",
           cwd: project.rootPath,
+          placeAtTop: true,
         });
+        if (created.sortOrder > 0) {
+          // Siblings were shifted down to make room; push their new order to clients.
+          for (const sibling of store.listSessions(project.id)) {
+            if (
+              sibling.id !== created.id &&
+              sibling.folderId === created.folderId &&
+              sibling.sortOrder > 1
+            ) {
+              broadcast({ event: "session.updated", data: sibling });
+            }
+          }
+        }
         broadcast({ event: "session.updated", data: created });
         // Refresh project tool metadata asynchronously so New Chat returns in <1ms
         if (project.id !== CHATS_PROJECT_ID) setImmediate(() => {
@@ -1022,10 +1072,45 @@ export async function startPumpDaemon(options?: {
         )) as DaemonMethodMap[M]["result"];
       }
 
+      case "processes.dismissNotice": {
+        const p = params as DaemonMethodMap["processes.dismissNotice"]["params"];
+        return processManager.dismissNotice(
+          p.processId,
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.remove": {
+        const p = params as DaemonMethodMap["processes.remove"]["params"];
+        const removed = (p.processIds ?? []).filter((id) =>
+          processManager.removeFinished(id),
+        );
+        return { removed } as DaemonMethodMap[M]["result"];
+      }
+
       case "processes.clearExited": {
         const p = params as DaemonMethodMap["processes.clearExited"]["params"];
         processManager.clearExited(p.projectId);
         return { ok: true } as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.external": {
+        const p = params as DaemonMethodMap["processes.external"]["params"];
+        const project = store.getProject(p.projectId);
+        if (!project) throw new Error(`Project not found: ${p.projectId}`);
+        const runners = await detectProjectRunners(project.id, project.rootPath);
+        return (await detectExternalServers({
+          rootPath: project.rootPath,
+          shortcuts: runners.shortcuts,
+          managedPids: processManager
+            .list()
+            .filter((m) => m.status === "running" && m.pid != null)
+            .map((m) => m.pid as number),
+        })) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.stopExternal": {
+        const p = params as DaemonMethodMap["processes.stopExternal"]["params"];
+        return { ok: await stopExternalServer(p.stopPid) } as DaemonMethodMap[M]["result"];
       }
 
       case "models.catalog":

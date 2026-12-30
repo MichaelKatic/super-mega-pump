@@ -39,8 +39,14 @@ export type SmpCommand =
   | { kind: "daemon"; action: "status" | "start" | "stop"; port?: number }
   | ({ kind: "image" } & ImageCommand)
   | {
+      kind: "wait-chats";
+      sessionId: string | null;
+      scope: "project" | "all";
+      maxWaitSeconds?: number;
+    }
+  | {
       kind: "mcp";
-      mode: "client" | "tools" | "images" | "browser";
+      mode: "client" | "tools" | "images" | "browser" | "chats";
       transport: "stdio" | "http";
       port: number;
       host: string;
@@ -134,8 +140,24 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
     return { kind: "image", ...parseImageArgs(argv.slice(1)) };
   }
 
+  if (first === "wait-chats") {
+    let sessionId: string | null = process.env.SMP_SESSION_ID ?? null;
+    let scope: "project" | "all" = "project";
+    let maxWaitSeconds: number | undefined;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--session" && argv[i + 1]) sessionId = argv[++i]!;
+      else if (a === "--all") scope = "all";
+      else if (a === "--max-wait" && argv[i + 1]) {
+        const n = Number.parseInt(argv[++i]!, 10);
+        if (Number.isFinite(n)) maxWaitSeconds = n;
+      }
+    }
+    return { kind: "wait-chats", sessionId, scope, maxWaitSeconds };
+  }
+
   if (first === "mcp") {
-    let mode: "client" | "tools" | "images" | "browser" = "client";
+    let mode: "client" | "tools" | "images" | "browser" | "chats" = "client";
     let transport: "stdio" | "http" = "stdio";
     let port = 47832;
     let host = "127.0.0.1";
@@ -143,7 +165,7 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
       const a = argv[i];
       if (a === "--mode" && argv[i + 1]) {
         const v = argv[++i];
-        if (v === "client" || v === "tools" || v === "images" || v === "browser") mode = v;
+        if (v === "client" || v === "tools" || v === "images" || v === "browser" || v === "chats") mode = v;
       } else if (a === "--transport" && argv[i + 1]) {
         const v = argv[++i];
         if (v === "stdio" || v === "http") transport = v;

@@ -312,6 +312,38 @@ export class SessionRunner {
       return updated;
     }
 
+    // Save pasted images inside the project's .smp-attachments/ folder so AI CLIs
+    // (Claude Code, Codex, Antigravity) can read them without outside-workspace sandbox blocks.
+    const savedImages: QueuedPromptImage[] = [
+      ...(preSavedImages ?? []),
+      ...saveImagesToWorkspace(images),
+    ];
+
+    // Journal the user's message before the slow routing/provider checks below, so a
+    // drained queued follow-up shows in the chat as soon as it leaves the queue
+    // (it has no optimistic bubble in the UI, unlike a directly sent prompt).
+    if (!options?.skipUserEvent) {
+      const userEvent = this.store.appendEvent(sessionId, "user_message", {
+        text: prompt,
+        ...(savedImages.length > 0 ? { images: savedImages } : {}),
+      });
+      this.emitEvent(userEvent);
+      // Capture a fast non-destructive git checkpoint before the AI modifies files
+      void captureGitCheckpoint(session.cwd)
+        .then((cp) => {
+          if (cp) {
+            this.store.saveCheckpoint(
+              sessionId,
+              userEvent.seq,
+              cp.gitRef,
+              cp.gitHead,
+              cp.untrackedFiles,
+            );
+          }
+        })
+        .catch(() => {});
+    }
+
     // "Work on this with gemini neon" selects that model for this turn instead of
     // leaving the current model to shell out to another CLI itself.
     let routingSource: ModelRoutingInfo["source"] =
@@ -325,7 +357,17 @@ export class SessionRunner {
     }
 
     const turnStartedAt = Date.now();
-    if (!modelOverrideId || modelOverrideId === "auto") {
+    // "SMP Model Selection" (task:pump_routing) only picks the model; it never runs the
+    // task. It happens once, on the chat's first prompt, and the pick sticks afterwards.
+    const isAutoModel = !modelOverrideId || modelOverrideId === "auto";
+    const storedModelId = isAutoModel
+      ? this.store.getSetting(`session_model:${sessionId}`)
+      : undefined;
+    const storedEntry = storedModelId
+      ? this.modelRouter.getModelById(storedModelId)
+      : undefined;
+    const needsSelection = isAutoModel && !storedEntry;
+    if (needsSelection) {
       this.emitActivity?.({
         sessionId,
         label: "Selecting the best tool for the job",
@@ -340,13 +382,15 @@ export class SessionRunner {
         ? this.modelRouter.getModelById(modelOverrideId)
         : undefined;
     const routingModel0 =
-      overrideEntry0 ?? this.modelRouter.getModelForTask("task:pump_routing");
+      overrideEntry0 ??
+      storedEntry ??
+      this.modelRouter.selectModelForPrompt(prompt);
 
     const cliStatuses = await this.checkProviders();
     const isProviderInstalled = (p: ProviderId): boolean =>
       Boolean(cliStatuses.find((c) => c.provider === p)?.installed);
 
-    if (!modelOverrideId || modelOverrideId === "auto") {
+    if (needsSelection) {
       this.emitActivity?.({
         sessionId,
         label: "Selecting the best tool for the job",
@@ -418,7 +462,7 @@ export class SessionRunner {
           ? "You picked this model"
           : routingSource === "prompt_mention"
             ? "Your message asked for this model"
-            : (taskRule?.label ?? "Super Mega Pump Task Processing"),
+            : (taskRule?.label ?? "SMP Model Selection"),
       ...(routingSource === "task_rule" || routingSource === "fallback"
         ? { ruleDescription: taskRule?.description }
         : {}),
@@ -433,13 +477,25 @@ export class SessionRunner {
           }
         : {}),
     };
-    this.emitActivity?.({
-      sessionId,
-      label: `Equipping ${startingModelName}`,
-      model: startingModelName,
-      startedAt: turnStartedAt,
-      routing: routingInfo,
-    });
+    if (needsSelection && routingModel0) {
+      this.store.setSetting(`session_model:${sessionId}`, routingModel0.id);
+    }
+    this.emitActivity?.(
+      needsSelection || !isAutoModel
+        ? {
+            sessionId,
+            label: `Equipping ${startingModelName}`,
+            model: startingModelName,
+            startedAt: turnStartedAt,
+            routing: routingInfo,
+          }
+        : {
+            sessionId,
+            label: `Thinking · ${startingModelName}`,
+            model: startingModelName,
+            startedAt: turnStartedAt,
+          },
+    );
 
     const account = session.accountId
       ? this.store.getAccount(session.accountId)
@@ -502,13 +558,6 @@ export class SessionRunner {
       }
     }
 
-    // Save pasted images inside the project's .smp-attachments/ folder so AI CLIs
-    // (Claude Code, Codex, Antigravity) can read them without outside-workspace sandbox blocks.
-    const savedImages: QueuedPromptImage[] = [
-      ...(preSavedImages ?? []),
-      ...saveImagesToWorkspace(images),
-    ];
-
     const effectivePrompt =
       savedImages.length > 0
         ? [
@@ -530,28 +579,6 @@ export class SessionRunner {
           .replace(/\s+/g, " ")
           .trim() || session.title
       : session.title;
-
-    if (!options?.skipUserEvent) {
-      const userEvent = this.store.appendEvent(sessionId, "user_message", {
-        text: prompt,
-        ...(savedImages.length > 0 ? { images: savedImages } : {}),
-      });
-      this.emitEvent(userEvent);
-      // Capture a fast non-destructive git checkpoint before the AI modifies files
-      void captureGitCheckpoint(session.cwd)
-        .then((cp) => {
-          if (cp) {
-            this.store.saveCheckpoint(
-              sessionId,
-              userEvent.seq,
-              cp.gitRef,
-              cp.gitHead,
-              cp.untrackedFiles,
-            );
-          }
-        })
-        .catch(() => {});
-    }
 
     const runningSession = this.store.updateSession(sessionId, {
       title: nextTitle,
@@ -682,6 +709,7 @@ export class SessionRunner {
                 sessionTitle: nextTitle,
                 cwd: runningSession.cwd,
                 commandLine: input.command,
+                background: input.run_in_background === true,
               });
             }
           } else if (type === "tool_result") {

@@ -122,6 +122,48 @@ function captureHighlightFromRange(range: Range): IssueHighlight | null {
   };
 }
 
+const FLAG_SIZE = 26;
+
+/**
+ * Where the `!` flag should sit for `range`, in viewport coordinates, or `null` when the
+ * selected text is not currently visible (scrolled out of its container or the window).
+ */
+function computeFlagPos(range: Range): { left: number; top: number } | null {
+  const rects = Array.from(range.getClientRects()).filter(
+    (r) => r.width > 0 || r.height > 0,
+  );
+  const rect = rects[rects.length - 1] ?? range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+
+  // Visible area = viewport intersected with every clipping (scrolling) ancestor.
+  let clipTop = 0;
+  let clipBottom = window.innerHeight;
+  let clipLeft = 0;
+  let clipRight = window.innerWidth;
+  const start =
+    range.endContainer instanceof Element
+      ? range.endContainer
+      : range.endContainer.parentElement;
+  for (let el = start; el && el !== document.body; el = el.parentElement) {
+    const style = getComputedStyle(el);
+    if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const box = el.getBoundingClientRect();
+    clipTop = Math.max(clipTop, box.top);
+    clipBottom = Math.min(clipBottom, box.bottom);
+    clipLeft = Math.max(clipLeft, box.left);
+    clipRight = Math.min(clipRight, box.right);
+  }
+  const midY = rect.top + rect.height / 2;
+  if (midY < clipTop || midY > clipBottom) return null;
+  if (rect.right < clipLeft || rect.left > clipRight) return null;
+
+  let left = rect.right + 6;
+  if (left + FLAG_SIZE > window.innerWidth - 4) left = rect.left - 32;
+  left = Math.max(4, Math.min(window.innerWidth - FLAG_SIZE - 4, left));
+  const top = midY - FLAG_SIZE / 2;
+  return { left, top };
+}
+
 function formatRelativeTime(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime();
   if (!Number.isFinite(diff) || diff < 60_000) return "just now";
@@ -170,6 +212,8 @@ export const IssueReporter: React.FC = memo(() => {
     null,
   );
   const capturedDraftRef = useRef<IssueHighlight | null>(null);
+  /** The selection the flag is attached to, so it can follow the text on scroll. */
+  const rangeRef = useRef<Range | null>(null);
   const graceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Report form draft (preserved across accidental close)
@@ -194,6 +238,7 @@ export const IssueReporter: React.FC = memo(() => {
   const hideFlag = useCallback(() => {
     setFlagPos(null);
     capturedDraftRef.current = null;
+    rangeRef.current = null;
     if (graceTimerRef.current) {
       clearTimeout(graceTimerRef.current);
       graceTimerRef.current = null;
@@ -236,29 +281,36 @@ export const IssueReporter: React.FC = memo(() => {
         return;
       }
 
-      const rects = Array.from(range.getClientRects()).filter(
-        (r) => r.width > 0 || r.height > 0,
-      );
-      const rect = rects[rects.length - 1] ?? range.getBoundingClientRect();
-      if (!rect || (rect.width === 0 && rect.height === 0)) {
+      const pos = computeFlagPos(range);
+      if (!pos) {
         hideFlag();
         return;
       }
-
-      let left = rect.right + 6;
-      let top = rect.top + rect.height / 2 - 13;
-      if (left + 26 > window.innerWidth - 4) {
-        left = rect.left - 32;
-      }
-      left = Math.max(4, Math.min(window.innerWidth - 30, left));
-      top = Math.max(4, Math.min(window.innerHeight - 30, top));
 
       if (graceTimerRef.current) {
         clearTimeout(graceTimerRef.current);
         graceTimerRef.current = null;
       }
       capturedDraftRef.current = highlight;
-      setFlagPos({ left, top });
+      rangeRef.current = range.cloneRange();
+      setFlagPos(pos);
+    };
+
+    // Keep the flag pinned to the selected text while anything scrolls or resizes.
+    let rafId: number | null = null;
+    const reposition = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const range = rangeRef.current;
+        if (!range || !capturedDraftRef.current) return;
+        const pos = computeFlagPos(range);
+        setFlagPos((prev) =>
+          pos && prev && prev.left === pos.left && prev.top === pos.top
+            ? prev
+            : pos,
+        );
+      });
     };
 
     const scheduleRefresh = () => {
@@ -281,9 +333,15 @@ export const IssueReporter: React.FC = memo(() => {
     document.addEventListener("keyup", scheduleRefresh);
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown);
+    // Capture phase: scroll events don't bubble, so this catches every scroll container.
+    document.addEventListener("scroll", reposition, true);
+    window.addEventListener("resize", reposition);
 
     return () => {
       if (debounceTimer) clearTimeout(debounceTimer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      document.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("resize", reposition);
       document.removeEventListener("selectionchange", scheduleRefresh);
       document.removeEventListener("pointerup", scheduleRefresh);
       document.removeEventListener("keyup", scheduleRefresh);

@@ -1,6 +1,7 @@
 import type http from "node:http";
 import { McpServer } from "./protocol.js";
 import { registerBrowserMcpTools } from "./browserTools.js";
+import { registerChatWaitMcpTools } from "./chatWait.js";
 import {
   registerBuiltinAdapterTools,
   registerClientMcpTools,
@@ -9,7 +10,14 @@ import {
 
 export const MCP_SERVER_VERSION = "0.1.0";
 
-export type SmpMcpMode = "client" | "tools" | "images" | "browser";
+export type SmpMcpMode = "client" | "tools" | "images" | "browser" | "chats";
+
+export {
+  describeChatWait,
+  waitForOtherChats,
+  type ChatWaitOutcome,
+  type ChatWaitScope,
+} from "./chatWait.js";
 
 export {
   McpServer,
@@ -26,7 +34,9 @@ export function createSmpMcpServer(mode: SmpMcpMode = "client"): McpServer {
         ? "super-mega-pump-tools"
         : mode === "browser"
           ? "smp-browser"
-          : "super-mega-pump",
+          : mode === "chats"
+            ? "smp-chats"
+            : "super-mega-pump",
     version: MCP_SERVER_VERSION,
   });
 
@@ -34,6 +44,8 @@ export function createSmpMcpServer(mode: SmpMcpMode = "client"): McpServer {
     registerBuiltinAdapterTools(server);
   } else if (mode === "browser") {
     registerBrowserMcpTools(server);
+  } else if (mode === "chats") {
+    registerChatWaitMcpTools(server);
   } else if (mode === "images") {
     // The small set handed to chat sessions: just image generation.
     registerImageMcpTools(server);

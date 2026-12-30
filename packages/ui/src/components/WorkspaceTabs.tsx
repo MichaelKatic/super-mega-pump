@@ -190,6 +190,12 @@ export const WorkspaceTabs: React.FC = memo(() => {
     position: "before" | "after";
   } | null>(null);
   const [splitEdgeHover, setSplitEdgeHover] = useState<SplitEdge | null>(null);
+  const [tabMenu, setTabMenu] = useState<{
+    x: number;
+    y: number;
+    tabId: string;
+    pane: "primary" | "split";
+  } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -232,6 +238,24 @@ export const WorkspaceTabs: React.FC = memo(() => {
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [menuOpen]);
+
+  useEffect(() => {
+    if (!tabMenu) return;
+    const close = () => setTabMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [tabMenu]);
 
   const updatePrefs = (patch: Partial<WorkspaceTabPrefs>) => {
     setPrefs((prev) => {
@@ -426,6 +450,16 @@ export const WorkspaceTabs: React.FC = memo(() => {
           }
         }}
         onDoubleClick={() => pinTab(tab.id)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setTabMenu({
+            x: e.clientX,
+            y: e.clientY,
+            tabId: tab.id,
+            pane,
+          });
+        }}
         onMouseDown={(e) => {
           if (e.button === 1) {
             e.preventDefault();
@@ -547,6 +581,64 @@ export const WorkspaceTabs: React.FC = memo(() => {
         >
           <X className="h-3 w-3" />
         </button>
+      </div>
+    );
+  };
+
+  const renderTabContextMenu = () => {
+    if (!tabMenu) return null;
+    const paneTabs = tabMenu.pane === "split" ? splitTabs : primaryTabs;
+    const idx = paneTabs.findIndex((t) => t.id === tabMenu.tabId);
+    if (idx < 0) return null;
+    const closeMany = (tabs: WorkspaceTab[]) => {
+      for (const t of tabs) closeTab(t.id);
+    };
+    const items: Array<{ label: string; disabled?: boolean; run: () => void }> = [
+      { label: "Close", run: () => closeTab(tabMenu.tabId) },
+      {
+        label: "Close others",
+        disabled: paneTabs.length < 2,
+        run: () => closeMany(paneTabs.filter((t) => t.id !== tabMenu.tabId)),
+      },
+      { label: "Close all", run: () => closeMany(paneTabs) },
+      ...(isStacked
+        ? []
+        : [
+            {
+              label: "Close all to left",
+              disabled: idx === 0,
+              run: () => closeMany(paneTabs.slice(0, idx)),
+            },
+            {
+              label: "Close all to right",
+              disabled: idx === paneTabs.length - 1,
+              run: () => closeMany(paneTabs.slice(idx + 1)),
+            },
+          ]),
+    ];
+    const left = Math.min(tabMenu.x, window.innerWidth - 180);
+    const top = Math.min(tabMenu.y, window.innerHeight - (items.length * 28 + 16));
+    return (
+      <div
+        style={{ left, top }}
+        onMouseDown={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+        className="fixed z-[80] w-44 rounded-lg border border-slate-700/90 bg-[#0d1117] p-1 text-xs shadow-2xl"
+      >
+        {items.map((item) => (
+          <button
+            key={item.label}
+            type="button"
+            disabled={item.disabled}
+            onClick={() => {
+              setTabMenu(null);
+              item.run();
+            }}
+            className="block w-full rounded px-2.5 py-1.5 text-left text-slate-200 transition hover:bg-slate-800 disabled:cursor-default disabled:text-slate-600 disabled:hover:bg-transparent"
+          >
+            {item.label}
+          </button>
+        ))}
       </div>
     );
   };
@@ -901,6 +993,8 @@ export const WorkspaceTabs: React.FC = memo(() => {
       ) : (
         renderPrimaryPane()
       )}
+
+      {renderTabContextMenu()}
 
       {/* Drag-a-tab-to-edge split drop zones */}
       {canSplit && (

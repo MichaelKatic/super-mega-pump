@@ -284,10 +284,10 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
     background-position: -120% 0;
     opacity: 0;
   }
-  12% {
+  30% {
     opacity: 1;
   }
-  88% {
+  70% {
     opacity: 1;
   }
   100% {
@@ -354,22 +354,15 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
 .smp-bolt-core {
   background: linear-gradient(90deg, #ffffff 0%, #f3fbff 50%, #ffffff 100%);
 }
-/* Each strike flickers through three slightly different shapes, twice. (fill-mode none: with
-   `both`, the second burst's backwards fill would hold opacity 0 over the first burst.) */
+/* Each strike rises and fades once, smoothly: no strobing (the old double flicker read as
+   flashing). Delayed so the strikes travel with the color wash rather than firing the moment
+   the logo appears. One shape variant is used; the others stay hidden. */
 .smp-bolt-v0 {
-  animation:
-    smp-bolt-a 340ms linear var(--d1) none,
-    smp-bolt-a 340ms linear var(--d2) none;
+  animation: smp-bolt-glow-pulse 720ms cubic-bezier(0.4, 0, 0.2, 1) calc(var(--d1) + 420ms) both;
 }
-.smp-bolt-v1 {
-  animation:
-    smp-bolt-b 340ms linear var(--d1) none,
-    smp-bolt-b 340ms linear var(--d2) none;
-}
+.smp-bolt-v1,
 .smp-bolt-v2 {
-  animation:
-    smp-bolt-c 340ms linear var(--d1) none,
-    smp-bolt-c 340ms linear var(--d2) none;
+  display: none;
 }
 .smp-bolt-bloom {
   position: absolute;
@@ -380,46 +373,22 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
   border-radius: 9999px;
   background: radial-gradient(
     circle,
-    rgba(238, 248, 255, 0.95) 0%,
-    rgba(150, 185, 255, 0.55) 20%,
-    rgba(160, 110, 255, 0.24) 46%,
+    rgba(200, 220, 255, 0.5) 0%,
+    rgba(150, 185, 255, 0.28) 22%,
+    rgba(160, 110, 255, 0.12) 46%,
     rgba(160, 110, 255, 0) 70%
   );
   opacity: 0;
-  animation:
-    smp-bolt-flash 340ms linear var(--d1) none,
-    smp-bolt-flash 340ms linear var(--d2) none;
+  animation: smp-bolt-bloom-pulse 720ms cubic-bezier(0.4, 0, 0.2, 1) calc(var(--d1) + 420ms) both;
 }
-@keyframes smp-bolt-a {
+@keyframes smp-bolt-glow-pulse {
   0% { opacity: 0; }
-  4% { opacity: 1; }
-  14% { opacity: 0.25; }
-  24% { opacity: 1; }
-  34% { opacity: 0.35; }
-  40%, 100% { opacity: 0; }
-}
-@keyframes smp-bolt-b {
-  0%, 30% { opacity: 0; }
-  34% { opacity: 1; }
-  46% { opacity: 0.3; }
-  56% { opacity: 1; }
-  68% { opacity: 0.5; }
-  74%, 100% { opacity: 0; }
-}
-@keyframes smp-bolt-c {
-  0%, 62% { opacity: 0; }
-  66% { opacity: 1; }
-  76% { opacity: 0.3; }
-  86% { opacity: 0.85; }
-  94% { opacity: 0.2; }
+  35% { opacity: 0.85; }
   100% { opacity: 0; }
 }
-@keyframes smp-bolt-flash {
+@keyframes smp-bolt-bloom-pulse {
   0% { opacity: 0; }
-  4% { opacity: 0.95; }
-  20% { opacity: 0.3; }
-  30% { opacity: 0.75; }
-  52% { opacity: 0.18; }
+  35% { opacity: 0.45; }
   100% { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -434,14 +403,15 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
   background: linear-gradient(
     110deg,
     transparent 26%,
-    rgba(255, 255, 255, 0.35) 41%,
-    rgba(255, 255, 255, 0.96) 50%,
-    rgba(224, 242, 254, 0.55) 57%,
+    rgba(255, 255, 255, 0.12) 41%,
+    rgba(255, 255, 255, 0.42) 50%,
+    rgba(224, 242, 254, 0.2) 57%,
     transparent 72%
   );
   background-size: 200% 100%;
   background-repeat: no-repeat;
-  animation: smp-shine-sweep 620ms cubic-bezier(0.4, 0, 0.2, 1) 20ms forwards;
+  /* A gentle sheen, not a white flash. */
+  animation: smp-shine-sweep 640ms cubic-bezier(0.45, 0, 0.25, 1) 0ms forwards;
   opacity: 0;
 }
 
@@ -837,8 +807,15 @@ html[data-theme="super-mega-pump"][data-mode="light"] {
   --smp-warm-yellow: #b87a00;
   --smp-warm-orange: #c2570a;
 }
+/* Text selection: violet from the SMP "P" mark. Translucent yellow read as olive/green
+   over the near-black background. */
 html[data-theme="super-mega-pump"] ::selection {
-  background: color-mix(in srgb, var(--smp-warm-yellow) 35%, transparent);
+  background: rgba(139, 92, 246, 0.45);
+  color: #ffffff;
+}
+html[data-theme="super-mega-pump"][data-mode="light"] ::selection {
+  background: rgba(139, 92, 246, 0.25);
+  color: inherit;
 }
 html[data-theme="super-mega-pump"] textarea,
 html[data-theme="super-mega-pump"] input {

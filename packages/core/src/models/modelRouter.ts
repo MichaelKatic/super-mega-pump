@@ -197,9 +197,9 @@ const DEFAULT_TASK_RULES: TaskModelRule[] = [
   {
     id: "task:pump_routing",
     taskKey: "pump_routing",
-    label: "Super Mega Pump Task Processing",
+    label: "SMP Model Selection",
     description:
-      "Routes incoming chat prompts, classifies task types, and coordinates background execution when starting a session.",
+      "Runs on the first prompt of a chat to choose which model should handle the work. It selects the model; it does not run the task itself.",
     presetType: "orchestration",
     modelId: "claude:sonnet",
     locked: true,
@@ -523,8 +523,17 @@ export class ModelRoutingManager {
     let migrated = false;
     for (const t of existingTasks) {
       const replacement = LEGACY_MODEL_IDS[t.modelId];
-      if (replacement) {
-        this.store.upsertTaskModelRule({ ...t, modelId: replacement });
+      const def = t.locked
+        ? DEFAULT_TASK_RULES.find((d) => d.taskKey === t.taskKey)
+        : undefined;
+      const stale =
+        def && (def.label !== t.label || def.description !== t.description);
+      if (replacement || stale) {
+        this.store.upsertTaskModelRule({
+          ...t,
+          modelId: replacement ?? t.modelId,
+          ...(stale ? { label: def.label, description: def.description } : {}),
+        });
         migrated = true;
       }
     }
@@ -703,6 +712,27 @@ export class ModelRoutingManager {
     );
     if (!task) return undefined;
     return this.getModelById(task.modelId);
+  }
+
+  /**
+   * SMP Model Selection: picks the model that will do the work for a chat's first prompt,
+   * from the enabled task rules. Planning-style prompts go to the Code Planning rule;
+   * everything else to Simple Coding. (The "task:pump_routing" rule's own model is the
+   * selector, not the executor.)
+   */
+  selectModelForPrompt(prompt: string): ModelCatalogEntry | undefined {
+    const planning = /\b(plan|design|architect(?:ure)?|roadmap|strategy|break ?down|approach)\b/i.test(
+      prompt,
+    );
+    const enabled = (id: string) =>
+      this.listTasks().some((t) => t.id === id && t.enabled);
+    const taskId =
+      planning && enabled("task:code_planning")
+        ? "task:code_planning"
+        : "task:simple_coding";
+    return (
+      this.getModelForTask(taskId) ?? this.getModelForTask("task:pump_routing")
+    );
   }
 
   updateTask(input: {

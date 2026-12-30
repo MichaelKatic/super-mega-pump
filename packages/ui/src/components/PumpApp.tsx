@@ -64,6 +64,9 @@ const SelfEditModal = lazy(() =>
 const ProcessesDrawer = lazy(() =>
   import("./ProcessesDrawer.js").then((m) => ({ default: m.ProcessesDrawer })),
 );
+const BackgroundPanel = lazy(() =>
+  import("./BackgroundPanel.js").then((m) => ({ default: m.BackgroundPanel })),
+);
 const TerminalDrawer = lazy(() =>
   import("./TerminalDrawer.js").then((m) => ({ default: m.TerminalDrawer })),
 );
@@ -186,6 +189,12 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
             <ProcessesDrawer />
           </Suspense>
         );
+      case "background":
+        return (
+          <Suspense fallback={null}>
+            <BackgroundPanel />
+          </Suspense>
+        );
       case "terminal":
         return (
           <Suspense fallback={null}>
@@ -195,10 +204,37 @@ export const PumpApp: React.FC<{ transport: PumpTransport }> = ({
     }
   }, []);
 
-  const badgeCounts = runningCount > 0 ? { run: runningCount } : undefined;
-  const dotAlerts = projectAiNotes?.needsRegeneration
-    ? { notes: true }
-    : undefined;
+  const bgProcs = processes.filter((p) => p.background);
+  const bgRunningCount = bgProcs.filter((p) => p.status === "running").length;
+  const bgWindowOpen = [...rightGroups, ...bottomGroups].some(
+    (g) => g.open && g.activeToolId === "background",
+  );
+  // Background commands the user has not looked at yet light up the tool window's icon.
+  const [seenBgIds, setSeenBgIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (!bgWindowOpen) return;
+    setSeenBgIds((prev) => {
+      if (bgProcs.every((p) => prev.has(p.id))) return prev;
+      return new Set([...prev, ...bgProcs.map((p) => p.id)]);
+    });
+  }, [bgWindowOpen, bgProcs]);
+  const bgUnseen = bgProcs.some(
+    (p) => !seenBgIds.has(p.id) && (p.status === "running" || p.notifyPending),
+  );
+  const badgeCounts =
+    runningCount > 0 || bgRunningCount > 0
+      ? {
+          ...(runningCount > 0 ? { run: runningCount } : {}),
+          ...(bgRunningCount > 0 ? { background: bgRunningCount } : {}),
+        }
+      : undefined;
+  const dotAlerts =
+    projectAiNotes?.needsRegeneration || (bgUnseen && !bgWindowOpen)
+      ? {
+          ...(projectAiNotes?.needsRegeneration ? { notes: true } : {}),
+          ...(bgUnseen && !bgWindowOpen ? { background: true } : {}),
+        }
+      : undefined;
 
   const renderBottomDockSection = () =>
     hasOpenBottom ? (

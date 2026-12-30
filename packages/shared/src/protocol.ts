@@ -26,6 +26,7 @@ import type {
   InstalledToolPlan,
   JournalEvent,
   ManagedProcess,
+  ExternalServer,
   ModelCatalogEntry,
   ProcessCategory,
   Project,
@@ -130,6 +131,23 @@ export type DaemonMethodMap = {
   "sessions.list": {
     params: { projectId?: string };
     result: Session[];
+  };
+  /**
+   * Which other chats are still working, for a chat that was told to wait for them
+   * (the `smp_wait_for_chats` tool / `smp wait-chats`). `markWaiting` registers the
+   * caller as waiting for ~45s, so chats waiting on each other don't block forever.
+   */
+  "sessions.otherChatsStatus": {
+    params: {
+      sessionId: string;
+      scope?: "project" | "all";
+      markWaiting?: boolean;
+    };
+    result: {
+      busy: Array<{ id: string; title: string; status: string; projectName: string }>;
+      /** Other chats that are themselves waiting (not counted as busy). */
+      waiting: Array<{ id: string; title: string; projectName: string }>;
+    };
   };
   "sessions.create": {
     params: {
@@ -460,9 +478,25 @@ export type DaemonMethodMap = {
     params: { processId: string };
     result: ManagedProcess;
   };
+  "processes.dismissNotice": {
+    params: { processId: string };
+    result: ManagedProcess | null;
+  };
+  "processes.remove": {
+    params: { processIds: string[] };
+    result: { removed: string[] };
+  };
   "processes.clearExited": {
     params: { projectId?: string };
     result: { ok: true };
+  };
+  "processes.external": {
+    params: { projectId: string };
+    result: ExternalServer[];
+  };
+  "processes.stopExternal": {
+    params: { stopPid: number };
+    result: { ok: boolean };
   };
   "models.catalog": {
     params: Record<string, never>;

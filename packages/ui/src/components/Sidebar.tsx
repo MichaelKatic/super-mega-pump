@@ -549,6 +549,98 @@ export const Sidebar: React.FC = memo(() => {
   );
   const [chatsExtraLimit, setChatsExtraLimit] = useState(0);
 
+  // When the active chat changes (tab click, tab switch, new chat), reveal it in the
+  // sidebar: expand its project section, group, folders and side-chat parent, raise the
+  // "Show more" limit if it sits past the cut-off, then scroll its row into view.
+  const chatsScrollRef = useRef<HTMLDivElement | null>(null);
+  const revealedSessionIdRef = useRef<string | null>(null);
+  const [scrollRequest, setScrollRequest] = useState<{ id: string; n: number } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (!activeSessionId) {
+      revealedSessionIdRef.current = null;
+      return;
+    }
+    if (revealedSessionIdRef.current === activeSessionId) return;
+    const session = sessions.find((s) => s.id === activeSessionId);
+    // The session may not have reached the store yet (brand-new chat); retry when it does.
+    if (!session) return;
+    revealedSessionIdRef.current = activeSessionId;
+
+    const parent =
+      session.parentSessionId && childSideChatIds.has(session.id)
+        ? sessions.find((s) => s.id === session.parentSessionId)
+        : undefined;
+    if (parent && !expandedSideChatParents[parent.id]) {
+      toggleSideChatsExpanded(parent.id);
+    }
+    // The row that occupies a slot in the (limited) list: the chat itself, or its parent.
+    const listed = parent ?? session;
+
+    if (listed.projectId === CHATS_PROJECT_ID) {
+      const idx = chatSessions.findIndex((s) => s.id === listed.id);
+      if (idx >= sidebarHistoryLimit + chatsExtraLimit) {
+        setChatsExtraLimit(idx + 1 - sidebarHistoryLimit);
+      }
+    } else {
+      const projectId = listed.projectId;
+      setExpandedProjects((prev) =>
+        prev[projectId] === true ? prev : { ...prev, [projectId]: true },
+      );
+      const groupId = projectGroupByProjectId[projectId];
+      const group = groupId ? projectGroups.find((g) => g.id === groupId) : undefined;
+      if (group) {
+        if (group.collapsed) toggleProjectGroupCollapsed(group.id);
+      } else {
+        setDefaultSectionCollapsed(false);
+      }
+
+      const projectFolders = foldersByProject.get(projectId) ?? [];
+      const folderChain: string[] = [];
+      let folderId = listed.folderId;
+      while (folderId && !folderChain.includes(folderId)) {
+        folderChain.push(folderId);
+        folderId = projectFolders.find((f) => f.id === folderId)?.parentFolderId ?? null;
+      }
+      if (folderChain.length > 0) {
+        setCollapsedFolders((prev) => {
+          if (!folderChain.some((id) => prev[id])) return prev;
+          const next = { ...prev };
+          for (const id of folderChain) delete next[id];
+          return next;
+        });
+      }
+
+      const siblings = sortSessionsForFolder(
+        (sessionsByProject.get(projectId) ?? []).filter(
+          (s) => (s.folderId ?? null) === (listed.folderId ?? null) && !childSideChatIds.has(s.id),
+        ),
+      );
+      const idx = siblings.findIndex((s) => s.id === listed.id);
+      const extra = projectExtraLimits[projectId] ?? 0;
+      if (idx >= sidebarHistoryLimit + extra) {
+        setProjectExtraLimits((prev) => ({
+          ...prev,
+          [projectId]: idx + 1 - sidebarHistoryLimit,
+        }));
+      }
+    }
+    setScrollRequest((prev) => ({ id: activeSessionId, n: (prev?.n ?? 0) + 1 }));
+    // Only re-run for a new active chat, or when its session first arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId, sessions]);
+
+  useEffect(() => {
+    if (!scrollRequest) return;
+    const container =
+      sidebarTab === "chats" ? chatsScrollRef.current : projectsScrollRef.current;
+    const row = container?.querySelector<HTMLElement>(
+      `[data-session-id="${CSS.escape(scrollRequest.id)}"]`,
+    );
+    row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [scrollRequest, sidebarTab]);
+
   const activityAlertCount =
     activityBuckets.needsInput.length + activityBuckets.running.length;
 
@@ -595,6 +687,7 @@ export const Sidebar: React.FC = memo(() => {
     const row = (
       <div
         key={session.id}
+        data-session-id={session.id}
         draggable={!isRenaming}
         onDragStart={(e) => {
           setDragSessionId(session.id);
@@ -1392,7 +1485,10 @@ export const Sidebar: React.FC = memo(() => {
 
       {/* Chats view: conversations with no project folder (new + imported from other tools) */}
       {sidebarTab === "chats" && (
-        <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pt-1 pb-3">
+        <div
+          ref={chatsScrollRef}
+          className="flex-1 space-y-0.5 overflow-y-auto px-2 pt-1 pb-3"
+        >
           <button
             type="button"
             onClick={() => void handleNewChat()}

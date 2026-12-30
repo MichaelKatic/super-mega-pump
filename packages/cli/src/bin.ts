@@ -11,7 +11,7 @@ import {
   runAdapterTurn,
   startPumpDaemon,
 } from "@pump/core";
-import { startSmpMcpServer } from "@pump/mcp-server";
+import { describeChatWait, startSmpMcpServer, waitForOtherChats } from "@pump/mcp-server";
 import { parseSmpArgs } from "./args.js";
 import { runImageCommand } from "./image.js";
 
@@ -29,6 +29,8 @@ Usage:
   smp image "<prompt>" [options]   Generate an image with Nano Banana (see: smp image --help)
   smp image batch <file>           Generate many images, resumable and quota-aware
   smp mcp [options]                Start the Super Mega Pump MCP server
+  smp wait-chats --session <id> [--all] [--max-wait <sec>]
+                                   Block until this chat's other chats (project, or --all) finish
 
 Run options:
   --provider, -P <claude|codex|agy|ollama|auto>   Target provider (default: auto)
@@ -44,7 +46,7 @@ Run options:
   --cwd <dir>                                     Working directory
 
 MCP options:
-  --mode <client|tools>            MCP mode (default: client)
+  --mode <client|tools|images|browser|chats>  MCP mode (default: client)
   --transport <stdio|http>         Transport (default: stdio)
   --port <port>                    HTTP port when --transport http (default: 47832)
 `;
@@ -215,6 +217,23 @@ async function main(): Promise<number> {
 
   if (cmd.kind === "image") {
     return runImageCommand(cmd);
+  }
+
+  if (cmd.kind === "wait-chats") {
+    if (!cmd.sessionId) {
+      process.stderr.write("smp wait-chats: --session <id> is required.\n");
+      return 2;
+    }
+    const outcome = await waitForOtherChats({
+      sessionId: cmd.sessionId,
+      scope: cmd.scope,
+      maxWaitSeconds: cmd.maxWaitSeconds ?? 540,
+    });
+    process.stdout.write(describeChatWait(outcome, cmd.scope).replace(
+      "Call smp_wait_for_chats again",
+      "Run this command again",
+    ) + "\n");
+    return outcome.status === "error" ? 1 : outcome.status === "done" ? 0 : 3;
   }
 
   if (cmd.kind === "mcp") {

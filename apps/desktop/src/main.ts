@@ -698,11 +698,99 @@ function resolveAppIcon(): string | undefined {
   return undefined;
 }
 
+// ── Window position / size / maximized persistence ───────────────────────
+const WINDOW_STATE_PATH = path.join(PUMP_HOME, "window-state.json");
+
+interface SavedWindowState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
+function readWindowState(): SavedWindowState | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(WINDOW_STATE_PATH, "utf8")) as Partial<SavedWindowState>;
+    if (typeof raw.width !== "number" || typeof raw.height !== "number") return null;
+    const state: SavedWindowState = {
+      width: Math.max(1024, Math.round(raw.width)),
+      height: Math.max(680, Math.round(raw.height)),
+      maximized: raw.maximized === true,
+    };
+    if (typeof raw.x === "number" && typeof raw.y === "number") {
+      // Only reuse the position if the window would still be reachable on a connected display.
+      const rect = { x: Math.round(raw.x), y: Math.round(raw.y), width: state.width, height: state.height };
+      const onScreen = screen.getAllDisplays().some((d) => {
+        const wa = d.workArea;
+        const ox = Math.min(rect.x + rect.width, wa.x + wa.width) - Math.max(rect.x, wa.x);
+        const oy = Math.min(rect.y + rect.height, wa.y + wa.height) - Math.max(rect.y, wa.y);
+        return ox >= 120 && oy >= 80;
+      });
+      if (onScreen) {
+        state.x = rect.x;
+        state.y = rect.y;
+      }
+    }
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+function trackWindowState(win: BrowserWindow): void {
+  let timer: NodeJS.Timeout | null = null;
+  const save = (): void => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+    // Normal bounds = the restored size/position, even while maximized.
+    const b = win.getNormalBounds();
+    const state: SavedWindowState = {
+      x: b.x,
+      y: b.y,
+      width: b.width,
+      height: b.height,
+      maximized: win.isMaximized(),
+    };
+    try {
+      fs.mkdirSync(PUMP_HOME, { recursive: true });
+      fs.writeFileSync(WINDOW_STATE_PATH, JSON.stringify(state, null, 2), "utf8");
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const saveSoon = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(save, 400);
+  };
+  win.on("resize", saveSoon);
+  win.on("move", saveSoon);
+  win.on("maximize", save);
+  win.on("unmaximize", save);
+  win.on("close", save);
+}
+
 function createWindow(): void {
   const appIcon = resolveAppIcon();
+  const savedState = readWindowState();
+  const preloadPath = path.join(__dirname, "preload.js");
+  if (!fs.existsSync(preloadPath)) {
+    logDesktopEvent("error", "Preload script missing at expected path", {
+      preloadPath,
+    });
+  }
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
+    width: savedState?.width ?? 1440,
+    height: savedState?.height ?? 920,
+    ...(savedState?.x !== undefined && savedState.y !== undefined
+      ? { x: savedState.x, y: savedState.y }
+      : {}),
+    // Shown on ready-to-show, so the first visible frame is the painted boot splash
+    // (no blank window, no logo popping in) and a maximized window never flashes small.
+    show: false,
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: "#090b10",
@@ -720,12 +808,35 @@ function createWindow(): void {
         }
       : {}),
     webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
+      preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: true,
       spellcheck: true,
     },
+  });
+
+  {
+    const win = mainWindow;
+    let shown = false;
+    const showOnce = (): void => {
+      if (shown || win.isDestroyed()) return;
+      shown = true;
+      if (savedState?.maximized) win.maximize();
+      win.show();
+    };
+    win.once("ready-to-show", showOnce);
+    // Never leave the window hidden if ready-to-show is slow (e.g. dev server still starting).
+    setTimeout(showOnce, 4000);
+    trackWindowState(win);
+  }
+
+  mainWindow.webContents.on("preload-error", (_e, preloadFile, error) => {
+    logDesktopEvent("error", "renderer:preload-error", {
+      preloadFile,
+      message: error?.message,
+      stack: error?.stack,
+    });
   });
 
   const applySmpWindowBranding = (win: BrowserWindow) => {
@@ -812,6 +923,12 @@ function createWindow(): void {
         { type: "separator" },
         { role: "cut", enabled: params.editFlags.canCut },
       );
+    }
+    if (hasSelection && !params.isEditable) {
+      template.push({
+        label: "Quote in chat",
+        click: () => wc.send("pump:quoteSelection", { text: params.selectionText }),
+      });
     }
     template.push({ role: "copy", enabled: params.editFlags.canCopy });
     if (params.isEditable) {

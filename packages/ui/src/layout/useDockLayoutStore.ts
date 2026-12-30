@@ -47,6 +47,13 @@ export function createDefaultDocks(): Record<DockPosition, ToolWindowGroup[]> {
         open: false,
         weight: 1,
       },
+      {
+        id: "grp-background",
+        toolIds: ["background"],
+        activeToolId: "background",
+        open: false,
+        weight: 1,
+      },
     ],
     bottom: [
       {
@@ -80,8 +87,25 @@ function loadPersisted(): PersistedLayout | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedLayout>;
     if (!parsed.docks?.right || !parsed.docks?.bottom) return null;
+    // Layouts saved before a tool window existed get it added to the right dock.
+    const docks = parsed.docks;
+    const hasBackground = [...docks.right, ...docks.bottom].some((g) =>
+      g.toolIds.includes("background"),
+    );
+    if (!hasBackground) {
+      docks.right = [
+        ...docks.right,
+        {
+          id: "grp-background",
+          toolIds: ["background"],
+          activeToolId: "background",
+          open: false,
+          weight: 1,
+        },
+      ];
+    }
     return {
-      docks: parsed.docks,
+      docks,
       sizes: {
         sidebarWidth: parsed.sizes?.sidebarWidth ?? DEFAULT_SIZES.sidebarWidth,
         rightDockWidth:

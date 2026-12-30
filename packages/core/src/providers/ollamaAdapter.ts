@@ -138,7 +138,7 @@ export class OllamaAdapter implements ProviderAdapter {
     let interrupted = false;
     let finished = false;
     const host = resolveOllamaHost(options.env);
-    const model = options.model || "qwen2.5-coder:14b";
+    let model = options.model || "qwen2.5-coder:14b";
 
     const messages: Array<{ role: "system" | "user"; content: string }> = [];
     const systemParts: string[] = [];
@@ -169,6 +169,27 @@ export class OllamaAdapter implements ProviderAdapter {
     const run = async () => {
       try {
         await ensureOllamaRunning(host);
+        // The catalog lists models that may not be pulled locally; fall back to
+        // an installed one rather than failing with a 404.
+        try {
+          const tags = await fetch(`${host}/api/tags`, {
+            signal: AbortSignal.timeout(2000),
+          });
+          if (tags.ok) {
+            const data = (await tags.json()) as { models?: Array<{ name: string }> };
+            const installed = (data.models ?? []).map((m) => m.name);
+            if (installed.length > 0) {
+              const match =
+                installed.find((n) => n === model) ??
+                installed.find((n) => n === `${model}:latest`) ??
+                installed.find((n) => n.split(":")[0] === model.split(":")[0]);
+              if (match) model = match;
+              else model = installed[0]!;
+            }
+          }
+        } catch {
+          // fall through and let the chat request report any error
+        }
         options.callbacks.onEvent("session_started", {
           subtype: "init",
           model,

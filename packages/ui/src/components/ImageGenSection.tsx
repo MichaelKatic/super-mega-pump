@@ -6,13 +6,16 @@ import { usePumpStore } from "../store/usePumpStore.js";
 function useImageGenSettings() {
   const transport = usePumpStore((s) => s.transport);
   const [settings, setSettings] = useState<ImageGenSettings | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!transport) return;
     try {
       setSettings(await transport.call("imagegen.getSettings", {}));
+      setFailed(false);
     } catch {
-      // daemon older than this UI; hide quietly
+      // daemon older than this UI (needs rebuild + relaunch)
+      setFailed(true);
     }
   }, [transport]);
 
@@ -25,13 +28,29 @@ function useImageGenSettings() {
     setSettings(await transport.call("imagegen.setSettings", { tool }));
   };
 
-  return { transport, settings, refresh, save };
+  return { transport, settings, failed, refresh, save };
 }
 
 /** Engine picker for the locked "Image Generation" task row. */
 export const ImageEngineDropdown: React.FC = () => {
-  const { settings, save } = useImageGenSettings();
-  if (!settings) return null;
+  const { settings, failed, refresh, save } = useImageGenSettings();
+  if (!settings) {
+    return (
+      <button
+        type="button"
+        onClick={() => void refresh()}
+        disabled={!failed}
+        title={
+          failed
+            ? "Couldn't load image engines — the background service may be out of date. Relaunch Super Mega Pump, then click to retry."
+            : "Loading image engines…"
+        }
+        className="w-52 shrink-0 rounded-md border bg-[#0d1117] px-2.5 py-1.5 text-left text-[11px] text-amber-300 disabled:text-slate-500"
+      >
+        {failed ? "Engines unavailable — retry" : "Loading…"}
+      </button>
+    );
+  }
   const current = settings.tools.find((t) => t.id === settings.tool);
   return (
     <div className="relative w-52 shrink-0">

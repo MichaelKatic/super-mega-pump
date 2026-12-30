@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { asc, and, desc, eq, gt, like, lt } from "drizzle-orm";
+import { asc, and, desc, eq, gt, gte, like, lt } from "drizzle-orm";
 import { CHATS_PROJECT_ID } from "@pump/shared";
 import type {
   AccountProfile,
@@ -512,6 +512,13 @@ export class PumpStore {
     originMetadataPath?: string | null;
     starred?: boolean;
     sortOrder?: number;
+    /**
+     * Put the new session at the top of a manually-ordered list. If any sibling
+     * (same project + folder) has an explicit sortOrder, siblings are shifted
+     * down by one and the new session takes position 1. Without this, a new
+     * chat (sortOrder 0) would sort after every manually-ordered sibling.
+     */
+    placeAtTop?: boolean;
     parentSessionId?: string | null;
     branchedFromSeq?: number | null;
     status?: SessionStatus;
@@ -521,12 +528,39 @@ export class PumpStore {
     const now = Date.now();
     const id = crypto.randomUUID();
     const updatedAt = input.updatedAt ?? now;
+    const folderId = input.folderId ?? null;
+    let sortOrder = input.sortOrder ?? 0;
+    const tx = this.database.sqlite.transaction(() => {
+      if (input.placeAtTop && input.sortOrder === undefined) {
+        const shifted = this.database.sqlite
+          .prepare(
+            `UPDATE sessions SET sort_order = sort_order + 1
+             WHERE project_id = ? AND folder_id IS ? AND sort_order > 0`,
+          )
+          .run(input.projectId, folderId);
+        if (shifted.changes > 0) sortOrder = 1;
+      }
+      this.insertSessionRow(id, input, folderId, sortOrder, now, updatedAt);
+    });
+    tx();
+    this.touchProjectActivity(input.projectId, updatedAt);
+    return this.getSession(id)!;
+  }
+
+  private insertSessionRow(
+    id: string,
+    input: Parameters<PumpStore["createSession"]>[0],
+    folderId: string | null,
+    sortOrder: number,
+    now: number,
+    updatedAt: number,
+  ): void {
     this.database.db
       .insert(sessions)
       .values({
         id,
         projectId: input.projectId,
-        folderId: input.folderId ?? null,
+        folderId,
         provider: input.provider,
         accountId: input.accountId ?? null,
         title: input.title,
@@ -536,7 +570,7 @@ export class PumpStore {
         originTool: input.originTool ?? "pump",
         originMetadataPath: input.originMetadataPath ?? null,
         starred: input.starred ?? false,
-        sortOrder: input.sortOrder ?? 0,
+        sortOrder,
         parentSessionId: input.parentSessionId ?? null,
         branchedFromSeq: input.branchedFromSeq ?? null,
         status: input.status ?? "idle",
@@ -547,8 +581,6 @@ export class PumpStore {
         updatedAt,
       })
       .run();
-    this.touchProjectActivity(input.projectId, updatedAt);
-    return this.getSession(id)!;
   }
 
   updateSession(
@@ -876,8 +908,37 @@ export class PumpStore {
         .orderBy(desc(sessionEvents.seq))
         .limit(limit + 1)
         .all();
-      const hasMoreBefore = rows.length > limit;
-      const sliced = hasMoreBefore ? rows.slice(0, limit) : rows;
+      let hasMoreBefore = rows.length > limit;
+      let sliced = hasMoreBefore ? rows.slice(0, limit) : rows;
+      // Always reach back to the latest user message, however long the reply after it is.
+      if (hasMoreBefore && !sliced.some((r) => r.type === "user_message")) {
+        const lastUser = this.database.db
+          .select({ seq: sessionEvents.seq })
+          .from(sessionEvents)
+          .where(
+            and(
+              eq(sessionEvents.sessionId, sessionId),
+              eq(sessionEvents.type, "user_message"),
+            ),
+          )
+          .orderBy(desc(sessionEvents.seq))
+          .limit(1)
+          .get();
+        if (lastUser) {
+          sliced = this.database.db
+            .select()
+            .from(sessionEvents)
+            .where(
+              and(
+                eq(sessionEvents.sessionId, sessionId),
+                gte(sessionEvents.seq, lastUser.seq),
+              ),
+            )
+            .orderBy(desc(sessionEvents.seq))
+            .all();
+          hasMoreBefore = lastUser.seq > 1;
+        }
+      }
       sliced.reverse();
       return {
         events: sliced.map((r) => this.mapEventRow(r)),

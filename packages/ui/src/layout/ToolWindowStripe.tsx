@@ -226,8 +226,12 @@ export const ToolWindowStripe: React.FC<{
                       {badge}
                     </span>
                   )}
-                  {hasDot && badge === 0 && (
-                    <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  {hasDot && (
+                    <span
+                      className={`absolute top-1 h-1.5 w-1.5 rounded-full bg-amber-400 ${
+                        isVertical && badge > 0 ? "left-1" : "right-1"
+                      }`}
+                    />
                   )}
                 </button>
               );

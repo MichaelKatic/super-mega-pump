@@ -416,8 +416,33 @@ export interface ManagedProcess {
   urls: string[];
   /** True once a running process looks ready (URL/"listening" seen, or it has been up a few seconds). */
   ready?: boolean;
+  /** A chat command that was handed to the CLI's background runner (it keeps running after the turn). */
+  background?: boolean;
+  /** File the CLI streams a background command's output into. */
+  outputFile?: string | null;
+  /** A finished background command whose result has not been reviewed or dismissed yet. */
+  notifyPending?: boolean;
   startedAt: number;
   stoppedAt: number | null;
+}
+
+/** A web server for a project that SMP did not start (found from the OS process and port tables). */
+export interface ExternalServer {
+  /** Pid listening on the port. */
+  pid: number;
+  /** Pid whose process tree is ended to stop the server (e.g. the "npm run x" that launched it). */
+  stopPid: number;
+  port: number;
+  /** Verified URL: it answered an HTTP request. */
+  url: string;
+  commandLine: string;
+  rootCommandLine: string;
+  /** The run shortcut this server was started from, when it could be told. */
+  shortcutId: string | null;
+  /** The port is the one the script / its files ask for. */
+  expectedPort: boolean;
+  /** The URL answered with an HTML page. */
+  html: boolean;
 }
 
 export type ImageToolId = "nano_banana" | "chatgpt" | "code";

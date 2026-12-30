@@ -204,6 +204,8 @@ export interface RichComposerHandle {
   dom: () => HTMLElement | null;
   /** Insert text at the caret (replacing the selection). */
   insertText: (text: string) => void;
+  /** Append `text` as a blockquote at the end of the draft, with the caret on a new line below it. */
+  insertQuote: (text: string) => void;
   /**
    * Start a segment of dictated text. With `afterId` it continues right after that segment;
    * without, it starts at the caret (a new stream). Returns its id.
@@ -773,6 +775,27 @@ export const RichComposer = forwardRef<RichComposerHandle, Props>(
         },
         insertText: (text) => {
           editorRef.current?.chain().focus().insertContent(text).run();
+        },
+        insertQuote: (text) => {
+          const ed = editorRef.current;
+          if (!ed || ed.isDestroyed) return;
+          const lines = text
+            .replace(/\r\n?/g, "\n")
+            .replace(/^\n+|\n+$/g, "")
+            .split("\n");
+          if (lines.every((l) => !l.trim())) return;
+          const paragraphs = lines.map((line) =>
+            line.trim()
+              ? { type: "paragraph", content: [{ type: "text", text: line }] }
+              : { type: "paragraph" },
+          );
+          const docEmpty = ed.state.doc.textContent.trim().length === 0;
+          const chain = ed.chain().focus("end");
+          if (docEmpty) chain.clearContent();
+          chain
+            .insertContent([{ type: "blockquote", content: paragraphs }, { type: "paragraph" }])
+            .focus("end")
+            .run();
         },
         flushDictation: () => {
           const ed = editorRef.current;

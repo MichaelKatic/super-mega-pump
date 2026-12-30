@@ -6,7 +6,7 @@ import "@pump/ui/styles.css";
 
 declare global {
   interface Window {
-    pumpDesktop: PumpTransport;
+    pumpDesktop?: PumpTransport;
   }
 }
 
@@ -47,10 +47,59 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
+const desktopTransport = window.pumpDesktop;
+
+if (!desktopTransport) {
+  document.getElementById("smp-boot-splash")?.remove();
+}
+
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      <PumpApp transport={window.pumpDesktop} />
+      {desktopTransport ? (
+        <PumpApp transport={desktopTransport} />
+      ) : (
+        <div
+          style={{
+            padding: 24,
+            color: "#f8fafc",
+            background: "#090b10",
+            height: "100vh",
+            fontFamily: "system-ui, -apple-system, sans-serif",
+            overflow: "auto",
+          }}
+        >
+          <h2 style={{ color: "#fb7185", marginBottom: 8 }}>
+            Desktop bridge unavailable
+          </h2>
+          <p style={{ fontSize: 14, color: "#cbd5e1", maxWidth: 560, lineHeight: 1.5 }}>
+            <code>window.pumpDesktop</code> is not available. This happens when{" "}
+            <code>http://localhost:5197</code> is opened in a regular browser tab
+            instead of the Electron desktop app, or when the Electron preload script
+            failed to load.
+          </p>
+          <p style={{ fontSize: 13, color: "#94a3b8", maxWidth: 560, lineHeight: 1.5 }}>
+            Launch Super Mega Pump via <code>pnpm dev</code> or{" "}
+            <code>SuperMegaPump.exe</code>. If you are already inside the desktop
+            app, restart it so Electron Forge rebuilds <code>preload.js</code>.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            style={{
+              marginTop: 16,
+              padding: "6px 14px",
+              background: "#0891b2",
+              color: "#fff",
+              border: "none",
+              borderRadius: 6,
+              cursor: "pointer",
+            }}
+          >
+            Reload
+          </button>
+        </div>
+      )}
     </RootErrorBoundary>
   </React.StrictMode>,
 );

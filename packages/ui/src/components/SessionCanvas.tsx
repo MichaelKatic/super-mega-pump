@@ -35,6 +35,7 @@ import {
   Merge,
   RotateCcw,
   ShieldAlert,
+  Settings,
   Sparkles,
   Square,
   User,
@@ -56,6 +57,7 @@ import {
   type AttachedImageDraft,
 } from "../store/useChatImageDraftsStore.js";
 import { collectChatImages } from "../lib/chatImages.js";
+import { BackgroundTaskNotices } from "./BackgroundTaskNotices.js";
 import {
   computePrependScrollDelta,
   isPrependTransition,
@@ -64,6 +66,10 @@ import {
 } from "../lib/timelineScroll.js";
 import { useImageViewerStore } from "../store/useImageViewerStore.js";
 import { useChatPrefsStore } from "../store/useChatPrefsStore.js";
+import {
+  useModelSelectionStore,
+  type ModelSelectionScope,
+} from "../store/useModelSelectionStore.js";
 import type { MarkdownFormat } from "../lib/composerMarkdown.js";
 import { RichComposer, type RichComposerHandle } from "./RichComposer.js";
 import {
@@ -1081,22 +1087,28 @@ const ComposerModelOverridePicker: React.FC<{
   catalog: ModelCatalogEntry[];
   autoModelLabel?: string;
   onChange: (modelId: string) => void;
-}> = memo(({ value, catalog, autoModelLabel, onChange }) => {
+  scope: ModelSelectionScope;
+  onScopeChange: (scope: ModelSelectionScope) => void;
+}> = memo(({ value, catalog, autoModelLabel, onChange, scope, onScopeChange }) => {
   const [open, setOpen] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [expandedProvider, setExpandedProvider] = useState<ProviderId | null>(
     "claude",
   );
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open && !showSettings) return;
     const onPointerDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        setOpen(false);
+        setShowSettings(false);
+      }
     };
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -1104,7 +1116,7 @@ const ComposerModelOverridePicker: React.FC<{
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, showSettings]);
 
   const selected = value === "auto" ? null : catalog.find((m) => m.id === value) ?? null;
 
@@ -1127,6 +1139,7 @@ const ComposerModelOverridePicker: React.FC<{
         type="button"
         onClick={() => {
           setOpen((v) => !v);
+          setShowSettings(false);
           setExpandedProvider(selected?.provider ?? "claude");
         }}
         title={
@@ -1151,27 +1164,40 @@ const ComposerModelOverridePicker: React.FC<{
 
       {open && (
         <div className="absolute bottom-full left-0 z-50 mb-1.5 w-64 rounded-lg border border-slate-700/90 bg-[#0d1117] p-1.5 shadow-2xl">
-          {/* Auto (default model routing) */}
-          <button
-            type="button"
-            onClick={() => {
-              onChange("auto");
-              setOpen(false);
-            }}
-            className={`mb-1 flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition ${
-              value === "auto"
-                ? "bg-cyan-500/20 font-medium text-cyan-200"
-                : "text-slate-200 hover:bg-slate-800"
-            }`}
-          >
-            <span className="flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
-              <span>Auto</span>
-            </span>
-            <span className="truncate pl-2 text-[10px] text-slate-400">
-              {autoModelLabel ?? "Model Routing"}
-            </span>
-          </button>
+          {/* Auto (default model routing) + settings cog */}
+          <div className="mb-1 flex items-stretch gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                onChange("auto");
+                setOpen(false);
+              }}
+              className={`flex min-w-0 flex-1 items-center justify-between rounded px-2 py-1.5 text-left text-xs transition ${
+                value === "auto"
+                  ? "bg-cyan-500/20 font-medium text-cyan-200"
+                  : "text-slate-200 hover:bg-slate-800"
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+                <span>Auto</span>
+              </span>
+              <span className="truncate pl-2 text-[10px] text-slate-400">
+                {autoModelLabel ?? "Model Routing"}
+              </span>
+            </button>
+            <button
+              type="button"
+              title="Model selection settings"
+              onClick={() => {
+                setOpen(false);
+                setShowSettings(true);
+              }}
+              className="rounded px-2 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          </div>
 
           <div className="my-1 border-t border-slate-800/80" />
 
@@ -1223,6 +1249,60 @@ const ComposerModelOverridePicker: React.FC<{
               </div>
             );
           })}
+        </div>
+      )}
+
+      {showSettings && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShowSettings(false);
+          }}
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-700/90 bg-[#0d1117] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Settings className="h-4 w-4 text-cyan-400" />
+                Model selection settings
+              </h2>
+              <button
+                type="button"
+                title="Close"
+                onClick={() => setShowSettings(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-3">
+              <div className="px-1 pb-1.5 text-[10px] uppercase tracking-wide text-slate-500">
+                Apply model selection to
+              </div>
+              {(
+                [
+                  ["all", "All chats", "One model choice is used everywhere."],
+                  ["chat", "Per chat", "Each chat remembers its own model."],
+                ] as const
+              ).map(([id, label, hint]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onScopeChange(id)}
+                  className={`mb-1 flex w-full items-center justify-between rounded px-3 py-2 text-left transition ${
+                    scope === id
+                      ? "bg-cyan-500/20 text-cyan-200"
+                      : "text-slate-300 hover:bg-slate-800"
+                  }`}
+                >
+                  <span>
+                    <span className="block text-xs font-medium">{label}</span>
+                    <span className="block text-[10px] text-slate-500">{hint}</span>
+                  </span>
+                  {scope === id && <Check className="h-4 w-4" />}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -1970,7 +2050,16 @@ export const SessionCanvas: React.FC = memo(() => {
     ) => setStoredImages(draftKey, value),
     [draftKey, setStoredImages],
   );
-  const [selectedModelId, setSelectedModelId] = useState<string>("auto");
+  const modelScope = useModelSelectionStore((s) => s.scope);
+  const selectedModelId = useModelSelectionStore((s) =>
+    s.scope === "all" ? s.globalModelId : (s.perChat[draftKey] ?? "auto"),
+  );
+  const selectModel = useModelSelectionStore((s) => s.select);
+  const setModelScope = useModelSelectionStore((s) => s.setScope);
+  const setSelectedModelId = useCallback(
+    (id: string) => selectModel(draftKey, id),
+    [draftKey, selectModel],
+  );
   const [permissionMode, setPermissionMode] = useState<PermissionModeValue>(
     () => loadSavedPermissionMode(),
   );
@@ -2082,7 +2171,21 @@ export const SessionCanvas: React.FC = memo(() => {
     pendingAnchorRef.current = null;
   }, [activeSessionId]);
 
-  const hiddenCount = Math.max(0, items.length - visibleCount);
+  // The window never hides the most recent user message, however long the reply
+  // after it is (many tool/assistant items), so users needn't "Load older" to see it.
+  const lastUserIdx = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]!.kind === "user") return i;
+    }
+    return -1;
+  }, [items]);
+  const hiddenCount = Math.max(
+    0,
+    Math.min(
+      items.length - visibleCount,
+      lastUserIdx >= 0 ? lastUserIdx : items.length,
+    ),
+  );
   const visibleItems = useMemo(
     () => (hiddenCount > 0 ? items.slice(hiddenCount) : items),
     [items, hiddenCount],
@@ -2518,6 +2621,27 @@ export const SessionCanvas: React.FC = memo(() => {
     document.addEventListener("paste", onDocPaste);
     return () => document.removeEventListener("paste", onDocPaste);
   }, [addImageFiles]);
+
+  // "Quote in chat" from the desktop right-click menu: quote the selected transcript
+  // text into this chat's message box (only the chat view that holds the selection).
+  useEffect(() => {
+    const bridge = (
+      window as unknown as {
+        pumpDesktop?: {
+          onQuoteSelection?: (listener: (p: { text: string }) => void) => () => void;
+        };
+      }
+    ).pumpDesktop;
+    if (!bridge?.onQuoteSelection) return;
+    return bridge.onQuoteSelection(({ text }) => {
+      const composer = composerRef.current;
+      const view = composer?.dom()?.closest("form")?.parentElement;
+      const anchor = window.getSelection()?.anchorNode ?? null;
+      if (!composer || !view || !anchor || !view.contains(anchor)) return;
+      composer.insertQuote(text);
+      window.getSelection()?.removeAllRanges();
+    });
+  }, []);
 
   const restoreStashedComposer = () => {
     const stash = stashedComposerRef.current;
@@ -3323,6 +3447,12 @@ export const SessionCanvas: React.FC = memo(() => {
           onSubmit={(e) => void handleSend(e)}
           className="shrink-0 border-t bg-[#0d1117] p-3"
         >
+          {activeSession && (
+            <BackgroundTaskNotices
+              sessionId={activeSession.id}
+              permissionMode={permissionMode}
+            />
+          )}
           {queuedItems.length > 0 && queuePanelVisible && activeSession && (
             <div className="mb-2 space-y-1.5">
               <div className="flex items-center justify-between px-1 text-[10px] font-medium uppercase tracking-wider text-slate-400">
@@ -3673,6 +3803,8 @@ export const SessionCanvas: React.FC = memo(() => {
                   catalog={modelCatalog}
                   autoModelLabel={autoModelLabel}
                   onChange={setSelectedModelId}
+                  scope={modelScope}
+                  onScopeChange={setModelScope}
                 />
 
                 <PermissionModePicker

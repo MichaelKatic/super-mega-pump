@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import crypto from "node:crypto";
 import type {
   ManagedProcess,
@@ -14,14 +15,22 @@ interface InternalProcessEntry {
   logSizeBytes: number;
   manuallyStopped: boolean;
   readyTimer?: NodeJS.Timeout;
+  /** Bytes of a background command's output file already read into `logs`. */
+  outputOffset?: number;
 }
 
 const MAX_LOG_BYTES = 256 * 1024;
 const MAX_AGENT_HISTORY = 500;
 /** Output that means a server finished starting (in addition to printing a localhost URL). */
 const READY_REGEX =
-  /(listening|ready|started|serving|running at|compiled successfully|server is up|local:)/i;
+  /\b(listening|ready|started|serving|running at|compiled successfully|server is up|local:)\b/i;
 const READY_FALLBACK_MS = 8000;
+const BG_POLL_MS = 2000;
+const BG_READ_CHUNK = 64 * 1024;
+/** The CLI appends this line to a background command's output file when it ends. */
+const BG_EXIT_REGEX = /\[exited with code (-?\d+)\]\s*$/;
+const BG_OUTPUT_PATH_REGEX = /Output is being written to:\s*(.+?\.output)/i;
+const BG_STARTED_REGEX = /(running in (?:the )?background|moved to the background)/i;
 const URL_REGEX = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):\d{2,5}[^\s"'`)]*/gi;
 
 function killProcessTree(pid: number): Promise<void> {
@@ -74,6 +83,7 @@ function classifyAgentCommand(cmdLine: string): ProcessCategory {
 export class ProcessManager {
   private readonly entries = new Map<string, InternalProcessEntry>();
   private readonly activeAgentCmdByToolId = new Map<string, string>();
+  private bgPollTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly emitUpdated: (proc: ManagedProcess) => void,
@@ -319,6 +329,14 @@ export class ProcessManager {
     });
   }
 
+  /** Removes one finished entry (any origin). Running processes are left alone. */
+  removeFinished(processId: string): boolean {
+    const entry = this.entries.get(processId);
+    if (!entry || entry.meta.status === "running") return false;
+    this.entries.delete(processId);
+    return true;
+  }
+
   clearExited(projectId?: string): void {
     for (const [id, entry] of this.entries.entries()) {
       if (
@@ -343,6 +361,8 @@ export class ProcessManager {
     sessionTitle: string;
     cwd: string;
     commandLine: string;
+    /** The tool call asked for `run_in_background`. */
+    background?: boolean;
   }): void {
     const cmdLine = input.commandLine.trim();
     if (!cmdLine) return;
@@ -368,6 +388,7 @@ export class ProcessManager {
       exitCode: null,
       urls: [],
       ready: true,
+      ...(input.background ? { background: true } : {}),
       startedAt: Date.now(),
       stoppedAt: null,
     };
@@ -415,6 +436,22 @@ export class ProcessManager {
       this.appendLog(entry, input.output + "\n", input.isError ? "stderr" : "stdout");
     }
 
+    // The CLI hands long or `run_in_background` commands to its own background runner and
+    // returns immediately; the command keeps going and writes to an output file.
+    const outputFile = BG_OUTPUT_PATH_REGEX.exec(input.output)?.[1]?.trim() ?? null;
+    if (
+      !input.isError &&
+      outputFile &&
+      (entry.meta.background || BG_STARTED_REGEX.test(input.output))
+    ) {
+      entry.meta.background = true;
+      entry.meta.outputFile = outputFile;
+      entry.outputOffset = 0;
+      this.emitUpdated({ ...entry.meta });
+      this.ensureBgPoll();
+      return;
+    }
+
     const looksDetachedBg =
       /(&\s*$|nohup\b|Start-Process\b|Started background)/i.test(
         entry.meta.commandLine,
@@ -428,10 +465,88 @@ export class ProcessManager {
     }
   }
 
+  private ensureBgPoll(): void {
+    if (this.bgPollTimer) return;
+    this.bgPollTimer = setInterval(() => this.pollBackground(), BG_POLL_MS);
+    this.bgPollTimer.unref?.();
+  }
+
+  /** Streams new output from running background commands and detects when they end. */
+  private pollBackground(): void {
+    let anyRunning = false;
+    for (const entry of this.entries.values()) {
+      const file = entry.meta.outputFile;
+      if (!entry.meta.background || !file || entry.meta.status !== "running") continue;
+      anyRunning = true;
+      try {
+        const size = fs.statSync(file).size;
+        let offset = entry.outputOffset ?? 0;
+        if (size < offset) offset = 0;
+        let text = "";
+        if (size > offset) {
+          const len = Math.min(size - offset, BG_READ_CHUNK);
+          const buf = Buffer.alloc(len);
+          const fd = fs.openSync(file, "r");
+          try {
+            fs.readSync(fd, buf, 0, len, offset);
+          } finally {
+            fs.closeSync(fd);
+          }
+          entry.outputOffset = offset + len;
+          text = buf.toString("utf8");
+          this.appendLog(entry, text, "stdout");
+        }
+        if (entry.outputOffset === size) {
+          const tail = this.tailOfOutput(entry, file, size);
+          const m = BG_EXIT_REGEX.exec(tail);
+          if (m) {
+            const code = Number(m[1]);
+            entry.meta.exitCode = code;
+            entry.meta.status = code === 0 ? "exited" : "failed";
+            entry.meta.stoppedAt = Date.now();
+            entry.meta.notifyPending = true;
+            this.emitUpdated({ ...entry.meta });
+          }
+        }
+      } catch {
+        // Output file not created yet (or removed): keep waiting.
+      }
+    }
+    if (!anyRunning && this.bgPollTimer) {
+      clearInterval(this.bgPollTimer);
+      this.bgPollTimer = null;
+    }
+  }
+
+  private tailOfOutput(entry: InternalProcessEntry, file: string, size: number): string {
+    const len = Math.min(size, 256);
+    if (len === 0) return "";
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, buf, 0, len, size - len);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return buf.toString("utf8");
+  }
+
+  /** The user reviewed (or dismissed) a finished background command's notification. */
+  dismissNotice(processId: string): ManagedProcess | null {
+    const entry = this.entries.get(processId);
+    if (!entry) return null;
+    if (entry.meta.notifyPending) {
+      entry.meta.notifyPending = false;
+      this.emitUpdated({ ...entry.meta });
+    }
+    return { ...entry.meta };
+  }
+
   finishAllForSession(sessionId: string): void {
     for (const entry of this.entries.values()) {
       if (
         entry.meta.origin === "chat_agent" &&
+        !entry.meta.background &&
         entry.meta.sessionId === sessionId &&
         entry.meta.status === "running"
       ) {
@@ -443,6 +558,10 @@ export class ProcessManager {
   }
 
   async stopAll(): Promise<void> {
+    if (this.bgPollTimer) {
+      clearInterval(this.bgPollTimer);
+      this.bgPollTimer = null;
+    }
     const running = Array.from(this.entries.values()).filter(
       (e) => e.meta.origin === "shortcut" && e.meta.status === "running",
     );
