@@ -904,6 +904,10 @@ function createWindow(): void {
         label: "Add to dictionary",
         click: () => wc.session.addWordToSpellCheckerDictionary(params.misspelledWord),
       });
+      template.push({
+        label: "Edit dictionary…",
+        click: () => wc.send("pump:openSettings", { category: "dictionary" }),
+      });
       template.push({ type: "separator" });
       template.push({
         label: "Auto-correct spelling errors",
@@ -1412,6 +1416,23 @@ app.whenReady().then(async () => {
     return res.filePaths[0] ?? null;
   });
 
+  ipcMain.handle("pump:selectImportFile", async () => {
+    const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+    const opts: Electron.OpenDialogOptions = {
+      properties: ["openFile"],
+      title: "Select ChatGPT Export (.zip or conversations.json)",
+      filters: [
+        { name: "ChatGPT Export", extensions: ["zip", "json"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    };
+    const res = win
+      ? await dialog.showOpenDialog(win, opts)
+      : await dialog.showOpenDialog(opts);
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0] ?? null;
+  });
+
 function getRelaunchStatus(): { needed: boolean; reason: string | null } {
   const repoRoot = resolveRepoRoot();
   if (!repoRoot) return { needed: false, reason: null };
@@ -1583,6 +1604,23 @@ async function relaunchDesktopApp(): Promise<{ ok: boolean }> {
   ipcMain.handle("pump:writeUiPref", (_event, key: string, value: unknown) => {
     writeUiPrefKey(key, value);
     return { ok: true };
+  });
+  // Custom spellchecker dictionary (words added via "Add to dictionary").
+  ipcMain.handle("pump:dictionaryList", async (event) => {
+    try {
+      const words = await event.sender.session.listWordsInSpellCheckerDictionary();
+      return [...words].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    } catch {
+      return [];
+    }
+  });
+  ipcMain.handle("pump:dictionaryAdd", (event, word: unknown) => {
+    if (typeof word !== "string" || !word.trim()) return { ok: false };
+    return { ok: event.sender.session.addWordToSpellCheckerDictionary(word.trim()) };
+  });
+  ipcMain.handle("pump:dictionaryRemove", (event, word: unknown) => {
+    if (typeof word !== "string" || !word) return { ok: false };
+    return { ok: event.sender.session.removeWordFromSpellCheckerDictionary(word) };
   });
   ipcMain.handle("pump:readImageDataUrl", async (_event, filePath: string) => {
     try {

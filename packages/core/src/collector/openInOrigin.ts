@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Session } from "@pump/shared";
 import { findExecutable } from "../providers/claudeAdapter.js";
+import { chatGptConversationUrl } from "./chatgptImport.js";
 
 function findFirstExisting(candidates: string[]): string | null {
   for (const c of candidates) {
@@ -146,6 +147,18 @@ export function sanitizeExternalSessionId(sid: string | null): string | null {
   return SAFE_SESSION_ID_RE.test(trimmed) ? trimmed : null;
 }
 
+function openUrlInBrowser(url: string): void {
+  const [cmd, args] =
+    process.platform === "win32"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : process.platform === "darwin"
+        ? ["open", [url]]
+        : ["xdg-open", [url]];
+  const child = spawn(cmd, args as string[], { detached: true, stdio: "ignore" });
+  child.on("error", () => {});
+  child.unref();
+}
+
 function escapePosixSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -185,6 +198,12 @@ export async function openSessionInOriginTool(
   session: Session,
 ): Promise<{ ok: boolean; launched: string; message?: string }> {
   const rawSid = session.externalSessionId;
+  // ChatGPT conversations (from the Codex Desktop catalog or a ChatGPT export) live on chatgpt.com.
+  const chatGptUrl = rawSid?.startsWith("chatgpt:") ? chatGptConversationUrl(rawSid) : null;
+  if (chatGptUrl) {
+    openUrlInBrowser(chatGptUrl);
+    return { ok: true, launched: chatGptUrl, message: "Opened the conversation on chatgpt.com" };
+  }
   const sid = sanitizeExternalSessionId(rawSid);
   if (rawSid && !sid) {
     return {

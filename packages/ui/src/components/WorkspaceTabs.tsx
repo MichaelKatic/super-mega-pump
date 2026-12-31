@@ -10,11 +10,13 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
+import { CHATS_PROJECT_ID } from "@pump/shared";
 import { ResizeHandle } from "../layout/ResizeHandle.js";
 import { usePumpStore, type WorkspaceTab } from "../store/usePumpStore.js";
 import { TabStripScroller } from "./TabStripScroller.js";
 import { FileTabView } from "./FileTabView.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
+import { NewChatProjectPicker } from "./NewChatProjectPicker.js";
 import { OriginIcon } from "./OriginIcon.js";
 import { ProjectLogoImage } from "./ProjectLogoImage.js";
 import { SmpBrandText } from "./SettingsModal.js";
@@ -323,11 +325,22 @@ export const WorkspaceTabs: React.FC = memo(() => {
     return splitTabs[0] ?? null;
   }, [splitPane, splitTabs]);
 
-  const handleNewChatTab = async () => {
-    if (!activeProjectId) return;
+  const pickerProjects = useMemo(
+    () => projects.filter((p) => p.id !== CHATS_PROJECT_ID),
+    [projects],
+  );
+
+  const handlePickNewChatProject = async (projectId: string) => {
     const defaultClaude =
       accounts.find((a) => a.provider === "claude" && a.isDefault)?.id ?? null;
-    await createSession("claude", defaultClaude, null);
+    const projectChanged = projectId !== activeProjectId;
+    await createSession("claude", defaultClaude, null, projectId);
+    if (projectChanged && projectId !== CHATS_PROJECT_ID) {
+      const s = usePumpStore.getState();
+      void s.refreshChanges();
+      void s.refreshRunnersAndProcesses();
+      void s.refreshProjectNotes(false);
+    }
   };
 
   const handleTabsWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -515,6 +528,7 @@ export const WorkspaceTabs: React.FC = memo(() => {
               origin={session.originTool}
               working={session.status === "running"}
               unread={!isActive && Boolean(unreadSessionIds[session.id])}
+              starred={session.starred}
             />
           ) : (
             <MessageSquare className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
@@ -593,6 +607,18 @@ export const WorkspaceTabs: React.FC = memo(() => {
     const closeMany = (tabs: WorkspaceTab[]) => {
       for (const t of tabs) closeTab(t.id);
     };
+    // Idle chat tabs: chats that aren't working or waiting on the user. Busy chats
+    // and non-chat tabs (files, projects, web) stay open.
+    const idleChatTabs = paneTabs.filter((t) => {
+      if (t.kind !== "chat") return false;
+      const sess = sessionsById.get(t.sessionId);
+      if (!sess) return false;
+      return (
+        sess.status !== "running" &&
+        sess.status !== "waiting_input" &&
+        sess.status !== "paused_for_update"
+      );
+    });
     const items: Array<{ label: string; disabled?: boolean; run: () => void }> = [
       { label: "Close", run: () => closeTab(tabMenu.tabId) },
       {
@@ -601,6 +627,11 @@ export const WorkspaceTabs: React.FC = memo(() => {
         run: () => closeMany(paneTabs.filter((t) => t.id !== tabMenu.tabId)),
       },
       { label: "Close all", run: () => closeMany(paneTabs) },
+      {
+        label: "Close idle chats",
+        disabled: idleChatTabs.length === 0,
+        run: () => closeMany(idleChatTabs),
+      },
       ...(isStacked
         ? []
         : [
@@ -865,16 +896,24 @@ export const WorkspaceTabs: React.FC = memo(() => {
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
-            {activeProjectId && (
-              <button
-                type="button"
-                onClick={() => void handleNewChatTab()}
-                title="New AI chat tab"
-                className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-slate-400 transition hover:bg-slate-800/80 hover:text-cyan-300"
-              >
-                <MessageSquarePlus className="h-3.5 w-3.5" />
-              </button>
-            )}
+            <NewChatProjectPicker
+              projects={pickerProjects}
+              sessions={sessions}
+              onPick={(projectId) => void handlePickNewChatProject(projectId)}
+              renderTrigger={(p) => (
+                <button
+                  ref={p.ref}
+                  type="button"
+                  onClick={p.onClick}
+                  title="New AI chat tab: pick a project"
+                  className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] transition hover:bg-slate-800/80 hover:text-cyan-300 ${
+                    p.open ? "bg-slate-800/80 text-cyan-300" : "text-slate-400"
+                  }`}
+                >
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
+                </button>
+              )}
+            />
           </div>
         </TabStripScroller>
       </div>

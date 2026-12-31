@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   AlertCircle,
   AppWindow,
+  BookA,
   Check,
   Code2,
   Download,
@@ -35,6 +36,7 @@ import {
   type SettingsCategoryId,
 } from "../store/useThemeStore.js";
 import { ImportSettingsPanel } from "./ImportSettingsPanel.js";
+import { DictionarySettingsPanel } from "./DictionarySettingsPanel.js";
 import { HighlightedCode } from "./HighlightedCode.js";
 import { SAMPLE_CODE, SYNTAX_LANGUAGES } from "../lib/syntaxHighlight.js";
 import {
@@ -45,6 +47,7 @@ import {
 import { useChatPrefsStore } from "../store/useChatPrefsStore.js";
 import { autoCorrectAvailable } from "../lib/autoCorrect.js";
 import { useModalLayer } from "../hooks/useModalLayer.js";
+import { NewChatSortSetting } from "./NewChatProjectPicker.js";
 
 /** Reusable branded "Super Mega Pump" wordmark with logo coloring:
  *  Super = yellow, Mega = orange, Pump = SMP prism gradient
@@ -162,6 +165,7 @@ const CATEGORIES: Array<{
 }> = [
   { id: "display", label: "Display", icon: <Palette className="h-4 w-4" /> },
   { id: "chat", label: "Chat", icon: <MessageSquare className="h-4 w-4" /> },
+  { id: "dictionary", label: "Dictionary", icon: <BookA className="h-4 w-4" /> },
   { id: "code", label: "Code", icon: <Code2 className="h-4 w-4" /> },
   {
     id: "issues",
@@ -300,6 +304,8 @@ export const SettingsModal: React.FC = memo(() => {
               <p className="text-[11px] text-slate-400">
                 {category === "display" &&
                   "Customize appearance mode and color theme across Super Mega Pump"}
+                {category === "dictionary" &&
+                  "Words the spell checker treats as correctly spelled"}
                 {category === "code" &&
                   "Syntax highlighting theme for code in chat, files and diffs"}
                 {category === "issues" &&
@@ -529,6 +535,17 @@ export const SettingsModal: React.FC = memo(() => {
                     )}
                   </div>
                 </label>
+
+                <div className="rounded-xl border border-slate-800 bg-[#090b10] p-4">
+                  <div className="text-xs font-semibold text-slate-100">
+                    New chat project list
+                  </div>
+                  <p className="mb-3 mt-0.5 text-[11px] text-slate-400">
+                    How projects are sorted in the dropdown that opens when you
+                    click New chat.
+                  </p>
+                  <NewChatSortSetting />
+                </div>
               </div>
             )}
 
@@ -623,6 +640,8 @@ export const SettingsModal: React.FC = memo(() => {
                 })}
               </div>
             )}
+
+            {category === "dictionary" && <DictionarySettingsPanel />}
 
             {category === "import" && <ImportSettingsPanel />}
 

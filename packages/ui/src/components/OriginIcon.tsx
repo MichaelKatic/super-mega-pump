@@ -1,5 +1,6 @@
 import React from "react";
 import type { OriginTool, ProviderId } from "@pump/shared";
+import { useSyncedIconAnimation } from "../lib/iconAnimationSync.js";
 import claudeIcon from "../assets/icons/claude.svg";
 import geminiIcon from "../assets/icons/gemini.svg";
 import ollamaIcon from "../assets/icons/ollama.svg";
@@ -88,6 +89,8 @@ export const ProviderBrandIcon: React.FC<{
   playOnce?: boolean;
   /** Finished while you were elsewhere: keep the color wash (no jumping) until read. */
   unread?: boolean;
+  /** Internal: when wrapped by OriginIcon, let OriginIcon manage screen-space sync. */
+  syncManaged?: boolean;
   title?: string;
 }> = ({
   origin,
@@ -98,8 +101,13 @@ export const ProviderBrandIcon: React.FC<{
   working = false,
   playOnce = false,
   unread = false,
+  syncManaged = false,
   title,
 }) => {
+  const syncRef = useSyncedIconAnimation(
+    !syncManaged && (working || unread),
+    `${working ? 1 : 0}:${unread ? 1 : 0}`,
+  );
   const brand = resolveAiBrand({ origin, provider, model });
   const meta = BRAND_META[brand];
   const imgSize =
@@ -149,6 +157,7 @@ export const ProviderBrandIcon: React.FC<{
   if (framed) {
     return (
       <span
+        ref={syncRef}
         title={title ?? meta.label}
         className={`inline-flex shrink-0 items-center justify-center ring-1 ${frameSize} ${meta.badgeBg}`}
       >
@@ -159,6 +168,7 @@ export const ProviderBrandIcon: React.FC<{
 
   return (
     <span
+      ref={syncRef}
       title={title ?? meta.label}
       className="inline-flex shrink-0 items-center justify-center"
     >
@@ -175,13 +185,68 @@ const ORIGIN_LABELS: Record<OriginTool, string> = {
   gemini_cli: "Google Gemini CLI",
 };
 
+const STAR_POINTS =
+  "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2";
+
+// Star shape as a mask, so the working color wipe paints only inside the star.
+const STAR_MASK_URL = `url("data:image/svg+xml;utf8,${encodeURIComponent(
+  `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><polygon points='${STAR_POINTS}' fill='black' stroke='black' stroke-width='2' stroke-linejoin='round'/></svg>`,
+)}")`;
+
+/**
+ * Small star on the icon's bottom-right corner (no extra layout space). While the chat
+ * is working it spins on the same 2s cycle as the icon's jump, with the same color wipe.
+ */
+const StarBadge: React.FC<{ working: boolean }> = ({ working }) => (
+  <span
+    aria-label="Starred"
+    className={`pointer-events-none absolute -bottom-1 -right-1 inline-flex h-2 w-2 ${
+      working ? "smp-star-spin" : ""
+    }`}
+  >
+    <svg
+      viewBox="0 0 24 24"
+      className="h-2 w-2 text-amber-400 drop-shadow-[0_0_1px_rgba(0,0,0,0.9)]"
+      fill="currentColor"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+    >
+      <polygon points={STAR_POINTS} />
+    </svg>
+    {working && (
+      <span
+        aria-hidden
+        className="smp-working-icon-wipe absolute inset-0"
+        style={{
+          WebkitMaskImage: STAR_MASK_URL,
+          maskImage: STAR_MASK_URL,
+          WebkitMaskSize: "contain",
+          maskSize: "contain",
+          WebkitMaskRepeat: "no-repeat",
+          maskRepeat: "no-repeat",
+          WebkitMaskPosition: "center",
+          maskPosition: "center",
+          opacity: 0.85,
+        }}
+      />
+    )}
+  </span>
+);
+
 export const OriginIcon: React.FC<{
   origin: OriginTool;
   showLabel?: boolean;
   working?: boolean;
   unread?: boolean;
-}> = ({ origin, showLabel = false, working = false, unread = false }) => {
+  /** Overlay a small star on the icon's bottom-right corner (no extra layout space). */
+  starred?: boolean;
+}> = ({ origin, showLabel = false, working = false, unread = false, starred = false }) => {
   const label = ORIGIN_LABELS[origin] ?? "Super Mega Pump";
+  const syncRef = useSyncedIconAnimation(
+    working || unread,
+    `${working ? 1 : 0}:${unread ? 1 : 0}:${starred ? 1 : 0}`,
+  );
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1.5"
@@ -193,13 +258,17 @@ export const OriginIcon: React.FC<{
             : `Originated in ${label}`
       }
     >
-      <ProviderBrandIcon
-        origin={origin}
-        size="xs"
-        working={working}
-        unread={unread}
-        title={working ? `${label} — working…` : `Originated in ${label}`}
-      />
+      <span ref={syncRef} className="relative inline-flex shrink-0">
+        <ProviderBrandIcon
+          origin={origin}
+          size="xs"
+          working={working}
+          unread={unread}
+          syncManaged
+          title={working ? `${label} — working…` : `Originated in ${label}`}
+        />
+        {starred && <StarBadge working={working} />}
+      </span>
       {showLabel && (
         <span className="text-[11px] font-medium text-slate-300">{label}</span>
       )}

@@ -36,6 +36,9 @@ const desktopTransport: PumpTransport = {
 
 const desktopApi = {
   ...desktopTransport,
+  selectImportFile(): Promise<string | null> {
+    return ipcRenderer.invoke("pump:selectImportFile") as Promise<string | null>;
+  },
   getRelaunchStatus(): Promise<{ needed: boolean; reason: string | null }> {
     return ipcRenderer.invoke("pump:getRelaunchStatus") as Promise<{
       needed: boolean;
@@ -108,6 +111,24 @@ const desktopApi = {
     ipcRenderer.on("pump:chatPrefsChanged", handler);
     return () => {
       ipcRenderer.removeListener("pump:chatPrefsChanged", handler);
+    };
+  },
+  dictionaryList(): Promise<string[]> {
+    return ipcRenderer.invoke("pump:dictionaryList") as Promise<string[]>;
+  },
+  dictionaryAdd(word: string): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("pump:dictionaryAdd", word) as Promise<{ ok: boolean }>;
+  },
+  dictionaryRemove(word: string): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("pump:dictionaryRemove", word) as Promise<{ ok: boolean }>;
+  },
+  onOpenSettings(listener: (payload: { category: string }) => void): () => void {
+    const handler = (_event: Electron.IpcRendererEvent, payload: { category: string }) => {
+      listener(payload);
+    };
+    ipcRenderer.on("pump:openSettings", handler);
+    return () => {
+      ipcRenderer.removeListener("pump:openSettings", handler);
     };
   },
   onQuoteSelection(listener: (payload: { text: string }) => void): () => void {

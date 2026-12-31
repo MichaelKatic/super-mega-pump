@@ -2,6 +2,7 @@ import type http from "node:http";
 import { McpServer } from "./protocol.js";
 import { registerBrowserMcpTools } from "./browserTools.js";
 import { registerChatWaitMcpTools } from "./chatWait.js";
+import { registerChatHistoryMcpTools } from "./chatHistory.js";
 import {
   registerBuiltinAdapterTools,
   registerClientMcpTools,
@@ -11,6 +12,8 @@ import {
 export const MCP_SERVER_VERSION = "0.1.0";
 
 export type SmpMcpMode = "client" | "tools" | "images" | "browser" | "chats";
+
+export { readChat, searchChats } from "./chatHistory.js";
 
 export {
   describeChatWait,
@@ -46,6 +49,7 @@ export function createSmpMcpServer(mode: SmpMcpMode = "client"): McpServer {
     registerBrowserMcpTools(server);
   } else if (mode === "chats") {
     registerChatWaitMcpTools(server);
+    registerChatHistoryMcpTools(server);
   } else if (mode === "images") {
     // The small set handed to chat sessions: just image generation.
     registerImageMcpTools(server);

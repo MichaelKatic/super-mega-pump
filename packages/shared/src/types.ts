@@ -164,7 +164,21 @@ export type NormalizedEventType =
   | "usage"
   | "answer"
   | "status_changed"
-  | "error";
+  | "error"
+  /** The AI read another chat for context (see ChatReferencePayload). */
+  | "chat_reference";
+
+/** Payload of a `chat_reference` event: which chat the AI pulled context from. */
+export interface ChatReferencePayload {
+  sessionId: string;
+  title: string;
+  projectId: string;
+  projectName: string;
+  /** True when the referenced chat is in the same project as the chat that read it. */
+  sameProject: boolean;
+  /** chatgpt.com link when the referenced chat is a ChatGPT conversation. */
+  externalUrl?: string;
+}
 
 export interface QuestionOption {
   label: string;
@@ -319,6 +333,7 @@ export interface DaemonStatus {
   version: string;
   draining: boolean;
   activeSessions: number;
+  activeSessionIds?: string[];
   pausedSessions: number;
   autoResumeOnBoot: boolean;
 }
@@ -422,8 +437,22 @@ export interface ManagedProcess {
   outputFile?: string | null;
   /** A finished background command whose result has not been reviewed or dismissed yet. */
   notifyPending?: boolean;
+  /** Side chat created when the user continued this background command in a side chat. */
+  continuedSessionId?: string | null;
+  continuedSessionTitle?: string | null;
   startedAt: number;
   stoppedAt: number | null;
+}
+
+/** Metadata attached to the AI message posted in chat when a background process starts. */
+export interface BackgroundProcessMessageRef {
+  processId: string;
+  projectId: string;
+  sessionId: string;
+  sessionTitle: string;
+  commandLine: string;
+  outputFile?: string | null;
+  startedAt: number;
 }
 
 /** A web server for a project that SMP did not start (found from the OS process and port tables). */
@@ -477,7 +506,12 @@ export interface ModelFallbackGroup {
 export interface ModelRoutingInfo {
   modelId: string;
   /** What chose the model. */
-  source: "task_rule" | "user_choice" | "prompt_mention" | "fallback";
+  source:
+    | "task_rule"
+    | "user_choice"
+    | "prompt_mention"
+    | "fallback"
+    | "auto_escalation";
   ruleLabel: string;
   ruleDescription?: string;
   /** Set for `fallback`: the model that was wanted and why it was skipped. */

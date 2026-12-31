@@ -1,16 +1,47 @@
-import { create } from "zustand";
+import { createHmrStore } from "./hmrStore.js";
 import { useDockLayoutStore } from "../layout/useDockLayoutStore.js";
 import { loadUiCache, scheduleUiCacheSave } from "./uiCache.js";
+import { useBackgroundPanelStore } from "./useBackgroundPanelStore.js";
 import { useChatDraftsStore } from "./useChatDraftsStore.js";
 import { useChatImageDraftsStore } from "./useChatImageDraftsStore.js";
 import { useSidebarPrefsStore } from "./useSidebarPrefsStore.js";
 
 const pendingSessionCreations = new Map<string, Promise<Session | null>>();
 const pendingFolderCreations = new Map<string, Promise<ProjectFolder | null>>();
+/** Preserves local process -> side-chat links across daemon refreshes until daemon knows about them. */
+const continuedSessionByProcessId = new Map<string, { id: string; title: string }>();
+/** Keeps recently closed background processes so clicking their chat message can show them temporarily. */
+const archivedBackgroundProcesses = new Map<
+  string,
+  { process: ManagedProcess; logs: string }
+>();
+const MAX_ARCHIVED_BG_PROCESSES = 200;
+
+function archiveBackgroundProcess(proc: ManagedProcess, logs: string): void {
+  if (!proc.background) return;
+  archivedBackgroundProcesses.delete(proc.id);
+  archivedBackgroundProcesses.set(proc.id, { process: proc, logs });
+  if (archivedBackgroundProcesses.size > MAX_ARCHIVED_BG_PROCESSES) {
+    const oldestKey = archivedBackgroundProcesses.keys().next().value;
+    if (oldestKey) archivedBackgroundProcesses.delete(oldestKey);
+  }
+}
+
+function withContinuedSession(proc: ManagedProcess): ManagedProcess {
+  if (proc.continuedSessionId) return proc;
+  const local = continuedSessionByProcessId.get(proc.id);
+  if (!local) return proc;
+  return {
+    ...proc,
+    continuedSessionId: local.id,
+    continuedSessionTitle: local.title,
+  };
+}
 import type {
   AccountProfile,
   AiNotesChangeProposal,
   AudioTranscriptionResult,
+  BackgroundProcessMessageRef,
   ChatImageAttachment,
   CommandShortcut,
   CostEstimateSummary,
@@ -42,7 +73,7 @@ import type {
   TaskModelRule,
 } from "@pump/shared";
 import { mergeQueuedItems } from "@pump/shared";
-import { buildBackgroundTaskPrompt } from "../lib/backgroundTaskPrompt.js";
+import { buildBackgroundTaskPrompt } from "@pump/shared";
 
 export type WorkspaceTab =
   | {
@@ -177,6 +208,8 @@ interface PumpState {
       }
     | undefined
   >;
+  /** Last known model name for each session (kept even when live activity label clears during tool calls). */
+  lastModelBySession: Record<string, string>;
   changesSnapshot: ProjectChangesSnapshot | null;
   selectedDiff: GitDiffDetail | null;
   selectedDiffFile: string | null;
@@ -309,6 +342,7 @@ interface PumpState {
     action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send",
     itemId: string,
     text?: string,
+    images?: ChatImageAttachment[],
   ) => Promise<void>;
   setSessionPermissionMode: (
     sessionId: string,
@@ -403,12 +437,14 @@ interface PumpState {
   clearExitedProcesses: () => Promise<void>;
   /** Removes finished processes from the list (running ones are skipped). */
   removeProcesses: (processIds: string[]) => Promise<void>;
+  /** Opens the Background panel and focuses a process (temporarily restoring it if closed). */
+  focusBackgroundProcess: (ref: BackgroundProcessMessageRef) => void;
   registerPtyListener: (ptyId: string, cb: (chunk: string) => void) => () => void;
 }
 
 const initialUiCache = loadUiCache();
 
-export const usePumpStore = create<PumpState>((set, get) => ({
+export const usePumpStore = createHmrStore<PumpState>("pump", (set, get) => ({
   transport: null,
   connected: false,
   loadingProjects: !(initialUiCache && initialUiCache.projects.length > 0),
@@ -451,6 +487,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   loadingEventsBySession: {},
   loadingOlderBySession: {},
   activityBySession: {},
+  lastModelBySession: {},
   renamingFolderId: null,
   hasMoreBeforeBySession:
     initialUiCache?.activeSessionEvents &&
@@ -521,6 +558,17 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const unsubscribe = transport.subscribe((msg: DaemonBroadcast) => {
       if (msg.event === "daemon.status") {
         set({ daemonStatus: msg.data });
+      } else if (msg.event === "sessions.pruned") {
+        const removed = new Set(msg.data.sessionIds);
+        if (removed.size > 0) {
+          set((state) => ({
+            sessions: state.sessions.filter((s) => !removed.has(s.id)),
+            activeSessionId:
+              state.activeSessionId && removed.has(state.activeSessionId)
+                ? null
+                : state.activeSessionId,
+          }));
+        }
       } else if (msg.event === "session.updated") {
         const prevSession = get().sessions.find((s) => s.id === msg.data.id);
         set((state) => {
@@ -601,12 +649,16 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       } else if (msg.event === "session.activity") {
         set((state) => {
           const next = { ...state.activityBySession };
+          const incomingModel =
+            typeof msg.data.model === "string" && msg.data.model.trim()
+              ? msg.data.model.trim()
+              : null;
           if (!msg.data.label) {
             delete next[msg.data.sessionId];
           } else {
             next[msg.data.sessionId] = {
               label: msg.data.label,
-              model: msg.data.model ?? null,
+              model: incomingModel,
               candidates:
                 msg.data.candidates ??
                 state.activityBySession[msg.data.sessionId]?.candidates,
@@ -617,9 +669,31 @@ export const usePumpStore = create<PumpState>((set, get) => ({
                 Date.now(),
             };
           }
+          if (incomingModel && state.lastModelBySession[msg.data.sessionId] !== incomingModel) {
+            return {
+              activityBySession: next,
+              lastModelBySession: {
+                ...state.lastModelBySession,
+                [msg.data.sessionId]: incomingModel,
+              },
+            };
+          }
           return { activityBySession: next };
         });
       } else if (msg.event === "event.appended") {
+        const evModel =
+          typeof msg.data.payload?.model === "string" &&
+          msg.data.payload.model.trim()
+            ? msg.data.payload.model.trim()
+            : null;
+        if (evModel && get().lastModelBySession[msg.data.sessionId] !== evModel) {
+          set((state) => ({
+            lastModelBySession: {
+              ...state.lastModelBySession,
+              [msg.data.sessionId]: evModel,
+            },
+          }));
+        }
         // Work occurred in SMP: mark unread if the user is not currently viewing this session
         if (get().activeSessionId !== msg.data.sessionId) {
           useSidebarPrefsStore.getState().markSessionUnread(msg.data.sessionId);
@@ -630,11 +704,12 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       } else if (msg.event === "pty.data") {
         get().ptyListeners.get(msg.data.ptyId)?.(msg.data.chunk);
       } else if (msg.event === "process.updated") {
+        const updated = withContinuedSession(msg.data);
         set((state) => {
-          const exists = state.processes.some((p) => p.id === msg.data.id);
+          const exists = state.processes.some((p) => p.id === updated.id);
           const next = exists
-            ? state.processes.map((p) => (p.id === msg.data.id ? msg.data : p))
-            : [msg.data, ...state.processes];
+            ? state.processes.map((p) => (p.id === updated.id ? updated : p))
+            : [updated, ...state.processes];
           next.sort((a, b) => {
             if (a.status === "running" && b.status !== "running") return -1;
             if (a.status !== "running" && b.status === "running") return 1;
@@ -642,7 +717,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           });
           return {
             processes: next,
-            activeProcessId: state.activeProcessId ?? msg.data.id,
+            activeProcessId: state.activeProcessId ?? updated.id,
           };
         });
       } else if (msg.event === "process.log") {
@@ -696,16 +771,30 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           ? get().activeProjectId
           : (projects[0]?.id ?? null);
 
-      set({
-        daemonStatus,
-        projects,
-        folders,
-        accounts,
-        sessions,
-        activeProjectId,
-        processes,
-        sidebarHistoryLimit: limitRes.limit,
-        loadingProjects: false,
+      set((state) => {
+        const runningIds = new Set(
+          sessions.filter((s) => s.status === "running").map((s) => s.id),
+        );
+        let activityChanged = false;
+        const nextActivity = { ...state.activityBySession };
+        for (const sid of Object.keys(nextActivity)) {
+          if (!runningIds.has(sid)) {
+            delete nextActivity[sid];
+            activityChanged = true;
+          }
+        }
+        return {
+          daemonStatus,
+          projects,
+          folders,
+          accounts,
+          sessions,
+          activeProjectId,
+          processes: processes.map(withContinuedSession),
+          sidebarHistoryLimit: limitRes.limit,
+          loadingProjects: false,
+          ...(activityChanged ? { activityBySession: nextActivity } : {}),
+        };
       });
 
       // Immediately hydrate active session so the main workspace is interactive right away
@@ -762,18 +851,23 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   },
 
   async selectSession(sessionId, options) {
-    const t = get().transport;
-    if (!t) return;
     useSidebarPrefsStore.getState().markSessionRead(sessionId);
+    useBackgroundPanelStore.getState().clearTemporaryForSession(sessionId);
     const targetSession = get().sessions.find((s) => s.id === sessionId);
-    const projectId = targetSession?.projectId ?? get().activeProjectId ?? "";
+    const prevProjectId = get().activeProjectId;
+    const projectId = targetSession?.projectId ?? prevProjectId ?? "";
+    const projectChanged = Boolean(projectId && projectId !== prevProjectId);
     const tid = chatTabId(sessionId);
     const existing = get().eventsBySession[sessionId] ?? [];
     const isInitialLoad = existing.length === 0;
+    const t = get().transport;
 
     set((state) => ({
       activeSessionId: sessionId,
       ...(projectId ? { activeProjectId: projectId } : {}),
+      ...(projectChanged
+        ? { selectedDiff: null, selectedDiffFile: null, reviewResult: null }
+        : {}),
       openTabs: upsertWorkspaceTab(
         state.openTabs,
         {
@@ -786,7 +880,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         Boolean(options?.pin),
       ),
       activeTabId: tid,
-      ...(isInitialLoad
+      ...(isInitialLoad && t
         ? {
             loadingEventsBySession: {
               ...state.loadingEventsBySession,
@@ -795,6 +889,14 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           }
         : {}),
     }));
+
+    if (!t) return;
+
+    if (projectChanged) {
+      void get().refreshChanges();
+      void get().refreshRunnersAndProcesses();
+      void get().refreshProjectNotes(false);
+    }
 
     const lastSeq = existing.length > 0 ? existing[existing.length - 1]!.seq : 0;
     const activeProjectId = get().activeProjectId ?? undefined;
@@ -840,6 +942,23 @@ export const usePumpStore = create<PumpState>((set, get) => ({
           : prevHasMore !== undefined
             ? prevHasMore
             : merged.length > 0 && merged[0]!.seq > 1;
+        let latestModelFromEvents: string | null = null;
+        for (let i = merged.length - 1; i >= 0; i--) {
+          const m = merged[i]?.payload?.model;
+          if (typeof m === "string" && m.trim()) {
+            latestModelFromEvents = m.trim();
+            break;
+          }
+        }
+        const clearStaleActivity =
+          session.status !== "running" && Boolean(state.activityBySession[sessionId]);
+        const nextActivity = clearStaleActivity
+          ? (() => {
+              const copy = { ...state.activityBySession };
+              delete copy[sessionId];
+              return copy;
+            })()
+          : state.activityBySession;
         return {
           sessions: state.sessions.map((s) =>
             s.id === session.id ? session : s,
@@ -852,6 +971,15 @@ export const usePumpStore = create<PumpState>((set, get) => ({
             ...state.hasMoreBeforeBySession,
             [sessionId]: nextHasMore,
           },
+          ...(clearStaleActivity ? { activityBySession: nextActivity } : {}),
+          ...(latestModelFromEvents && !state.lastModelBySession[sessionId]
+            ? {
+                lastModelBySession: {
+                  ...state.lastModelBySession,
+                  [sessionId]: latestModelFromEvents,
+                },
+              }
+            : {}),
         };
       });
       // Never show only AI output: keep backloading until a user message is present.
@@ -1538,7 +1666,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     }
   },
 
-  async updateQueuedPrompt(sessionId, action, itemId, text) {
+  async updateQueuedPrompt(sessionId, action, itemId, text, images) {
     const t = get().transport;
     if (!t) return;
     const prevSession = get().sessions.find((s) => s.id === sessionId);
@@ -1570,11 +1698,26 @@ export const usePumpStore = create<PumpState>((set, get) => ({
             : action === "remove" || action === "send_now"
             ? existing.filter((i) => i.id !== itemId)
             : existing
-                .map((i) =>
-                  i.id === itemId && typeof text === "string"
-                    ? { ...i, text: text.trim() }
-                    : i,
-                )
+                .map((i) => {
+                  if (i.id !== itemId) return i;
+                  const nextText = typeof text === "string" ? text.trim() : i.text;
+                  if (images === undefined) {
+                    return { ...i, text: nextText };
+                  }
+                  const nextImages = images.map((img) => ({
+                    name: img.name,
+                    mimeType: img.mimeType,
+                    dataUrl:
+                      img.thumbnailDataUrl ||
+                      (img.base64 ? `data:${img.mimeType};base64,${img.base64}` : ""),
+                    ...(img.savedPath ? { savedPath: img.savedPath } : {}),
+                  }));
+                  return {
+                    ...i,
+                    text: nextText,
+                    images: nextImages.length > 0 ? nextImages : undefined,
+                  };
+                })
                 .filter((i) => i.text.length > 0 || (i.images && i.images.length > 0));
         return {
           ...s,
@@ -1630,6 +1773,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         action,
         itemId,
         text,
+        ...(images !== undefined ? { images } : {}),
       });
       set((state) => ({
         sessions: state.sessions.map((s) => (s.id === updated.id ? updated : s)),
@@ -2296,7 +2440,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     ]);
     // A slower reply for a project the user already left must not replace the current one.
     set({
-      processes,
+      processes: processes.map(withContinuedSession),
       runnersSnapshot: get().activeProjectId === projectId ? runnersSnapshot : get().runnersSnapshot,
     });
   },
@@ -2389,6 +2533,28 @@ export const usePumpStore = create<PumpState>((set, get) => ({
         `Background: ${preview}`,
       );
       if (!created) return;
+      continuedSessionByProcessId.set(processId, {
+        id: created.id,
+        title: created.title,
+      });
+      set((state) => ({
+        processes: state.processes.map((p) =>
+          p.id === processId
+            ? {
+                ...p,
+                continuedSessionId: created.id,
+                continuedSessionTitle: created.title,
+              }
+            : p,
+        ),
+      }));
+      void t
+        .call("processes.setContinuedSession", {
+          processId,
+          sessionId: created.id,
+          sessionTitle: created.title,
+        })
+        .catch(() => null);
     } else if (get().activeSessionId !== parentId) {
       await get().selectSession(parentId, { pin: true });
     }
@@ -2396,15 +2562,21 @@ export const usePumpStore = create<PumpState>((set, get) => ({
   },
 
   async removeProcesses(processIds) {
-    const ids = new Set(
-      get()
-        .processes.filter((p) => processIds.includes(p.id) && p.status !== "running")
-        .map((p) => p.id),
+    const toRemove = get().processes.filter(
+      (p) => processIds.includes(p.id) && p.status !== "running",
     );
+    const ids = new Set(toRemove.map((p) => p.id));
     if (ids.size === 0) return;
+    const logsMap = get().processLogs;
+    for (const proc of toRemove) {
+      archiveBackgroundProcess(proc, logsMap[proc.id] ?? "");
+    }
     set((state) => {
       const processLogs = { ...state.processLogs };
-      for (const id of ids) delete processLogs[id];
+      for (const id of ids) {
+        delete processLogs[id];
+        continuedSessionByProcessId.delete(id);
+      }
       return {
         processes: state.processes.filter((p) => !ids.has(p.id)),
         processLogs,
@@ -2417,6 +2589,48 @@ export const usePumpStore = create<PumpState>((set, get) => ({
     const t = get().transport;
     if (!t) return;
     await t.call("processes.remove", { processIds: [...ids] }).catch(() => null);
+  },
+
+  focusBackgroundProcess(ref) {
+    useDockLayoutStore.getState().openTool("background");
+    const existing = get().processes.find((p) => p.id === ref.processId);
+    if (existing) {
+      useBackgroundPanelStore.getState().focusProcess(existing.id, null);
+      void get().selectProcess(existing.id);
+      return;
+    }
+
+    const archived = archivedBackgroundProcesses.get(ref.processId);
+    const forSessionId = get().activeSessionId ?? ref.sessionId;
+    const parts = ref.commandLine.trim().split(/\s+/);
+    const tempProcess: ManagedProcess = archived?.process ?? {
+      id: ref.processId,
+      projectId: ref.projectId,
+      sessionId: ref.sessionId,
+      sessionTitle: ref.sessionTitle,
+      label: ref.commandLine.slice(0, 64),
+      command: parts[0] ?? ref.commandLine,
+      args: parts.slice(1),
+      commandLine: ref.commandLine,
+      cwd: "",
+      runnerKind: "custom",
+      category: "other",
+      origin: "chat_agent",
+      pid: null,
+      status: "exited",
+      exitCode: null,
+      urls: [],
+      ready: true,
+      background: true,
+      outputFile: ref.outputFile ?? null,
+      startedAt: ref.startedAt,
+      stoppedAt: ref.startedAt,
+    };
+    useBackgroundPanelStore.getState().focusProcess(tempProcess.id, {
+      process: tempProcess,
+      logs: archived?.logs,
+      forSessionId,
+    });
   },
 
   async clearExitedProcesses() {
@@ -3033,7 +3247,7 @@ export const usePumpStore = create<PumpState>((set, get) => ({
       activeTabId: state.activeTabId ?? state.splitPane?.activeTabId ?? null,
     }));
   },
-}));
+}), Boolean(import.meta.hot));
 
 // ── Batched journal event appends ──────────────────────────────────────────
 const pendingAppendedEvents = new Map<string, JournalEvent[]>();
@@ -3126,7 +3340,7 @@ function queueAppendedEvent(ev: JournalEvent): void {
 
 // Stale-while-revalidate UI persistence: automatically cache projects, folders,
 // sessions, accounts, providers, open tabs, and explorer directory trees (debounced).
-usePumpStore.subscribe((state, prev) => {
+const unsubscribeUiCache = usePumpStore.subscribe((state, prev) => {
   if (
     state.projects !== prev.projects ||
     state.folders !== prev.folders ||
@@ -3182,6 +3396,7 @@ usePumpStore.subscribe((state, prev) => {
 // Publish how much background work is running (AI turns + agent-started processes) on
 // `window` so the standalone dev build-error dialog (apps/desktop/src/devErrorToast.ts),
 // which can't import app code, can say "Working on a fix" instead of only the error.
+let unsubscribeBgWork: (() => void) | null = null;
 if (typeof window !== "undefined") {
   const w = window as unknown as { __smpBackgroundWork?: number };
   const publishBackgroundWork = (state: PumpState) => {
@@ -3195,5 +3410,30 @@ if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("smp:background-work", { detail: count }));
   };
   publishBackgroundWork(usePumpStore.getState());
-  usePumpStore.subscribe(publishBackgroundWork);
+  unsubscribeBgWork = usePumpStore.subscribe(publishBackgroundWork);
+}
+
+// A temporary (unpinned, preview) chat tab closes on its own once the user moves to
+// another tab. Tabs in the split pane are left alone since they stay visible there.
+const unsubscribeTempChatClose = usePumpStore.subscribe((state, prev) => {
+  const left = prev.activeTabId;
+  if (!left || !state.activeTabId || left === state.activeTabId) return;
+  const tab = state.openTabs.find((t) => t.id === left);
+  if (!tab || tab.kind !== "chat" || tab.pinned) return;
+  if (state.splitPane?.tabIds.includes(left)) return;
+  // Defer so the close runs after the current state update has finished.
+  queueMicrotask(() => {
+    const now = usePumpStore.getState();
+    const still = now.openTabs.find((t) => t.id === left);
+    if (!still || still.pinned || now.activeTabId === left) return;
+    now.closeTab(left);
+  });
+});
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    unsubscribeUiCache();
+    unsubscribeBgWork?.();
+    unsubscribeTempChatClose();
+  });
 }

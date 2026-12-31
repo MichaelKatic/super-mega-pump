@@ -18,6 +18,10 @@ import type {
 } from "@pump/shared";
 import type { PumpDatabase } from "./database.js";
 import {
+  INTERNAL_HELPER_PROMPT_PREFIXES,
+  isInternalHelperPrompt,
+} from "../collector/noiseFilter.js";
+import {
   accounts,
   aiNoteReferences,
   aiNoteRules,
@@ -659,28 +663,35 @@ export class PumpStore {
         .delete(sessionEvents)
         .where(eq(sessionEvents.sessionId, sessionId))
         .run();
+      this.database.sqlite
+        .prepare("DELETE FROM session_fts WHERE session_id = ?")
+        .run(sessionId);
       this.database.db
         .delete(toolPolicies)
         .where(eq(toolPolicies.scope, sessionId))
         .run();
+      this.database.sqlite
+        .prepare("DELETE FROM settings WHERE key = ?")
+        .run(`title_auto:${sessionId}`);
       this.database.db.delete(sessions).where(eq(sessions.id, sessionId)).run();
     });
     tx();
     return true;
   }
 
-  pruneNoiseSessions(): number {
+  pruneNoiseSessionIds(): string[] {
     const all = this.listSessions();
-    let removed = 0;
+    const toRemove = new Set<string>();
     for (const s of all) {
       if (s.source !== "external_cli") continue;
       const normalizedTitle = s.title.trim().toLowerCase().replace(/[.!?]+$/g, "");
       if (
         normalizedTitle === "reply ok" ||
         normalizedTitle === "ping" ||
-        normalizedTitle === "healthcheck"
+        normalizedTitle === "healthcheck" ||
+        isInternalHelperPrompt(s.title)
       ) {
-        if (this.deleteSession(s.id)) removed += 1;
+        toRemove.add(s.id);
         continue;
       }
       // Remove orphaned Antigravity subagent transcripts previously imported as standalone chats
@@ -691,12 +702,93 @@ export class PumpStore {
       ) {
         const events = this.getEvents(s.id);
         const hasUserMsg = events.some((e) => e.type === "user_message");
-        if (!hasUserMsg && this.deleteSession(s.id)) {
-          removed += 1;
+        if (!hasUserMsg) {
+          toRemove.add(s.id);
         }
       }
     }
-    return removed;
+
+    // Also catch imported internal-helper sessions whose title was later auto-renamed
+    // (e.g. SessionTitler renaming its own imported Claude sessions before this fix).
+    const likeClauses = INTERNAL_HELPER_PROMPT_PREFIXES.map(
+      () => "LOWER(e.payload_json) LIKE ?",
+    ).join(" OR ");
+    const likeParams = INTERNAL_HELPER_PROMPT_PREFIXES.map(
+      (p) => `%"text":"${p.toLowerCase()}%`,
+    );
+    const helperRows = this.database.sqlite
+      .prepare(
+        `SELECT s.id AS id, e.payload_json AS payloadJson
+         FROM sessions s
+         JOIN session_events e ON e.session_id = s.id
+         WHERE s.source = 'external_cli'
+           AND e.type = 'user_message'
+           AND e.seq = (
+             SELECT MIN(e2.seq) FROM session_events e2
+             WHERE e2.session_id = s.id AND e2.type = 'user_message'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM session_events e3
+             WHERE e3.session_id = s.id
+               AND e3.type = 'user_message'
+               AND e3.payload_json NOT LIKE '%"importedFrom"%'
+           )
+           AND (${likeClauses})`,
+      )
+      .all(...likeParams) as Array<{ id: string; payloadJson: string }>;
+
+    for (const row of helperRows) {
+      if (toRemove.has(row.id)) continue;
+      try {
+        const payload = JSON.parse(row.payloadJson) as {
+          text?: unknown;
+          importedFrom?: unknown;
+        };
+        if (
+          typeof payload.text === "string" &&
+          payload.importedFrom &&
+          isInternalHelperPrompt(payload.text)
+        ) {
+          toRemove.add(row.id);
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    }
+
+    if (toRemove.size === 0) return [];
+
+    const ids = Array.from(toRemove);
+    const delEvents = this.database.sqlite.prepare(
+      "DELETE FROM session_events WHERE session_id = ?",
+    );
+    const delFts = this.database.sqlite.prepare(
+      "DELETE FROM session_fts WHERE session_id = ?",
+    );
+    const delPolicies = this.database.sqlite.prepare(
+      "DELETE FROM tool_policies WHERE scope = ?",
+    );
+    const delTitleMarker = this.database.sqlite.prepare(
+      "DELETE FROM settings WHERE key = ?",
+    );
+    const delSession = this.database.sqlite.prepare(
+      "DELETE FROM sessions WHERE id = ?",
+    );
+    const tx = this.database.sqlite.transaction((batch: string[]) => {
+      for (const id of batch) {
+        delEvents.run(id);
+        delFts.run(id);
+        delPolicies.run(id);
+        delTitleMarker.run(`title_auto:${id}`);
+        delSession.run(id);
+      }
+    });
+    tx(ids);
+    return ids;
+  }
+
+  pruneNoiseSessions(): number {
+    return this.pruneNoiseSessionIds().length;
   }
 
   moveAndReorderSessions(

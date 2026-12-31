@@ -167,6 +167,22 @@ const LANGS: Record<string, LangDef> = {
       r("str", /'(?:''|[^'])*(?:'|$)/),
     ],
   },
+  lua: {
+    label: "Lua",
+    keywords: words(
+      "and break do else elseif end false for function goto if in local nil not or repeat return then true until while continue export type self",
+    ),
+    types: words("string table math os io coroutine debug utf8 task"),
+    rules: [
+      r("com", /--\[(=*)\[[\s\S]*?(?:\]\1\]|$)/),
+      r("com", /--[^\n]*/),
+      r("str", /\[(=*)\[[\s\S]*?(?:\]\1\]|$)/),
+      r("str", /"(?:\\[\s\S]|[^"\\\n])*(?:"|$)/),
+      r("str", /'(?:\\[\s\S]|[^'\\\n])*(?:'|$)/),
+      r("str", /`(?:\\[\s\S]|[^`\\])*(?:`|$)/),
+      r("attr", /@[A-Za-z_]\w*/),
+    ],
+  },
   csharp: {
     label: "C#",
     keywords: words(
@@ -200,6 +216,7 @@ const ALIASES: Record<string, string> = {
   rs: "rust",
   golang: "go",
   cs: "csharp",
+  luau: "lua",
   "c#": "csharp",
   htm: "html",
   xml: "html",
@@ -423,4 +440,23 @@ public class Session
         return _messages.Count;
     }
 }`,
+  lua: `-- Pump controller
+local Pump = {}
+Pump.__index = Pump
+
+--[[ Creates a pump
+     with a name ]]
+function Pump.new(name, rate)
+  local self = setmetatable({}, Pump)
+  self.name = name
+  self.rate = rate or 1.5
+  return self
+end
+
+function Pump:run(times)
+  for i = 1, times do
+    if i % 2 == 0 then print("tick " .. i) end
+  end
+end
+`,
 };

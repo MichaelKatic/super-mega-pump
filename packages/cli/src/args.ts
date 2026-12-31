@@ -45,6 +45,15 @@ export type SmpCommand =
       maxWaitSeconds?: number;
     }
   | {
+      kind: "chats";
+      action: "search" | "read";
+      sessionId: string | null;
+      /** Search query, or the chat id to read. */
+      arg: string;
+      scope: "project" | "all";
+      max?: number;
+    }
+  | {
       kind: "mcp";
       mode: "client" | "tools" | "images" | "browser" | "chats";
       transport: "stdio" | "http";
@@ -154,6 +163,24 @@ export function parseSmpArgs(argv: readonly string[]): SmpCommand {
       }
     }
     return { kind: "wait-chats", sessionId, scope, maxWaitSeconds };
+  }
+
+  if (first === "chats") {
+    const action = argv[1] === "read" ? "read" : "search";
+    let sessionId: string | null = process.env.SMP_SESSION_ID ?? null;
+    let scope: "project" | "all" = "project";
+    let max: number | undefined;
+    const rest: string[] = [];
+    for (let i = 2; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === "--session" && argv[i + 1]) sessionId = argv[++i]!;
+      else if (a === "--all") scope = "all";
+      else if ((a === "--max" || a === "--limit") && argv[i + 1]) {
+        const n = Number.parseInt(argv[++i]!, 10);
+        if (Number.isFinite(n)) max = n;
+      } else rest.push(a);
+    }
+    return { kind: "chats", action, sessionId, arg: rest.join(" ").trim(), scope, max };
   }
 
   if (first === "mcp") {

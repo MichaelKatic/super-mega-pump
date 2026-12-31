@@ -82,6 +82,12 @@ const BOOT_LOGO_FADE_MS = 460;
 
 const bootSplash = (): HTMLElement | null => document.getElementById("smp-boot-splash");
 
+// An intro that unmounts removes the boot splash, but only after a beat: React StrictMode
+// (and a fast remount after a dev reload) unmounts and immediately remounts the intro, and the
+// remounted intro still draws on top of that splash. Removing it synchronously left the logo
+// floating over the UI with no background.
+let pendingSplashRemoval = 0;
+
 const prefersReducedMotion = (): boolean =>
   typeof window !== "undefined" &&
   typeof window.matchMedia === "function" &&
@@ -93,6 +99,9 @@ export const StartupIntro: React.FC = () => {
   const hadBootSplashRef = useRef(
     typeof document !== "undefined" && Boolean(document.getElementById("smp-boot-splash")),
   );
+  // Whether the boot splash is still underneath to supply the background. Re-checked when
+  // the intro starts drawing, so a splash that is already gone never leaves it transparent.
+  const [splashUnder, setSplashUnder] = useState(hadBootSplashRef.current);
 
   const removeBootSplash = useCallback(() => {
     bootSplash()?.remove();
@@ -115,6 +124,7 @@ export const StartupIntro: React.FC = () => {
   // Wait for both logo images to decode + first paint before starting the timeline,
   // so cold startup never burns through the animation before pixels are visible.
   useEffect(() => {
+    window.clearTimeout(pendingSplashRemoval);
     let cancelled = false;
     let raf1 = 0;
     let raf2 = 0;
@@ -126,8 +136,12 @@ export const StartupIntro: React.FC = () => {
           if (!cancelled) {
             setPhase((prev) => (prev === "done" ? "done" : "shine"));
             setStarted(true);
-            if (hadBootSplashRef.current) hideBootLogo();
-            else removeBootSplash();
+            if (hadBootSplashRef.current && bootSplash()) {
+              hideBootLogo();
+            } else {
+              setSplashUnder(false);
+              removeBootSplash();
+            }
           }
         });
       });
@@ -165,7 +179,8 @@ export const StartupIntro: React.FC = () => {
       window.cancelAnimationFrame(raf1);
       window.cancelAnimationFrame(raf2);
       window.removeEventListener("keydown", onKeyDown);
-      removeBootSplash();
+      window.clearTimeout(pendingSplashRemoval);
+      pendingSplashRemoval = window.setTimeout(removeBootSplash, 100);
     };
   }, [removeBootSplash, hideBootLogo]);
 
@@ -228,17 +243,17 @@ export const StartupIntro: React.FC = () => {
         justifyContent: "center",
         overflow: "hidden",
         // With the boot splash underneath, it supplies the background and the glow.
-        backgroundColor: hadBootSplashRef.current ? "transparent" : "#090b10",
+        backgroundColor: splashUnder ? "transparent" : "#090b10",
         cursor: "pointer",
         userSelect: "none",
-        opacity: isExiting || (!isVisible && hadBootSplashRef.current) ? 0 : 1,
+        opacity: isExiting || (!isVisible && splashUnder) ? 0 : 1,
         pointerEvents: isExiting ? "none" : "auto",
         transition: isExiting ? "opacity 360ms ease-out" : "none",
       }}
     >
       {/* Organic, multi-node nodular glow that constantly drifts and morphs
           (only without the boot splash, whose own glow keeps running underneath) */}
-      {!hadBootSplashRef.current && (
+      {!splashUnder && (
       <div
         className="smp-nodule-field"
         style={{
@@ -260,7 +275,7 @@ export const StartupIntro: React.FC = () => {
       {/* Centered wordmark stage that glides so the lightning P lands at 50% center on collapse */}
       {isVisible && (
         <div
-          className={hadBootSplashRef.current ? undefined : "smp-intro-stage-in"}
+          className={splashUnder ? undefined : "smp-intro-stage-in"}
           style={{
             position: "relative",
             width: "min(82vw, 820px)",

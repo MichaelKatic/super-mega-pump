@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import type { Session } from "@pump/shared";
 import type { PumpStore } from "../db/repositories.js";
+import { isInternalHelperPrompt } from "../collector/noiseFilter.js";
 
 const KEY_AUTO_RENAME_IMPORTED = "chat.autoRenameImported";
 const KEY_MORPHING = "chat.morphingNames";
@@ -70,7 +71,7 @@ function generateWithClaude(transcript: string): Promise<string | null> {
     try {
       const child = spawn(
         "claude",
-        ["--print", "--output-format", "text", "--model", "haiku"],
+        ["--print", "--output-format", "text", "--model", "haiku", "--no-session-persistence"],
         { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] },
       );
       const timer = setTimeout(() => {
@@ -135,6 +136,7 @@ export class SessionTitler {
   onImported(session: Session): void {
     if (!this.getSettings().autoRenameImported) return;
     if (session.titleCustom || session.source === "pump") return;
+    if (isInternalHelperPrompt(session.title)) return;
     if (this.store.getSetting(markerKey(session.id)) !== null) return;
     this.enqueue(session.id);
   }
@@ -206,9 +208,11 @@ export class SessionTitler {
 
   private async titleOne(sessionId: string): Promise<void> {
     const session = this.store.getSession(sessionId);
-    if (!session || session.titleCustom) return;
+    if (!session || session.titleCustom || isInternalHelperPrompt(session.title)) return;
     const msgs = this.messages(sessionId);
     if (msgs.length === 0) return;
+    const firstUser = msgs.find((m) => m.role === "user")?.text ?? "";
+    if (isInternalHelperPrompt(firstUser)) return;
     const title = await this.generate(buildTitleTranscript(msgs));
     // Re-check: the user may have renamed it while the model was thinking
     const fresh = this.store.getSession(sessionId);

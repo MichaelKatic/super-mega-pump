@@ -34,26 +34,15 @@ import {
   type Session,
   type SessionStatus,
 } from "@pump/shared";
+import { historyLimitOptionsWith } from "../lib/sidebarLimits.js";
 import { usePumpStore } from "../store/usePumpStore.js";
 import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 import { useThemeStore } from "../store/useThemeStore.js";
 import { useWorkspaceSettingsStore } from "../store/useWorkspaceSettingsStore.js";
 import { OriginIcon } from "./OriginIcon.js";
+import { NewChatProjectPicker } from "./NewChatProjectPicker.js";
 import { ProjectLogoImage } from "./ProjectLogoImage.js";
 import { SmpBrandText } from "./SettingsModal.js";
-
-const HISTORY_LIMIT_OPTIONS = [1, 3, 5, 10, 25, 50, 100, 250] as const;
-
-export function historyLimitOptionsWith(current: number): number[] {
-  if (
-    !Number.isFinite(current) ||
-    current < 1 ||
-    (HISTORY_LIMIT_OPTIONS as readonly number[]).includes(current)
-  ) {
-    return [...HISTORY_LIMIT_OPTIONS];
-  }
-  return [...HISTORY_LIMIT_OPTIONS, Math.round(current)].sort((a, b) => a - b);
-}
 
 function StatusBadge({ status }: { status: SessionStatus }) {
   switch (status) {
@@ -377,6 +366,45 @@ export const Sidebar: React.FC = memo(() => {
     await createSession("claude", defaultClaude, null, CHATS_PROJECT_ID);
   };
 
+  // New chat from the project picker: CHATS_PROJECT_ID means no project folder.
+  const handlePickNewChatProject = (projectId: string) => {
+    if (projectId === CHATS_PROJECT_ID) void handleNewChat();
+    else void handleNewSession(null, projectId);
+  };
+
+  const renderNewChatPicker = (
+    trigger: (p: {
+      ref: React.Ref<HTMLButtonElement>;
+      onClick: () => void;
+      open: boolean;
+    }) => React.ReactNode,
+  ) => (
+    <NewChatProjectPicker
+      projects={projects}
+      sessions={sessions}
+      onPick={handlePickNewChatProject}
+      renderTrigger={trigger}
+    />
+  );
+
+  const newChatIconTrigger = (p: {
+    ref: React.Ref<HTMLButtonElement>;
+    onClick: () => void;
+    open: boolean;
+  }) => (
+    <button
+      ref={p.ref}
+      type="button"
+      onClick={p.onClick}
+      title="New chat: pick a project"
+      className={`rounded p-1 hover:bg-slate-800 hover:text-white ${
+        p.open ? "bg-slate-800 text-white" : "text-slate-400"
+      }`}
+    >
+      <MessageSquarePlus className="h-3.5 w-3.5" />
+    </button>
+  );
+
   const handleInstantNewFolder = (
     projectId: string,
     parentFolderId: string | null = null,
@@ -553,6 +581,48 @@ export const Sidebar: React.FC = memo(() => {
   // sidebar: expand its project section, group, folders and side-chat parent, raise the
   // "Show more" limit if it sits past the cut-off, then scroll its row into view.
   const chatsScrollRef = useRef<HTMLDivElement | null>(null);
+  // Chats tab: show at least enough rows to fill the visible height, then load more on scroll.
+  const [chatsFillCount, setChatsFillCount] = useState(0);
+  const chatsSentinelRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = chatsScrollRef.current;
+    if (!el || sidebarTab !== "chats") return;
+    const measure = () => {
+      const row = el.querySelector<HTMLElement>("[data-session-id]");
+      const rowH = Math.max(20, row?.offsetHeight ?? 28);
+      // One extra screen so the scrollbar appears and scrolling triggers loading.
+      setChatsFillCount(Math.ceil((el.clientHeight / rowH) * 2));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sidebarTab, chatSessions.length > 0]);
+  const chatsVisibleCount = Math.max(
+    sidebarHistoryLimit + chatsExtraLimit,
+    chatsFillCount,
+  );
+  useEffect(() => {
+    const root = chatsScrollRef.current;
+    const target = chatsSentinelRef.current;
+    if (!root || !target || sidebarTab !== "chats") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setChatsExtraLimit(
+            (n) => Math.max(n, chatsVisibleCount - sidebarHistoryLimit) + Math.max(sidebarHistoryLimit, 25),
+          );
+        }
+      },
+      { root, rootMargin: "0px 0px 300px 0px" },
+    );
+    io.observe(target);
+    return () => io.disconnect();
+  }, [sidebarTab, chatsVisibleCount, sidebarHistoryLimit, chatSessions.length]);
+  // A chat opened from far below the loaded part of its list. Instead of loading every
+  // chat in between, its row is shown on its own below the loaded rows until the user
+  // switches to another chat.
+  const [farRevealSessionId, setFarRevealSessionId] = useState<string | null>(null);
   const revealedSessionIdRef = useRef<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{ id: string; n: number } | null>(
     null,
@@ -560,6 +630,7 @@ export const Sidebar: React.FC = memo(() => {
   useEffect(() => {
     if (!activeSessionId) {
       revealedSessionIdRef.current = null;
+      setFarRevealSessionId(null);
       return;
     }
     if (revealedSessionIdRef.current === activeSessionId) return;
@@ -567,6 +638,7 @@ export const Sidebar: React.FC = memo(() => {
     // The session may not have reached the store yet (brand-new chat); retry when it does.
     if (!session) return;
     revealedSessionIdRef.current = activeSessionId;
+    let farReveal: string | null = null;
 
     const parent =
       session.parentSessionId && childSideChatIds.has(session.id)
@@ -580,9 +652,7 @@ export const Sidebar: React.FC = memo(() => {
 
     if (listed.projectId === CHATS_PROJECT_ID) {
       const idx = chatSessions.findIndex((s) => s.id === listed.id);
-      if (idx >= sidebarHistoryLimit + chatsExtraLimit) {
-        setChatsExtraLimit(idx + 1 - sidebarHistoryLimit);
-      }
+      if (idx >= chatsVisibleCount) farReveal = listed.id;
     } else {
       const projectId = listed.projectId;
       setExpandedProjects((prev) =>
@@ -619,13 +689,9 @@ export const Sidebar: React.FC = memo(() => {
       );
       const idx = siblings.findIndex((s) => s.id === listed.id);
       const extra = projectExtraLimits[projectId] ?? 0;
-      if (idx >= sidebarHistoryLimit + extra) {
-        setProjectExtraLimits((prev) => ({
-          ...prev,
-          [projectId]: idx + 1 - sidebarHistoryLimit,
-        }));
-      }
+      if (idx >= sidebarHistoryLimit + extra) farReveal = listed.id;
     }
+    setFarRevealSessionId(farReveal);
     setScrollRequest((prev) => ({ id: activeSessionId, n: (prev?.n ?? 0) + 1 }));
     // Only re-run for a new active chat, or when its session first arrives.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -713,19 +779,13 @@ export const Sidebar: React.FC = memo(() => {
         }}
         onClick={() => {
           if (isRenaming) return;
-          void (async () => {
-            markSessionRead(session.id);
-            await ensureProjectActive(session.projectId);
-            await selectSession(session.id, { pin: false });
-          })();
+          markSessionRead(session.id);
+          void selectSession(session.id, { pin: false });
         }}
         onDoubleClick={() => {
           if (isRenaming) return;
-          void (async () => {
-            markSessionRead(session.id);
-            await ensureProjectActive(session.projectId);
-            await selectSession(session.id, { pin: true });
-          })();
+          markSessionRead(session.id);
+          void selectSession(session.id, { pin: true });
         }}
         className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-md py-1.5 text-left transition ${
           indent ? "pl-[22px] pr-2" : "px-2"
@@ -778,6 +838,7 @@ export const Sidebar: React.FC = memo(() => {
               origin={session.originTool}
               working={session.status === "running"}
               unread={!active && Boolean(unreadSessionIds[session.id])}
+              starred={session.starred}
             />
             {isRenaming && (
               <input
@@ -827,9 +888,6 @@ export const Sidebar: React.FC = memo(() => {
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
             <StatusBadge status={session.status} />
-            {session.starred && (
-              <Star className="h-2.5 w-2.5 shrink-0 text-amber-400" fill="currentColor" />
-            )}
             {acc && <span className="truncate">{acc.label}</span>}
           </div>
         </div>
@@ -898,6 +956,35 @@ export const Sidebar: React.FC = memo(() => {
           )}
         </div>
       </div>
+    );
+  };
+
+  // The temporarily revealed far-down chat, if it belongs to `all` but was cut from
+  // `shown` by the list limit. Rendered after the loaded rows, below a "⋯" divider.
+  const renderFarRevealRow = (
+    shown: Session[],
+    all: Session[],
+    options?: { indent?: boolean },
+  ): React.ReactNode => {
+    if (!farRevealSessionId) return null;
+    if (shown.some((s) => s.id === farRevealSessionId)) return null;
+    const idx = all.findIndex((s) => s.id === farRevealSessionId);
+    if (idx < 0) return null;
+    const session = all[idx]!;
+    return (
+      <React.Fragment key={`far-${session.id}`}>
+        <div
+          className={`flex items-center gap-1.5 py-0.5 text-[10px] text-slate-500 ${
+            options?.indent ? "pl-[22px] pr-2" : "px-2"
+          }`}
+          title="This chat is further down the list. It is shown here until you switch to another chat."
+        >
+          <span className="h-px flex-1 border-t border-dashed border-slate-700" />
+          <span>{idx - shown.length} more above</span>
+          <span className="h-px flex-1 border-t border-dashed border-slate-700" />
+        </div>
+        {renderSessionRow(session, all, options)}
+      </React.Fragment>
     );
   };
 
@@ -1053,6 +1140,7 @@ export const Sidebar: React.FC = memo(() => {
               {folderSessions.map((s) =>
                 renderSessionRow(s, folderSessions, { indent: true }),
               )}
+              {renderFarRevealRow(folderSessions, allFolderSessions, { indent: true })}
             </div>
           )}
         </div>
@@ -1116,7 +1204,6 @@ export const Sidebar: React.FC = memo(() => {
               <button
                 key={`${hit.sessionId}-${i}`}
                 onClick={async () => {
-                  await selectProject(hit.projectId);
                   await selectSession(hit.sessionId);
                   setSearchQuery("");
                   setSearchResults([]);
@@ -1252,14 +1339,7 @@ export const Sidebar: React.FC = memo(() => {
           <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             Chats ({chatSessions.length})
           </span>
-          <button
-            type="button"
-            onClick={() => void handleNewChat()}
-            title="New chat (no project folder)"
-            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5" />
-          </button>
+          {renderNewChatPicker(newChatIconTrigger)}
         </div>
       ) : (
         <div className="flex items-center justify-between px-3 pt-2 pb-1">
@@ -1267,6 +1347,7 @@ export const Sidebar: React.FC = memo(() => {
             All Activity ({sessions.length})
           </span>
           <div className="flex items-center gap-1.5">
+            {renderNewChatPicker(newChatIconTrigger)}
             <select
               value={activityCategoryLimit}
               onChange={(e) =>
@@ -1489,14 +1570,6 @@ export const Sidebar: React.FC = memo(() => {
           ref={chatsScrollRef}
           className="flex-1 space-y-0.5 overflow-y-auto px-2 pt-1 pb-3"
         >
-          <button
-            type="button"
-            onClick={() => void handleNewChat()}
-            className="mb-1 flex w-full items-center gap-1.5 rounded-md border border-dashed border-slate-700 px-2 py-1.5 text-xs text-slate-300 transition hover:border-cyan-500/50 hover:bg-slate-800/50 hover:text-white"
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5" />
-            New chat
-          </button>
           {chatSessions.length === 0 ? (
             <div className="rounded-lg border border-dashed p-4 text-center">
               <MessageSquare className="mx-auto mb-2 h-6 w-6 text-slate-500" />
@@ -1508,17 +1581,20 @@ export const Sidebar: React.FC = memo(() => {
           ) : (
             <>
               {chatSessions
-                .slice(0, sidebarHistoryLimit + chatsExtraLimit)
+                .slice(0, chatsVisibleCount)
                 .map((s) => renderSessionRow(s, chatSessions))}
-              {chatSessions.length > sidebarHistoryLimit + chatsExtraLimit && (
-                <button
-                  type="button"
-                  onClick={() => setChatsExtraLimit((n) => n + sidebarHistoryLimit)}
-                  className="w-full rounded px-2 py-1 text-left text-[10px] text-slate-500 hover:bg-slate-800/40 hover:text-slate-300"
+              {renderFarRevealRow(
+                chatSessions.slice(0, chatsVisibleCount),
+                chatSessions,
+              )}
+              {chatSessions.length > chatsVisibleCount && (
+                <div
+                  ref={chatsSentinelRef}
+                  className="flex items-center gap-1.5 px-2 py-1 text-[10px] text-slate-500"
                 >
-                  Show more ({chatSessions.length - sidebarHistoryLimit - chatsExtraLimit}{" "}
-                  more)
-                </button>
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Loading more chats ({chatSessions.length - chatsVisibleCount} left)
+                </div>
               )}
             </>
           )}
@@ -1740,6 +1816,9 @@ export const Sidebar: React.FC = memo(() => {
                         {rootSessions.map((s) =>
                           renderSessionRow(s, rootSessions, { indent: true }),
                         )}
+                        {renderFarRevealRow(rootSessions, allRootSessions, {
+                          indent: true,
+                        })}
                         {allRootSessions.length > effectiveLimit ? (
                           <button
                             type="button"

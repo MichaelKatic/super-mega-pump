@@ -229,6 +229,14 @@ export type DaemonMethodMap = {
     params: { tools?: Partial<Record<ImportToolId, boolean>>; autoImportNew?: boolean };
     result: ImportSettingsSnapshot;
   };
+  "import.chatgptExport": {
+    params: { filePath: string };
+    result: { importedCount: number; updatedCount: number; skippedCount: number; totalParsed: number };
+  };
+  "collector.scanAll": {
+    params: Record<string, never>;
+    result: { importedCount: number; updatedCount: number };
+  };
   "collector.scanProject": {
     params: { projectId: string };
     result: { importedCount: number; updatedCount: number };
@@ -274,6 +282,7 @@ export type DaemonMethodMap = {
       action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send";
       itemId: string;
       text?: string;
+      images?: ChatImageAttachment[];
     };
     result: Session;
   };
@@ -324,6 +333,36 @@ export type DaemonMethodMap = {
   "sessions.abort": {
     params: { sessionId: string };
     result: Session;
+  };
+  /** Chat history lookup for agents (smp_search_chats MCP tool / `smp chats search`). */
+  "chats.search": {
+    params: { callerSessionId?: string; query: string; scope?: "project" | "all"; limit?: number };
+    result: Array<{
+      sessionId: string;
+      title: string;
+      projectId: string;
+      projectName: string;
+      snippet: string;
+      updatedAt: number;
+    }>;
+  };
+  /**
+   * Reads another chat's messages for an agent. When `callerSessionId` is given, a
+   * `chat_reference` event is added to the caller's timeline so the user sees which
+   * chat was used as context, with a link to it.
+   */
+  "chats.read": {
+    params: { callerSessionId?: string; sessionId: string; maxMessages?: number };
+    result: {
+      sessionId: string;
+      title: string;
+      projectId: string;
+      projectName: string;
+      updatedAt: number;
+      externalUrl?: string;
+      totalMessages: number;
+      messages: Array<{ role: "user" | "assistant"; text: string; at: number }>;
+    };
   };
   "sessions.search": {
     params: { query: string; projectId?: string };
@@ -480,6 +519,10 @@ export type DaemonMethodMap = {
   };
   "processes.dismissNotice": {
     params: { processId: string };
+    result: ManagedProcess | null;
+  };
+  "processes.setContinuedSession": {
+    params: { processId: string; sessionId: string; sessionTitle?: string | null };
     result: ManagedProcess | null;
   };
   "processes.remove": {
@@ -766,6 +809,7 @@ export interface RpcErrorEnvelope {
 export type DaemonBroadcast =
   | { event: "event.appended"; data: JournalEvent }
   | { event: "session.updated"; data: Session }
+  | { event: "sessions.pruned"; data: { sessionIds: string[] } }
   | {
       event: "session.activity";
       data: {

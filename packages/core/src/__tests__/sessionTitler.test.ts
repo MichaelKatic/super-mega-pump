@@ -117,4 +117,32 @@ describe("SessionTitler", () => {
     await wait();
     expect(store.getSession(s.id)!.title).toBe("Title 2");
   });
+
+  it("never queues or renames imported internal helper prompt sessions", async () => {
+    const { store } = setup();
+    const project = store.listProjects()[0]!;
+    let calls = 0;
+    const titler = new SessionTitler(store, () => {}, async () => {
+      calls++;
+      return "Should not run";
+    });
+    titler.setSettings({ autoRenameImported: true });
+
+    const helperSession = store.createSession({
+      projectId: project.id,
+      provider: "claude",
+      title: "Write a short, specific title (3 to 7 words) for the...",
+      cwd: project.rootPath,
+      source: "external_cli",
+      originTool: "claude_code",
+    });
+    store.appendEvent(helperSession.id, "user_message", {
+      text: "Write a short, specific title (3 to 7 words) for the conversation below.",
+      importedFrom: "claude_code",
+    });
+
+    titler.onImported(store.getSession(helperSession.id)!);
+    await wait();
+    expect(calls).toBe(0);
+  });
 });

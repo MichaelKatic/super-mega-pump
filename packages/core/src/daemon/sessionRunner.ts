@@ -96,6 +96,7 @@ async function restoreGitCheckpoint(
   return revertedCount;
 }
 import type {
+  BackgroundProcessMessageRef,
   ChatImageAttachment,
   JournalEvent,
   ModelRoutingInfo,
@@ -114,6 +115,7 @@ import { createCodexAdapter } from "../providers/codexAdapter.js";
 import { createOllamaAdapter } from "../providers/ollamaAdapter.js";
 import type { ProviderAdapter, ProviderTurnHandle } from "../providers/types.js";
 import type { ModelRoutingManager } from "../models/modelRouter.js";
+import { CodeAnalysisLoadTracker } from "../models/analysisEscalation.js";
 import {
   AiNotesManager,
   looksLikeProjectDirective,
@@ -131,11 +133,83 @@ interface ActiveRun {
   handle: ProviderTurnHandle;
   pausingForUpdate: boolean;
   userAborted: boolean;
+  escalating?: boolean;
+}
+
+function saveImagesToWorkspaceDir(
+  cwd: string,
+  rawImages?: ChatImageAttachment[],
+  existingByPath?: Map<string, QueuedPromptImage>,
+): QueuedPromptImage[] {
+  const out: QueuedPromptImage[] = [];
+  if (!rawImages || rawImages.length === 0) return out;
+  const attachDir = path.join(cwd, ".smp-attachments");
+  let dirCreated = false;
+  const ts = Date.now();
+  rawImages.forEach((img, idx) => {
+    if (!img.base64) {
+      if (img.savedPath) {
+        const existing = existingByPath?.get(img.savedPath);
+        out.push({
+          name: img.name || existing?.name || path.basename(img.savedPath),
+          mimeType: img.mimeType || existing?.mimeType || "image/png",
+          savedPath: img.savedPath,
+          dataUrl: img.thumbnailDataUrl || existing?.dataUrl || "",
+        });
+      }
+      return;
+    }
+    if (!dirCreated) {
+      fs.mkdirSync(attachDir, { recursive: true });
+      dirCreated = true;
+    }
+    const mime = img.mimeType || "image/png";
+    const ext =
+      mime.includes("jpeg") || mime.includes("jpg")
+        ? "jpg"
+        : mime.includes("webp")
+          ? "webp"
+          : mime.includes("gif")
+            ? "gif"
+            : "png";
+    const fileName = `paste-${ts}-${idx + 1}.${ext}`;
+    const savedPath = path.join(attachDir, fileName);
+    const buf = Buffer.from(img.base64, "base64");
+    fs.writeFileSync(savedPath, buf);
+    const thumb =
+      typeof img.thumbnailDataUrl === "string" &&
+      img.thumbnailDataUrl.startsWith("data:image/") &&
+      img.thumbnailDataUrl.length <= 512 * 1024
+        ? img.thumbnailDataUrl
+        : "";
+    out.push({
+      name: img.name || fileName,
+      mimeType: mime,
+      savedPath,
+      dataUrl:
+        thumb ||
+        (buf.length <= 2 * 1024 * 1024
+          ? `data:${mime};base64,${img.base64}`
+          : ""),
+    });
+  });
+  return out;
+}
+
+export interface SessionActivityEvent {
+  sessionId: string;
+  label: string | null;
+  model?: string | null;
+  startedAt?: number;
+  candidates?: ProviderId[];
+  routing?: ModelRoutingInfo;
 }
 
 export class SessionRunner {
   private readonly adapters = new Map<ProviderId, ProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly escalatingSessions = new Set<string>();
+  private readonly currentActivityBySession = new Map<string, SessionActivityEvent>();
   private readonly permissionModeBySession = new Map<
     string,
     "acceptEdits" | "auto" | "manual" | "plan" | "bypassPermissions"
@@ -156,14 +230,7 @@ export class SessionRunner {
     private readonly emitEvent: (event: JournalEvent) => void,
     private readonly emitSession: (session: Session) => void,
     private readonly emitNotesUpdated: (state: ProjectAiNotesState) => void,
-    private readonly emitActivity?: (activity: {
-      sessionId: string;
-      label: string | null;
-      model?: string | null;
-      startedAt?: number;
-      candidates?: ProviderId[];
-      routing?: ModelRoutingInfo;
-    }) => void,
+    private readonly emitActivity?: (activity: SessionActivityEvent) => void,
   ) {
     const claude = new ClaudeCodeAdapter();
     const codex = createCodexAdapter();
@@ -192,8 +259,55 @@ export class SessionRunner {
     return results;
   }
 
+  /** A turn is running for this chat (new prompts would be queued). */
+  isRunning(sessionId: string): boolean {
+    return this.activeRuns.has(sessionId) || this.escalatingSessions.has(sessionId);
+  }
+
+  private reportActivity(activity: SessionActivityEvent): void {
+    if (!activity.label) {
+      this.currentActivityBySession.delete(activity.sessionId);
+    } else {
+      const prev = this.currentActivityBySession.get(activity.sessionId);
+      this.currentActivityBySession.set(activity.sessionId, {
+        ...activity,
+        candidates: activity.candidates ?? prev?.candidates,
+        startedAt: activity.startedAt ?? prev?.startedAt ?? Date.now(),
+      });
+    }
+    this.emitActivity?.(activity);
+  }
+
+  /** Snapshot of live activity banners for all currently active sessions (replayed to newly connected clients). */
+  getActiveActivities(): SessionActivityEvent[] {
+    return Array.from(this.currentActivityBySession.values());
+  }
+
+  /**
+   * Reconciles any session whose persisted status is still "running" even though
+   * no turn is actually active in this daemon (e.g. after a synchronous start failure
+   * or unexpected state drift).
+   */
+  reconcileOrphanedRunningSessions(projectId?: string): Session[] {
+    const reconciled: Session[] = [];
+    for (const s of this.store.listSessions(projectId)) {
+      if (s.status !== "running" || this.isRunning(s.id)) continue;
+      this.reportActivity({ sessionId: s.id, label: null });
+      const updated = this.store.updateSession(s.id, { status: "idle" });
+      this.emitSession(updated);
+      reconciled.push(updated);
+    }
+    return reconciled;
+  }
+
   getActiveCount(): number {
     return this.activeRuns.size;
+  }
+
+  getActiveSessionIds(): string[] {
+    const ids = new Set<string>(this.activeRuns.keys());
+    for (const id of this.escalatingSessions) ids.add(id);
+    return Array.from(ids);
   }
 
   getPausedCount(): number {
@@ -230,7 +344,14 @@ export class SessionRunner {
     modelOverrideId?: string,
     images?: ChatImageAttachment[],
     preSavedImages?: QueuedPromptImage[],
-    options?: { skipUserEvent?: boolean },
+    options?: {
+      skipUserEvent?: boolean;
+      escalatedFrom?: {
+        modelId: string;
+        displayName: string;
+        reason: string;
+      };
+    },
   ): Promise<Session> {
     if (this.draining) {
       throw new Error("Daemon is draining for update. Resume after restart.");
@@ -243,46 +364,7 @@ export class SessionRunner {
 
     const saveImagesToWorkspace = (
       rawImages?: ChatImageAttachment[],
-    ): QueuedPromptImage[] => {
-      const out: QueuedPromptImage[] = [];
-      if (!rawImages || rawImages.length === 0) return out;
-      const attachDir = path.join(session.cwd, ".smp-attachments");
-      fs.mkdirSync(attachDir, { recursive: true });
-      const ts = Date.now();
-      rawImages.forEach((img, idx) => {
-        if (!img.base64) return;
-        const mime = img.mimeType || "image/png";
-        const ext =
-          mime.includes("jpeg") || mime.includes("jpg")
-            ? "jpg"
-            : mime.includes("webp")
-              ? "webp"
-              : mime.includes("gif")
-                ? "gif"
-                : "png";
-        const fileName = `paste-${ts}-${idx + 1}.${ext}`;
-        const savedPath = path.join(attachDir, fileName);
-        const buf = Buffer.from(img.base64, "base64");
-        fs.writeFileSync(savedPath, buf);
-        const thumb =
-          typeof img.thumbnailDataUrl === "string" &&
-          img.thumbnailDataUrl.startsWith("data:image/") &&
-          img.thumbnailDataUrl.length <= 512 * 1024
-            ? img.thumbnailDataUrl
-            : "";
-        out.push({
-          name: img.name || fileName,
-          mimeType: mime,
-          savedPath,
-          dataUrl:
-            thumb ||
-            (buf.length <= 2 * 1024 * 1024
-              ? `data:${mime};base64,${img.base64}`
-              : ""),
-        });
-      });
-      return out;
-    };
+    ): QueuedPromptImage[] => saveImagesToWorkspaceDir(session.cwd, rawImages);
 
     const effectivePermissionMode =
       permissionMode ?? this.resolveSavedPermissionMode(sessionId);
@@ -346,9 +428,12 @@ export class SessionRunner {
 
     // "Work on this with gemini neon" selects that model for this turn instead of
     // leaving the current model to shell out to another CLI itself.
-    let routingSource: ModelRoutingInfo["source"] =
-      modelOverrideId && modelOverrideId !== "auto" ? "user_choice" : "task_rule";
-    if (!modelOverrideId || modelOverrideId === "auto") {
+    let routingSource: ModelRoutingInfo["source"] = options?.escalatedFrom
+      ? "auto_escalation"
+      : modelOverrideId && modelOverrideId !== "auto"
+        ? "user_choice"
+        : "task_rule";
+    if (!options?.escalatedFrom && (!modelOverrideId || modelOverrideId === "auto")) {
       const mentioned = this.modelRouter.detectModelInPrompt(prompt);
       if (mentioned) {
         modelOverrideId = mentioned.id;
@@ -368,7 +453,7 @@ export class SessionRunner {
       : undefined;
     const needsSelection = isAutoModel && !storedEntry;
     if (needsSelection) {
-      this.emitActivity?.({
+      this.reportActivity({
         sessionId,
         label: "Selecting the best tool for the job",
         startedAt: turnStartedAt,
@@ -391,7 +476,7 @@ export class SessionRunner {
       Boolean(cliStatuses.find((c) => c.provider === p)?.installed);
 
     if (needsSelection) {
-      this.emitActivity?.({
+      this.reportActivity({
         sessionId,
         label: "Selecting the best tool for the job",
         startedAt: turnStartedAt,
@@ -439,33 +524,55 @@ export class SessionRunner {
       adapter = this.adapters.get(effectiveProvider);
     }
     if (!adapter) {
-      this.emitActivity?.({ sessionId, label: null });
+      this.reportActivity({ sessionId, label: null });
       throw new Error(`Unsupported provider: ${session.provider}`);
     }
     if (overrideEntry && !isProviderInstalled(effectiveProvider)) {
-      this.emitActivity?.({ sessionId, label: null });
+      this.reportActivity({ sessionId, label: null });
       throw new Error(
         `${adapter.displayName} CLI is not installed on this machine. Switch to Auto or pick an installed model.`,
       );
     }
 
+    const effectiveModelEntry =
+      overrideEntry && overrideEntry.provider === effectiveProvider
+        ? overrideEntry
+        : routingModel && routingModel.provider === effectiveProvider
+          ? routingModel
+          : this.modelRouter.getDefaultModelForProvider(effectiveProvider);
     const startingModelName =
-      overrideEntry?.displayName ?? routingModel?.displayName ?? effectiveProvider;
+      effectiveModelEntry?.displayName ??
+      overrideEntry?.displayName ??
+      routingModel?.displayName ??
+      effectiveProvider;
     const taskRule = this.modelRouter
       .listTasks()
       .find((t) => t.id === "task:pump_routing");
     const routingInfo: ModelRoutingInfo = {
-      modelId: (overrideEntry ?? routingModel)?.id ?? `${effectiveProvider}:default`,
+      modelId:
+        (effectiveModelEntry ?? overrideEntry ?? routingModel)?.id ??
+        `${effectiveProvider}:default`,
       source: routingSource,
       ruleLabel:
-        routingSource === "user_choice"
-          ? "You picked this model"
-          : routingSource === "prompt_mention"
-            ? "Your message asked for this model"
-            : (taskRule?.label ?? "SMP Model Selection"),
-      ...(routingSource === "task_rule" || routingSource === "fallback"
-        ? { ruleDescription: taskRule?.description }
-        : {}),
+        routingSource === "auto_escalation"
+          ? "Heavy code analysis escalation"
+          : routingSource === "user_choice"
+            ? "You picked this model"
+            : routingSource === "prompt_mention"
+              ? "Your message asked for this model"
+              : (taskRule?.label ?? "SMP Model Selection"),
+      ...(routingSource === "auto_escalation" && options?.escalatedFrom
+        ? {
+            ruleDescription: options.escalatedFrom.reason,
+            fallbackFrom: {
+              modelId: options.escalatedFrom.modelId,
+              displayName: options.escalatedFrom.displayName,
+              reason: options.escalatedFrom.reason,
+            },
+          }
+        : routingSource === "task_rule" || routingSource === "fallback"
+          ? { ruleDescription: taskRule?.description }
+          : {}),
       ...(fallbackInfo
         ? {
             fallbackFrom: {
@@ -480,8 +587,8 @@ export class SessionRunner {
     if (needsSelection && routingModel0) {
       this.store.setSetting(`session_model:${sessionId}`, routingModel0.id);
     }
-    this.emitActivity?.(
-      needsSelection || !isAutoModel
+    this.reportActivity(
+      needsSelection || !isAutoModel || Boolean(options?.escalatedFrom)
         ? {
             sessionId,
             label: `Equipping ${startingModelName}`,
@@ -505,11 +612,9 @@ export class SessionRunner {
     const modelForTurn =
       routingModel && routingModel.provider === effectiveProvider
         ? routingModel.modelName
-        : undefined;
+        : effectiveModelEntry?.modelName;
     const turnModelDisplay =
-      routingModel && routingModel.provider === effectiveProvider
-        ? routingModel.displayName
-        : modelForTurn;
+      effectiveModelEntry?.displayName ?? modelForTurn;
 
     const isCrossToolImported =
       session.originTool !== "pump" && session.originTool !== "claude_code";
@@ -591,8 +696,85 @@ export class SessionRunner {
       pausingForUpdate: false,
       userAborted: false,
     };
+    let resolvedTurnModel = turnModelDisplay;
+    const analysisTracker = new CodeAnalysisLoadTracker();
+    let escalationCheckedAndTriggered = false;
+    const canAutoEscalate =
+      isAutoModel &&
+      !options?.escalatedFrom &&
+      (effectiveModelEntry?.tier ?? routingModel?.tier) !== "frontier";
 
-    const handle = adapter.startTurn({
+    const maybeAutoEscalateForHeavyAnalysis = (): boolean => {
+      if (!canAutoEscalate || escalationCheckedAndTriggered || runState.userAborted) {
+        return false;
+      }
+      const check = analysisTracker.check();
+      if (!check.escalate) return false;
+      const activeModelId = effectiveModelEntry?.id ?? routingModel?.id;
+      const upgraded = this.modelRouter.selectPowerfulModel(
+        activeModelId,
+        isProviderInstalled,
+      );
+      if (!upgraded || upgraded.id === activeModelId) return false;
+
+      escalationCheckedAndTriggered = true;
+      // Persist the stronger model for subsequent Auto turns in this chat.
+      this.store.setSetting(`session_model:${sessionId}`, upgraded.id);
+
+      // Only interrupt and hand off mid-turn when the worker has only been reading/analyzing
+      // so far (never interrupt mid-edit to avoid partial file modifications).
+      if (analysisTracker.hasMutatedFiles) {
+        return false;
+      }
+
+      runState.escalating = true;
+      this.escalatingSessions.add(sessionId);
+      if (this.activeRuns.get(sessionId) === runState) {
+        this.activeRuns.delete(sessionId);
+      }
+      runState.handle?.abort();
+
+      const inspected = analysisTracker.getAnalyzedFiles();
+      const handoffPrompt =
+        inspected.length > 0
+          ? `${prompt}\n\n[Automatically switched to ${upgraded.displayName} because this task requires analyzing many files. Files already inspected so far:\n${inspected.map((f) => `- ${f}`).join("\n")}\nContinue the deep analysis and complete the user's request.]`
+          : prompt;
+      const liveMode =
+        this.permissionModeBySession.get(sessionId) ?? effectivePermissionMode;
+
+      void this.sendPrompt(
+        sessionId,
+        handoffPrompt,
+        liveMode,
+        upgraded.id,
+        undefined,
+        savedImages,
+        {
+          skipUserEvent: true,
+          escalatedFrom: {
+            modelId: routingModel?.id ?? `${effectiveProvider}:default`,
+            displayName: startingModelName,
+            reason: check.reason,
+          },
+        },
+      )
+        .catch(() => {
+          this.reportActivity({ sessionId, label: null });
+          const latest = this.store.getSession(sessionId);
+          if (latest && latest.status === "running") {
+            const errored = this.store.updateSession(sessionId, { status: "error" });
+            this.emitSession(errored);
+          }
+        })
+        .finally(() => {
+          this.escalatingSessions.delete(sessionId);
+        });
+      return true;
+    };
+
+    let handle: ProviderTurnHandle;
+    try {
+      handle = adapter.startTurn({
       cwd: runningSession.cwd,
       prompt: effectivePrompt,
       externalSessionId: resumeId,
@@ -616,14 +798,32 @@ export class SessionRunner {
           }
         },
         onEvent: (type, payload) => {
-          if (runState.userAborted) return;
+          if (runState.userAborted || runState.escalating) return;
+          if (
+            type === "session_started" &&
+            typeof payload.model === "string" &&
+            payload.model
+          ) {
+            resolvedTurnModel =
+              this.modelRouter.getModelById(payload.model)?.displayName ??
+              payload.model;
+          }
           const enrichedPayload =
-            type === "assistant_message" || type === "text_delta"
+            type === "assistant_message" ||
+            type === "text_delta" ||
+            type === "tool_call" ||
+            type === "session_started"
               ? {
                   ...payload,
                   provider: payload.provider ?? effectiveProvider,
-                  ...(payload.model || turnModelDisplay
-                    ? { model: payload.model ?? turnModelDisplay }
+                  ...(payload.model || resolvedTurnModel
+                    ? {
+                        model:
+                          typeof payload.model === "string" && payload.model
+                            ? (this.modelRouter.getModelById(payload.model)
+                                ?.displayName ?? payload.model)
+                            : resolvedTurnModel,
+                      }
                     : {}),
                 }
               : payload;
@@ -657,25 +857,26 @@ export class SessionRunner {
           if (type === "session_started") {
             const initModel =
               typeof payload.model === "string" && payload.model
-                ? payload.model
-                : turnModelDisplay;
-            this.emitActivity?.({
+                ? (this.modelRouter.getModelById(payload.model)?.displayName ??
+                  payload.model)
+                : resolvedTurnModel;
+            this.reportActivity({
               sessionId,
               label: initModel ? `Thinking · ${initModel}` : "Thinking...",
               model: initModel ?? null,
               startedAt: turnStartedAt,
             });
           } else if (type === "thinking_delta") {
-            this.emitActivity?.({
+            this.reportActivity({
               sessionId,
-              label: turnModelDisplay
-                ? `Thinking · ${turnModelDisplay}`
+              label: resolvedTurnModel
+                ? `Thinking · ${resolvedTurnModel}`
                 : "Thinking...",
-              model: turnModelDisplay ?? null,
+              model: resolvedTurnModel ?? null,
               startedAt: turnStartedAt,
             });
           } else if (type === "question_prompt" || type === "approval_request") {
-            this.emitActivity?.({ sessionId, label: null });
+            this.reportActivity({ sessionId, label: null });
             const waiting = this.store.updateSession(sessionId, {
               status: "waiting_input",
             });
@@ -691,8 +892,14 @@ export class SessionRunner {
               this.emitSession(patched);
             }
           } else if (type === "tool_call") {
-            this.emitActivity?.({ sessionId, label: null });
+            this.reportActivity({
+              sessionId,
+              label: null,
+              model: resolvedTurnModel ?? null,
+            });
             const toolName = String(payload.toolName ?? "");
+            const toolId =
+              typeof payload.toolId === "string" ? payload.toolId : undefined;
             const input =
               payload.input && typeof payload.input === "object"
                 ? (payload.input as Record<string, unknown>)
@@ -703,7 +910,7 @@ export class SessionRunner {
               typeof input.command === "string"
             ) {
               this.processes.recordChatToolStart({
-                toolId: String(payload.toolId ?? ""),
+                toolId: toolId ?? "",
                 projectId: runningSession.projectId,
                 sessionId,
                 sessionTitle: nextTitle,
@@ -712,35 +919,65 @@ export class SessionRunner {
                 background: input.run_in_background === true,
               });
             }
+            analysisTracker.recordToolCall(toolName, input, toolId);
+            maybeAutoEscalateForHeavyAnalysis();
           } else if (type === "tool_result") {
-            this.emitActivity?.({
+            const toolId =
+              typeof payload.toolId === "string" ? payload.toolId : undefined;
+            const content = String(payload.content ?? "");
+            analysisTracker.recordToolResult(toolId, content);
+            if (maybeAutoEscalateForHeavyAnalysis()) {
+              return;
+            }
+            this.reportActivity({
               sessionId,
-              label: turnModelDisplay
-                ? `Thinking · ${turnModelDisplay}`
+              label: resolvedTurnModel
+                ? `Thinking · ${resolvedTurnModel}`
                 : "Thinking...",
-              model: turnModelDisplay ?? null,
+              model: resolvedTurnModel ?? null,
               startedAt: turnStartedAt,
             });
-            this.processes.recordChatToolFinish({
-              toolId: String(payload.toolId ?? ""),
+            const bgProc = this.processes.recordChatToolFinish({
+              toolId: toolId ?? "",
               isError: Boolean(payload.isError),
-              output: String(payload.content ?? ""),
+              output: content,
             });
+            if (bgProc) {
+              const bgRef: BackgroundProcessMessageRef = {
+                processId: bgProc.id,
+                projectId: bgProc.projectId,
+                sessionId: bgProc.sessionId ?? sessionId,
+                sessionTitle: bgProc.sessionTitle ?? nextTitle,
+                commandLine: bgProc.commandLine,
+                outputFile: bgProc.outputFile ?? null,
+                startedAt: bgProc.startedAt,
+              };
+              const bgEv = this.store.appendEvent(sessionId, "assistant_message", {
+                text: `Started background process: \`${bgProc.commandLine}\``,
+                provider: effectiveProvider,
+                ...(resolvedTurnModel ? { model: resolvedTurnModel } : {}),
+                backgroundProcess: bgRef,
+              });
+              this.emitEvent(bgEv);
+            }
           } else if (type === "session_completed") {
-            this.emitActivity?.({ sessionId, label: null });
+            this.reportActivity({ sessionId, label: null });
             const costUsd =
               typeof payload.totalCostUsd === "number" ? payload.totalCostUsd : 0;
             this.store.recordUsage({
               sessionId,
               taskId: "task:pump_routing",
-              provider: runningSession.provider,
-              modelId: routingModel?.id ?? `${runningSession.provider}:default`,
+              provider: effectiveProvider,
+              modelId: routingModel?.id ?? `${effectiveProvider}:default`,
               tokensUsed: 0,
               costUsd,
             });
           }
         },
         onExit: (code, interrupted) => {
+          if (runState.escalating) {
+            return;
+          }
           // If this run was superseded by a newer run (e.g. "Send Now" or rewind + resend),
           // ignore its late exit so it doesn't clobber the new run's state or status.
           const currentActive = this.activeRuns.get(sessionId);
@@ -753,10 +990,10 @@ export class SessionRunner {
           this.pendingApprovalsBySession.delete(sessionId);
           this.processes.finishAllForSession(sessionId);
           if (runState.userAborted) {
-            this.emitActivity?.({ sessionId, label: null });
+            this.reportActivity({ sessionId, label: null });
             return;
           }
-          this.emitActivity?.({ sessionId, label: null });
+          this.reportActivity({ sessionId, label: null });
           const latest = this.store.getSession(sessionId);
           if (!latest) return;
 
@@ -804,6 +1041,15 @@ export class SessionRunner {
         },
       },
     });
+    } catch (err) {
+      this.reportActivity({ sessionId, label: null });
+      const latest = this.store.getSession(sessionId);
+      if (latest && latest.status === "running") {
+        const errored = this.store.updateSession(sessionId, { status: "error" });
+        this.emitSession(errored);
+      }
+      throw err;
+    }
 
     runState.handle = handle;
     this.activeRuns.set(sessionId, runState);
@@ -816,6 +1062,7 @@ export class SessionRunner {
     action: "edit" | "remove" | "send_now" | "merge_all" | "merge_and_send",
     itemId: string,
     text?: string,
+    images?: ChatImageAttachment[],
   ): Promise<Session> {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
@@ -872,11 +1119,27 @@ export class SessionRunner {
       action === "remove"
         ? existing.filter((i) => i.id !== itemId)
         : existing
-            .map((i) =>
-              i.id === itemId && typeof text === "string"
-                ? { ...i, text: text.trim() }
-                : i,
-            )
+            .map((i) => {
+              if (i.id !== itemId) return i;
+              const nextText = typeof text === "string" ? text.trim() : i.text;
+              if (images === undefined) {
+                return { ...i, text: nextText };
+              }
+              const existingByPath = new Map<string, QueuedPromptImage>();
+              for (const prevImg of i.images ?? []) {
+                if (prevImg.savedPath) existingByPath.set(prevImg.savedPath, prevImg);
+              }
+              const savedImages = saveImagesToWorkspaceDir(
+                session.cwd,
+                images,
+                existingByPath,
+              );
+              return {
+                ...i,
+                text: nextText,
+                images: savedImages.length > 0 ? savedImages : undefined,
+              };
+            })
             .filter((i) => i.text.length > 0 || (i.images && i.images.length > 0));
     const updated = this.store.updateSession(sessionId, {
       queuedPrompts: nextQueue,
@@ -1068,7 +1331,8 @@ export class SessionRunner {
       this.pendingApprovalsBySession.delete(sessionId);
       active.handle.abort();
     }
-    this.emitActivity?.({ sessionId, label: null });
+    this.escalatingSessions.delete(sessionId);
+    this.reportActivity({ sessionId, label: null });
     const updated = this.store.updateSession(sessionId, { status: "idle" });
     this.emitSession(updated);
     return updated;

@@ -3,13 +3,16 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import {
+  buildBackgroundTaskPrompt,
   CHATS_PROJECT_ID,
   SMP_VERSION,
+  type ChatReferencePayload,
   type DaemonBroadcast,
   type DaemonMethod,
   type DaemonMethodMap,
   type DaemonStatus,
   type ImageGenSettings,
+  type ManagedProcess,
   type RpcErrorEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
@@ -194,9 +197,74 @@ export async function startPumpDaemon(options?: {
   };
 
   const processManager = new ProcessManager(
-    (proc) => broadcast({ event: "process.updated", data: proc }),
+    (proc) => {
+      broadcast({ event: "process.updated", data: proc });
+      maybeAutoContinue(proc);
+    },
     (data) => broadcast({ event: "process.log", data }),
   );
+
+  // When a chat's background command finishes and the user has not sent that chat a new
+  // message since the command started, hand the result straight back to the AI so the
+  // chat continues on its own. Otherwise the "Background tasks finished" notice stays up.
+  const lastUserPromptAt = new Map<string, number>();
+  const autoContinued = new Set<string>();
+  /** Finished background commands waiting for their chat's current turn to end. */
+  const deferredAutoContinue = new Map<string, Set<string>>();
+
+  function maybeAutoContinue(proc: ManagedProcess): void {
+    const sessionId = proc.sessionId;
+    if (
+      !proc.background ||
+      !proc.notifyPending ||
+      proc.status === "running" ||
+      !sessionId ||
+      autoContinued.has(proc.id)
+    ) {
+      return;
+    }
+    if ((lastUserPromptAt.get(sessionId) ?? 0) > proc.startedAt) return;
+    const session = store.getSession(sessionId);
+    if (!session || session.status === "paused_for_update") return;
+    if (runner.isRunning(sessionId) || session.status === "waiting_input") {
+      // Continue once the current turn ends (it may still pick the result up itself).
+      let set = deferredAutoContinue.get(sessionId);
+      if (!set) deferredAutoContinue.set(sessionId, (set = new Set()));
+      set.add(proc.id);
+      return;
+    }
+    autoContinued.add(proc.id);
+    let output = "";
+    try {
+      output = processManager.getLogs(proc.id).logs;
+    } catch {
+      // Entry was removed; send what we know.
+    }
+    const prompt = buildBackgroundTaskPrompt(proc, output);
+    processManager.dismissNotice(proc.id);
+    void runner.sendPrompt(sessionId, prompt).catch((err) => {
+      // Could not continue (e.g. daemon draining): bring the manual notice back.
+      // It stays in `autoContinued`, so this does not retry in a loop.
+      processManager.restoreNotice(proc.id);
+      console.error("[smp] auto-continue after background task failed:", err);
+    });
+  }
+
+  function flushDeferredAutoContinue(session: Session): void {
+    const ids = deferredAutoContinue.get(session.id);
+    if (!ids || session.status === "running" || session.status === "waiting_input") return;
+    if (runner.isRunning(session.id)) return;
+    deferredAutoContinue.delete(session.id);
+    // Several commands finishing together go back as one message each, in order;
+    // later ones queue behind the first turn.
+    for (const id of ids) {
+      try {
+        maybeAutoContinue(processManager.getLogs(id).process);
+      } catch {
+        // Process entry was removed meanwhile.
+      }
+    }
+  }
 
   // Chats currently inside smp_wait_for_chats (id -> expiry). They don't count as busy
   // for other waiting chats, so two chats told to wait for "all others" can't deadlock.
@@ -210,7 +278,10 @@ export async function startPumpDaemon(options?: {
     modelRouter,
     aiNotes,
     (ev) => broadcast({ event: "event.appended", data: ev }),
-    (session) => broadcast({ event: "session.updated", data: session }),
+    (session) => {
+      broadcast({ event: "session.updated", data: session });
+      flushDeferredAutoContinue(session);
+    },
     (notesState) => broadcast({ event: "notes.updated", data: notesState }),
     (activity) => broadcast({ event: "session.activity", data: activity }),
   );
@@ -227,6 +298,7 @@ export async function startPumpDaemon(options?: {
   }
   try {
     store.deduplicateProjectsByRootPath();
+    store.pruneNoiseSessions();
     if (detectSelfRepoPath()) {
       void ensureSelfProject(store).catch(() => {});
     }
@@ -253,12 +325,20 @@ export async function startPumpDaemon(options?: {
     version: DAEMON_VERSION,
     draining: runner.draining,
     activeSessions: runner.getActiveCount(),
+    activeSessionIds: runner.getActiveSessionIds(),
     pausedSessions: runner.getPausedCount(),
     autoResumeOnBoot: getAutoResume(),
   });
 
   const emitSessionUpdated = (session: Session) =>
     broadcast({ event: "session.updated", data: session });
+  const pruneAndBroadcastNoise = (): number => {
+    const prunedIds = store.pruneNoiseSessionIds();
+    if (prunedIds.length > 0) {
+      broadcast({ event: "sessions.pruned", data: { sessionIds: prunedIds } });
+    }
+    return prunedIds.length;
+  };
   const titler = new SessionTitler(store, emitSessionUpdated);
   runner.onTurnCompleted = (sessionId) => titler.onTurnCompleted(sessionId);
 
@@ -448,6 +528,7 @@ export async function startPumpDaemon(options?: {
 
       case "sessions.list": {
         const p = params as DaemonMethodMap["sessions.list"]["params"];
+        runner.reconcileOrphanedRunningSessions(p.projectId);
         return store.listSessions(p.projectId) as DaemonMethodMap[M]["result"];
       }
 
@@ -662,11 +743,30 @@ export async function startPumpDaemon(options?: {
         return (await collector.setImportSettings(p)) as DaemonMethodMap[M]["result"];
       }
 
+      case "import.chatgptExport": {
+        const p = params as DaemonMethodMap["import.chatgptExport"]["params"];
+        return (await collector.importChatGptExport(
+          p.filePath,
+        )) as DaemonMethodMap[M]["result"];
+      }
+
+      case "collector.scanAll": {
+        pruneAndBroadcastNoise();
+        const [projRes, chatRes] = await Promise.all([
+          collector.scanAllProjects(),
+          collector.scanChats(),
+        ]);
+        return {
+          importedCount: projRes.importedCount + chatRes.importedCount,
+          updatedCount: projRes.updatedCount + chatRes.updatedCount,
+        } as DaemonMethodMap[M]["result"];
+      }
+
       case "collector.scanProject": {
         const p = params as DaemonMethodMap["collector.scanProject"]["params"];
         const project = store.getProject(p.projectId);
         if (!project) throw new Error(`Project not found: ${p.projectId}`);
-        store.pruneNoiseSessions();
+        pruneAndBroadcastNoise();
         return (await collector.scanForProject(
           project,
         )) as DaemonMethodMap[M]["result"];
@@ -692,8 +792,12 @@ export async function startPumpDaemon(options?: {
 
       case "sessions.getEvents": {
         const p = params as DaemonMethodMap["sessions.getEvents"]["params"];
-        const session = store.getSession(p.sessionId);
+        let session = store.getSession(p.sessionId);
         if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+        if (session.status === "running" && !runner.isRunning(session.id)) {
+          runner.reconcileOrphanedRunningSessions(session.projectId);
+          session = store.getSession(p.sessionId) ?? session;
+        }
         if (p.beforeSeq !== undefined || p.limit !== undefined) {
           const page = store.getEventsPage(p.sessionId, {
             afterSeq: p.afterSeq,
@@ -716,6 +820,7 @@ export async function startPumpDaemon(options?: {
 
       case "sessions.sendPrompt": {
         const p = params as DaemonMethodMap["sessions.sendPrompt"]["params"];
+        lastUserPromptAt.set(p.sessionId, Date.now());
         return (await runner.sendPrompt(
           p.sessionId,
           p.prompt,
@@ -732,6 +837,7 @@ export async function startPumpDaemon(options?: {
           p.action,
           p.itemId,
           p.text,
+          p.images,
         )) as DaemonMethodMap[M]["result"];
       }
 
@@ -763,6 +869,7 @@ export async function startPumpDaemon(options?: {
 
       case "sessions.resume": {
         const p = params as DaemonMethodMap["sessions.resume"]["params"];
+        if (p.prompt) lastUserPromptAt.set(p.sessionId, Date.now());
         return (await runner.resumeSession(
           p.sessionId,
           p.prompt,
@@ -772,6 +879,113 @@ export async function startPumpDaemon(options?: {
       case "sessions.abort": {
         const p = params as DaemonMethodMap["sessions.abort"]["params"];
         return runner.abortSession(p.sessionId) as DaemonMethodMap[M]["result"];
+      }
+
+      case "chats.search": {
+        const p = params as DaemonMethodMap["chats.search"]["params"];
+        const caller = p.callerSessionId ? store.getSession(p.callerSessionId) : null;
+        const projectId = p.scope === "all" || !caller ? undefined : caller.projectId;
+        const limit = Math.max(1, Math.min(p.limit ?? 15, 50));
+        const projectNames = new Map(store.listProjects().map((pr) => [pr.id, pr.name]));
+        const words = p.query
+          .split(/\s+/)
+          .map((w) => w.replace(/["*^():]/g, "").trim())
+          .filter((w) => w.length > 0)
+          .slice(0, 12);
+        const seen = new Set<string>(caller ? [caller.id] : []);
+        const out: DaemonMethodMap["chats.search"]["result"] = [];
+        const add = (r: { sessionId: string; projectId: string; title: string; snippet: string; updatedAt: number }) => {
+          if (seen.has(r.sessionId) || out.length >= limit) return;
+          seen.add(r.sessionId);
+          out.push({ ...r, projectName: projectNames.get(r.projectId) ?? "" });
+        };
+        if (words.length > 0) {
+          // All words first, then any word.
+          const quoted = words.map((w) => `"${w}"`);
+          for (const r of store.searchSessions(quoted.join(" "), projectId)) add(r);
+          if (out.length < limit && words.length > 1) {
+            for (const r of store.searchSessions(quoted.join(" OR "), projectId)) add(r);
+          }
+          // Titles (covers chats with no indexed text, e.g. ChatGPT catalog entries).
+          const lw = words.map((w) => w.toLowerCase());
+          for (const s of store.listSessions(projectId)) {
+            if (out.length >= limit) break;
+            const t = s.title.toLowerCase();
+            if (lw.every((w) => t.includes(w))) {
+              add({ sessionId: s.id, projectId: s.projectId, title: s.title, snippet: "", updatedAt: s.updatedAt });
+            }
+          }
+        }
+        return out as DaemonMethodMap[M]["result"];
+      }
+
+      case "chats.read": {
+        const p = params as DaemonMethodMap["chats.read"]["params"];
+        const target = store.getSession(p.sessionId);
+        if (!target) throw new Error(`Chat not found: ${p.sessionId}`);
+        const project = store.getProject(target.projectId);
+        const projectName = project?.name ?? "";
+        const externalUrl =
+          target.externalSessionId?.startsWith("chatgpt:") &&
+          /^chatgpt:[A-Za-z0-9-]{8,64}$/.test(target.externalSessionId)
+            ? `https://chatgpt.com/c/${target.externalSessionId.slice(8)}`
+            : undefined;
+        const all = store
+          .getEvents(target.id)
+          .filter((ev) => ev.type === "user_message" || ev.type === "assistant_message")
+          .map((ev) => ({
+            role: (ev.type === "user_message" ? "user" : "assistant") as "user" | "assistant",
+            text: String(ev.payload.text ?? "").trim(),
+            at: ev.createdAt,
+          }))
+          .filter((m) => m.text.length > 0);
+        const max = Math.max(1, Math.min(p.maxMessages ?? 60, 400));
+        let budget = 80_000;
+        const picked: typeof all = [];
+        for (let i = all.length - 1; i >= 0 && picked.length < max && budget > 0; i--) {
+          const m = all[i]!;
+          const text = m.text.length > 6000 ? `${m.text.slice(0, 6000)}\n…[truncated]` : m.text;
+          budget -= text.length;
+          picked.unshift({ ...m, text });
+        }
+
+        const caller = p.callerSessionId ? store.getSession(p.callerSessionId) : null;
+        if (caller && caller.id !== target.id) {
+          // One card per referenced chat per turn.
+          const events = store.getEvents(caller.id);
+          let alreadyShown = false;
+          for (let i = events.length - 1; i >= 0; i--) {
+            const ev = events[i]!;
+            if (ev.type === "user_message") break;
+            if (ev.type === "chat_reference" && ev.payload.sessionId === target.id) {
+              alreadyShown = true;
+              break;
+            }
+          }
+          if (!alreadyShown) {
+            const payload: ChatReferencePayload = {
+              sessionId: target.id,
+              title: target.title,
+              projectId: target.projectId,
+              projectName,
+              sameProject: caller.projectId === target.projectId,
+              ...(externalUrl ? { externalUrl } : {}),
+            };
+            const ev = store.appendEvent(caller.id, "chat_reference", { ...payload });
+            broadcast({ event: "event.appended", data: ev });
+          }
+        }
+
+        return {
+          sessionId: target.id,
+          title: target.title,
+          projectId: target.projectId,
+          projectName,
+          updatedAt: target.updatedAt,
+          ...(externalUrl ? { externalUrl } : {}),
+          totalMessages: all.length,
+          messages: picked,
+        } as DaemonMethodMap[M]["result"];
       }
 
       case "sessions.search": {
@@ -1076,6 +1290,16 @@ export async function startPumpDaemon(options?: {
         const p = params as DaemonMethodMap["processes.dismissNotice"]["params"];
         return processManager.dismissNotice(
           p.processId,
+        ) as DaemonMethodMap[M]["result"];
+      }
+
+      case "processes.setContinuedSession": {
+        const p = params as DaemonMethodMap["processes.setContinuedSession"]["params"];
+        const session = store.getSession(p.sessionId);
+        return processManager.setContinuedSession(
+          p.processId,
+          p.sessionId,
+          p.sessionTitle ?? session?.title ?? null,
         ) as DaemonMethodMap[M]["result"];
       }
 
@@ -1532,6 +1756,17 @@ export async function startPumpDaemon(options?: {
         data: getStatus(boundPort),
       } satisfies DaemonBroadcast),
     );
+    // Replay current live activity banners for active runs so a reloading or
+    // reconnecting client immediately shows the real model/label/timer instead of
+    // falling back to a generic "Thinking..." placeholder.
+    for (const activity of runner.getActiveActivities()) {
+      ws.send(
+        JSON.stringify({
+          event: "session.activity",
+          data: activity,
+        } satisfies DaemonBroadcast),
+      );
+    }
 
     ws.on("message", async (raw) => {
       let parsedJson: unknown;
@@ -1602,7 +1837,7 @@ export async function startPumpDaemon(options?: {
   // (projects.list, sessions.list, fs.listDir) have completed so startup stays instant.
   setTimeout(() => {
     try {
-      store.pruneNoiseSessions();
+      pruneAndBroadcastNoise();
     } catch {
       // Non-fatal
     }

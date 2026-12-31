@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import crypto from "node:crypto";
 import type {
   ManagedProcess,
@@ -17,6 +18,10 @@ interface InternalProcessEntry {
   readyTimer?: NodeJS.Timeout;
   /** Bytes of a background command's output file already read into `logs`. */
   outputOffset?: number;
+  /** True once the background command's output file has been observed on disk. */
+  bgFileSeen?: boolean;
+  /** Timestamp when the background output file was first missing on disk. */
+  bgMissingSince?: number;
 }
 
 const MAX_LOG_BYTES = 256 * 1024;
@@ -26,12 +31,49 @@ const READY_REGEX =
   /\b(listening|ready|started|serving|running at|compiled successfully|server is up|local:)\b/i;
 const READY_FALLBACK_MS = 8000;
 const BG_POLL_MS = 2000;
+const BG_MISSING_FILE_TIMEOUT_MS = 60_000;
+const BG_REMOVED_FILE_TIMEOUT_MS = 10_000;
 const BG_READ_CHUNK = 64 * 1024;
 /** The CLI appends this line to a background command's output file when it ends. */
 const BG_EXIT_REGEX = /\[exited with code (-?\d+)\]\s*$/;
-const BG_OUTPUT_PATH_REGEX = /Output is being written to:\s*(.+?\.output)/i;
-const BG_STARTED_REGEX = /(running in (?:the )?background|moved to the background)/i;
+/**
+ * Matches the CLI's own short background-task handoff notice at the start of tool output
+ * (not arbitrary command stdout like `git show` diffs containing this file's source).
+ */
+const BG_NOTICE_REGEX =
+  /^\s*Command (?:running in (?:the )?background|did not complete within [^\r\n]+? moved to the background)[^\r\n]*?Output is being written to:\s*([^\r\n]+?\.output)(?=[.\s]|$)/i;
+const BG_OUTPUT_PATH_REGEX =
+  /Output is being written to:\s*([^\r\n]+?\.output)(?=[.\s]|$)/i;
+const INVALID_PATH_CHARS = /[*?"<>|\r\n]/;
 const URL_REGEX = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):\d{2,5}[^\s"'`)]*/gi;
+
+function isValidOutputFilePath(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || INVALID_PATH_CHARS.test(trimmed)) return false;
+  return path.isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed);
+}
+
+/**
+ * Extracts the real `.output` path from a CLI background handoff notice.
+ * Returns null for normal command output (such as diffs or logs quoting the phrase).
+ */
+export function extractBackgroundOutputFile(
+  output: string,
+  explicitlyBackgrounded?: boolean,
+): string | null {
+  if (!output) return null;
+  const anchored = BG_NOTICE_REGEX.exec(output)?.[1]?.trim();
+  if (anchored && isValidOutputFilePath(anchored)) {
+    return anchored;
+  }
+  if (explicitlyBackgrounded && output.length < 2048) {
+    const loose = BG_OUTPUT_PATH_REGEX.exec(output)?.[1]?.trim();
+    if (loose && isValidOutputFilePath(loose)) {
+      return loose;
+    }
+  }
+  return null;
+}
 
 function killProcessTree(pid: number): Promise<void> {
   return new Promise((resolve) => {
@@ -92,6 +134,10 @@ export class ProcessManager {
       chunk: string;
       stream: "stdout" | "stderr";
     }) => void,
+    private readonly options?: {
+      bgPollMs?: number;
+      bgMissingFileTimeoutMs?: number;
+    },
   ) {}
 
   private appendLog(
@@ -424,13 +470,13 @@ export class ProcessManager {
     toolId: string;
     isError: boolean;
     output: string;
-  }): void {
+  }): ManagedProcess | null {
     const procId = this.activeAgentCmdByToolId.get(input.toolId);
-    if (!procId) return;
+    if (!procId) return null;
     this.activeAgentCmdByToolId.delete(input.toolId);
 
     const entry = this.entries.get(procId);
-    if (!entry) return;
+    if (!entry) return null;
 
     if (input.output) {
       this.appendLog(entry, input.output + "\n", input.isError ? "stderr" : "stdout");
@@ -438,18 +484,19 @@ export class ProcessManager {
 
     // The CLI hands long or `run_in_background` commands to its own background runner and
     // returns immediately; the command keeps going and writes to an output file.
-    const outputFile = BG_OUTPUT_PATH_REGEX.exec(input.output)?.[1]?.trim() ?? null;
-    if (
-      !input.isError &&
-      outputFile &&
-      (entry.meta.background || BG_STARTED_REGEX.test(input.output))
-    ) {
+    const outputFile = !input.isError
+      ? extractBackgroundOutputFile(input.output, entry.meta.background)
+      : null;
+    if (outputFile) {
       entry.meta.background = true;
       entry.meta.outputFile = outputFile;
       entry.outputOffset = 0;
-      this.emitUpdated({ ...entry.meta });
+      entry.bgFileSeen = false;
+      entry.bgMissingSince = undefined;
+      const snapshot = { ...entry.meta };
+      this.emitUpdated(snapshot);
       this.ensureBgPoll();
-      return;
+      return snapshot;
     }
 
     const looksDetachedBg =
@@ -463,23 +510,32 @@ export class ProcessManager {
       entry.meta.stoppedAt = Date.now();
       this.emitUpdated({ ...entry.meta });
     }
+    return null;
   }
 
   private ensureBgPoll(): void {
     if (this.bgPollTimer) return;
-    this.bgPollTimer = setInterval(() => this.pollBackground(), BG_POLL_MS);
+    this.bgPollTimer = setInterval(
+      () => this.pollBackground(),
+      this.options?.bgPollMs ?? BG_POLL_MS,
+    );
     this.bgPollTimer.unref?.();
   }
 
   /** Streams new output from running background commands and detects when they end. */
   private pollBackground(): void {
     let anyRunning = false;
+    const now = Date.now();
+    const missingTimeoutMs =
+      this.options?.bgMissingFileTimeoutMs ?? BG_MISSING_FILE_TIMEOUT_MS;
     for (const entry of this.entries.values()) {
       const file = entry.meta.outputFile;
       if (!entry.meta.background || !file || entry.meta.status !== "running") continue;
       anyRunning = true;
       try {
         const size = fs.statSync(file).size;
+        entry.bgFileSeen = true;
+        entry.bgMissingSince = undefined;
         let offset = entry.outputOffset ?? 0;
         if (size < offset) offset = 0;
         let text = "";
@@ -509,7 +565,19 @@ export class ProcessManager {
           }
         }
       } catch {
-        // Output file not created yet (or removed): keep waiting.
+        // Output file not created yet (or removed): wait briefly, then stop polling so a
+        // missing/cleaned-up file can never leave a process stuck as "running" forever.
+        if (entry.bgMissingSince === undefined) {
+          entry.bgMissingSince = now;
+        }
+        const limit = entry.bgFileSeen
+          ? Math.min(missingTimeoutMs, BG_REMOVED_FILE_TIMEOUT_MS)
+          : missingTimeoutMs;
+        if (now - entry.bgMissingSince >= limit) {
+          entry.meta.status = "exited";
+          entry.meta.stoppedAt = now;
+          this.emitUpdated({ ...entry.meta });
+        }
       }
     }
     if (!anyRunning && this.bgPollTimer) {
@@ -540,6 +608,28 @@ export class ProcessManager {
       this.emitUpdated({ ...entry.meta });
     }
     return { ...entry.meta };
+  }
+
+  /** Records the side chat created to continue a background command's result. */
+  setContinuedSession(
+    processId: string,
+    sessionId: string,
+    sessionTitle?: string | null,
+  ): ManagedProcess | null {
+    const entry = this.entries.get(processId);
+    if (!entry) return null;
+    entry.meta.continuedSessionId = sessionId;
+    entry.meta.continuedSessionTitle = sessionTitle ?? null;
+    this.emitUpdated({ ...entry.meta });
+    return { ...entry.meta };
+  }
+
+  /** Shows a finished background command's notification again. */
+  restoreNotice(processId: string): void {
+    const entry = this.entries.get(processId);
+    if (!entry || entry.meta.status === "running" || entry.meta.notifyPending) return;
+    entry.meta.notifyPending = true;
+    this.emitUpdated({ ...entry.meta });
   }
 
   finishAllForSession(sessionId: string): void {

@@ -8,12 +8,15 @@ import {
   EditorContent,
   Extension,
   useEditor,
+  InputRule,
+  wrappingInputRule,
   type Editor,
 } from "@tiptap/react";
 import { Plugin, PluginKey, type EditorState } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
+import { MultiCursorExtension, multiCursorKeyDown } from "../lib/multiCursor.js";
 import { computeAutoCorrection } from "../lib/autoCorrect.js";
 import {
   buildCells,
@@ -55,6 +58,40 @@ interface DictationPlaceholderPluginState {
 const dictationPlaceholderKey = new PluginKey<DictationPlaceholderPluginState>(
   "dictationPlaceholder",
 );
+
+/**
+ * Typing "1. " starts a numbered list even after leading spaces (" 1. "), matching how
+ * " > " and " * " already start a quote and a bullet list.
+ */
+const IndentedOrderedListRule = Extension.create({
+  name: "indentedOrderedListRule",
+  addInputRules() {
+    return [
+      wrappingInputRule({
+        find: /^\s+(\d+)\.\s$/,
+        type: this.editor.schema.nodes.orderedList!,
+        getAttributes: (match) => ({ start: +match[1]! }),
+        joinPredicate: (match, node) => node.childCount + node.attrs.start === +match[1]!,
+      }),
+      // After a Shift+Enter line break ("text<br>1. "): split the paragraph there and start the
+      // list/quote on the new line, leaving the text above it alone.
+      new InputRule({
+        find: /\n[ \t]*(\d+\.|[-+*]|>)[ \t]$/,
+        handler: ({ range, match, chain }) => {
+          const marker = match[1]!;
+          const c = chain().deleteRange(range).splitBlock();
+          if (marker === ">") c.toggleBlockquote();
+          else if (/^\d/.test(marker)) {
+            c.toggleOrderedList();
+            const start = parseInt(marker, 10);
+            if (start !== 1) c.updateAttributes("orderedList", { start });
+          } else c.toggleBulletList();
+          c.run();
+        },
+      }),
+    ];
+  },
+});
 
 const DictationPlaceholderExtension = Extension.create({
   name: "dictationPlaceholder",
@@ -610,6 +647,8 @@ export const RichComposer = forwardRef<RichComposerHandle, Props>(
           underline: false,
         }),
         Placeholder.configure({ placeholder: () => propsRef.current.placeholder }),
+        IndentedOrderedListRule,
+        MultiCursorExtension,
         DictationPlaceholderExtension,
         DictationSegmentsExtension.configure({
           getDecorations: (state, segs) => colorDecorationsRef.current(state, segs),
@@ -622,6 +661,17 @@ export const RichComposer = forwardRef<RichComposerHandle, Props>(
           spellcheck: "true",
         },
         handleKeyDown: (view, event) => {
+          if (multiCursorKeyDown(view, event)) return true;
+          if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            // In a list: Tab indents the selected items, Shift+Tab outdents them (and at the
+            // base level removes the bullet/number). Never let Tab move focus out of a list.
+            const ed = editorRef.current;
+            if (ed?.isActive("listItem")) {
+              if (event.shiftKey) ed.commands.liftListItem("listItem");
+              else ed.commands.sinkListItem("listItem");
+              return true;
+            }
+          }
           if (
             event.key === "Enter" &&
             event.shiftKey &&

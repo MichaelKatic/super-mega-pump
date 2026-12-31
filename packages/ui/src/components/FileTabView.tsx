@@ -7,6 +7,9 @@ import { FileTypeIcon } from "./FileTypeIcon.js";
 import { isPreviewableImage, resolveImageSrc } from "../lib/imageSource.js";
 import { noteLine, noteScroll } from "../store/useNavHistoryStore.js";
 import { useNavRestore } from "../lib/useNavRestore.js";
+import { applyEdit, handleCodeKey, langOfPath } from "../lib/codeEditKeys.js";
+import { detectIndentUnit, lineColOf } from "../lib/codeEdit.js";
+import { CodeFindBar, FindMarks, INITIAL_FIND, useMatches, type FindState } from "./CodeFindBar.js";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -160,6 +163,9 @@ export const FileTabView: React.FC<{
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [saving, setSaving] = useState(false);
+  const [find, setFindState] = useState<FindState>(INITIAL_FIND);
+  const [caret, setCaret] = useState({ line: 1, col: 1, selected: 0 });
+  const setFind = (patch: Partial<FindState>) => setFindState((f) => ({ ...f, ...patch }));
 
   const noteCaretLine = () => {
     const ta = textareaRef.current;
@@ -217,24 +223,70 @@ export const FileTabView: React.FC<{
     }
   };
 
+  const updateCaret = () => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const { line, col } = lineColOf(ta.value, ta.selectionStart);
+    setCaret({ line, col, selected: ta.selectionEnd - ta.selectionStart });
+  };
+
+  const matches = useMatches(value, find);
+
+  /** Selects a match in the editor and scrolls it into view (focus stays in the find bar). */
+  const jumpTo = (pos: number, length: number) => {
+    const ta = textareaRef.current;
+    const box = scrollRef.current;
+    if (ta) ta.setSelectionRange(pos, pos + length);
+    if (box) {
+      const top = (lineColOf(value, pos).line - 1) * EDITOR_LINE_HEIGHT_PX;
+      if (top < box.scrollTop + EDITOR_LINE_HEIGHT_PX * 2 || top > box.scrollTop + box.clientHeight - EDITOR_LINE_HEIGHT_PX * 4) {
+        box.scrollTop = Math.max(0, top - box.clientHeight / 3);
+      }
+    }
+  };
+
+  const closeFind = () => {
+    setFind({ open: false });
+    textareaRef.current?.focus();
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "s") {
       e.preventDefault();
       void handleSave();
       return;
     }
-    if (e.key === "Tab") {
+    if (mod && !e.altKey && (e.key.toLowerCase() === "f" || e.key.toLowerCase() === "h")) {
       e.preventDefault();
-      const target = e.currentTarget;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-      const next = value.slice(0, start) + "  " + value.slice(end);
-      updateFileDraft(projectId, relativePath, next);
-      requestAnimationFrame(() => {
-        target.selectionStart = target.selectionEnd = start + 2;
+      const ta = e.currentTarget;
+      const picked = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      setFind({
+        open: true,
+        showReplace: e.key.toLowerCase() === "h" || find.showReplace,
+        ...(picked && !picked.includes(NL) ? { query: picked, current: 0 } : {}),
       });
+      return;
     }
+    if (e.key === "Escape" && find.open) {
+      e.preventDefault();
+      setFind({ open: false });
+      return;
+    }
+    if (e.key === "F3" && matches.length > 0) {
+      e.preventDefault();
+      const next = (find.current + (e.shiftKey ? -1 : 1) + matches.length) % matches.length;
+      setFind({ current: next });
+      jumpTo(matches[next]!, find.query.length);
+      return;
+    }
+    handleCodeKey(e, langOfPath(relativePath));
   };
+
+  const indentLabel = useMemo(() => {
+    const unit = detectIndentUnit(value);
+    return unit === "\t" ? "Tab" : `Spaces: ${unit.length}`;
+  }, [value]);
 
   const filename = relativePath.split("/").pop() || relativePath;
 
@@ -321,6 +373,7 @@ export const FileTabView: React.FC<{
           </p>
         </div>
       ) : (
+        <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           ref={scrollRef}
           onScroll={(e) => noteScroll(tabId, e.currentTarget.scrollTop, relativePath)}
@@ -344,6 +397,15 @@ export const FileTabView: React.FC<{
                 minWidth: `calc(${maxLineLen}ch + 2rem)`,
               }}
             >
+              {find.open && matches.length > 0 && (
+                <FindMarks
+                  value={value}
+                  matches={matches}
+                  length={find.query.length}
+                  current={Math.min(find.current, matches.length - 1)}
+                  lineHeightPx={EDITOR_LINE_HEIGHT_PX}
+                />
+              )}
               <pre
                 aria-hidden
                 className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre px-4 py-3 font-mono text-[12px] smp-syn-plain"
@@ -354,6 +416,7 @@ export const FileTabView: React.FC<{
               <textarea
                 ref={textareaRef}
                 onClick={noteCaretLine}
+                onSelect={updateCaret}
                 onKeyUp={(e) => {
                   if (/^(Arrow|Page|Home|End)/.test(e.key)) noteCaretLine();
                 }}
@@ -372,6 +435,30 @@ export const FileTabView: React.FC<{
               />
             </div>
           </div>
+        </div>
+        <CodeFindBar
+          value={value}
+          find={find}
+          matches={matches}
+          setFind={setFind}
+          onJump={jumpTo}
+          onReplace={(edit) => {
+            const ta = textareaRef.current;
+            if (ta) applyEdit(ta, edit);
+          }}
+          onClose={closeFind}
+        />
+        </div>
+      )}
+      {!isImage && !file?.isBinary && file && (
+        <div className="flex shrink-0 items-center justify-end gap-4 border-t border-slate-800/80 bg-[#0b0f17] px-3 py-0.5 text-[10px] text-slate-500">
+          <span>
+            Ln {caret.line}, Col {caret.col}
+            {caret.selected > 0 ? ` (${caret.selected} selected)` : ""}
+          </span>
+          <span>{indentLabel}</span>
+          <span>{lineCount} lines</span>
+          <span className="uppercase">{langOfPath(relativePath) || "text"}</span>
         </div>
       )}
     </div>

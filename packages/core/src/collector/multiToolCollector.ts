@@ -21,11 +21,14 @@ import {
   readImportPrefs,
   writeImportPrefs,
 } from "./importPrefs.js";
+import { loadChatGptExportFile, loadCodexChatGptCatalog } from "./chatgptImport.js";
+import { isInternalHelperPrompt } from "./noiseFilter.js";
 import { inspectGitRepo } from "../git/gitService.js";
 
 export interface ScraperRoots {
   claudeProjectsDir: string;
   antigravityBrainDir: string;
+  antigravityCliBrainDir?: string;
   codexSessionsDir: string;
   geminiTmpDir: string;
 }
@@ -35,6 +38,7 @@ export function getDefaultScraperRoots(): ScraperRoots {
   return {
     claudeProjectsDir: path.join(home, ".claude", "projects"),
     antigravityBrainDir: path.join(home, ".gemini", "antigravity", "brain"),
+    antigravityCliBrainDir: path.join(home, ".gemini", "antigravity-cli", "brain"),
     codexSessionsDir:
       process.env.CODEX_HOME
         ? path.join(process.env.CODEX_HOME, "sessions")
@@ -481,9 +485,40 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function encodeClaudeProjectDirName(projectRoot: string): string {
-  // Claude Code encodes "C:\Stuff\Workspace\foo" -> "C--Stuff-Workspace-foo"
-  return path.resolve(projectRoot).replace(/[:\\/]/g, "-");
+export function encodeClaudeProjectDirName(projectRoot: string): string {
+  // Claude Code encodes non-alphanumeric path chars (colons, slashes, spaces, dots, underscores) as "-"
+  // e.g. "C:\Users\me\Desktop\christmas planning" -> "C--Users-me-Desktop-christmas-planning"
+  return path.resolve(projectRoot).replace(/[^a-zA-Z0-9-]/g, "-");
+}
+
+/**
+ * Finds the encoded `~/.claude/projects` directories for a project root, including
+ * sessions started in subdirectories and `.claude/worktrees/*` under that project.
+ */
+export function findClaudeProjectDirsForRoot(
+  claudeProjectsDir: string,
+  projectRoot: string,
+): Array<{ dir: string; isExactRoot: boolean }> {
+  const encodedRoot = encodeClaudeProjectDirName(projectRoot);
+  const encodedLower =
+    process.platform === "win32" ? encodedRoot.toLowerCase() : encodedRoot;
+  const out: Array<{ dir: string; isExactRoot: boolean }> = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(claudeProjectsDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const nameKey = process.platform === "win32" ? e.name.toLowerCase() : e.name;
+    if (nameKey === encodedLower) {
+      out.unshift({ dir: path.join(claudeProjectsDir, e.name), isExactRoot: true });
+    } else if (nameKey.startsWith(encodedLower + "-")) {
+      out.push({ dir: path.join(claudeProjectsDir, e.name), isExactRoot: false });
+    }
+  }
+  return out;
 }
 
 const MAX_TRANSCRIPT_READ_BYTES = 12 * 1024 * 1024; // 12 MB cap so 150-260 MB transcripts never stall the daemon
@@ -616,6 +651,10 @@ async function parseClaudeFile(
     isNoiseProbePrompt(userMessages[0]!.text) &&
     (hasSdkProbeOrigin || messages.length <= 2)
   ) {
+    return null;
+  }
+  // Our own internal one-shot CLI helpers (`claude --print`) must never be imported as chats.
+  if (userMessages.length >= 1 && isInternalHelperPrompt(userMessages[0]!.text)) {
     return null;
   }
   if (hasSidechainFlag) return null;
@@ -912,6 +951,9 @@ async function parseCodexFile(
   if (userMessages.length === 1 && isNoiseProbePrompt(userMessages[0]!) && messages.length <= 2) {
     return null;
   }
+  if (userMessages.length >= 1 && isInternalHelperPrompt(userMessages[0]!)) {
+    return null;
+  }
   const cxTitles = codexSessionsDir ? loadCodexTitles(codexSessionsDir) : null;
   const explicitCxTitle = cxTitles?.get(externalSessionId) ?? null;
   const firstUser = userMessages[0] ?? "Codex Session";
@@ -1027,50 +1069,53 @@ export class MultiToolCollector {
       this.watchers.push(w);
     };
 
-    // Watch ONLY the encoded Claude folders of the user's real (non-Temp) projects (depth: 1),
-    // and skip any batch-job folder with >500 files so chokidar never stalls the daemon event loop.
+    // Watch the encoded Claude folders (root + subdirectories/worktrees) of the user's real
+    // (non-Temp) projects (depth: 1), skipping any folder with >500 files so chokidar stays fast.
+    const watchedClaudeDirs = new Set<string>();
     for (const proj of this.store.listProjects()) {
       if (proj.id === CHATS_PROJECT_ID || isTempProjectPath(proj.rootPath)) continue;
-      const encodedDir = path.join(
+      for (const { dir: encodedDir, isExactRoot } of findClaudeProjectDirsForRoot(
         this.roots.claudeProjectsDir,
-        encodeClaudeProjectDirName(proj.rootPath),
-      );
-      if (fs.existsSync(encodedDir) && countDirEntriesQuick(encodedDir, 500) <= 500) {
-        const w = chokidar.watch(encodedDir, {
-          ignoreInitial: true,
-          depth: 1,
-          usePolling: false,
-          awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 250 },
-        });
-        w.on("add", (f) => {
-          if (f.endsWith(".jsonl")) {
-            void parseClaudeFile(f, proj.rootPath)
-              .then((parsed) => (parsed ? this.ingestParsed(parsed, proj) : undefined))
+        proj.rootPath,
+      )) {
+        const key = normalizePathKey(encodedDir);
+        if (watchedClaudeDirs.has(key)) continue;
+        if (fs.existsSync(encodedDir) && countDirEntriesQuick(encodedDir, 500) <= 500) {
+          watchedClaudeDirs.add(key);
+          const w = chokidar.watch(encodedDir, {
+            ignoreInitial: true,
+            depth: 1,
+            usePolling: false,
+            awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 250 },
+          });
+          const ingestClaude = (f: string) => {
+            if (!f.endsWith(".jsonl")) return;
+            void parseClaudeFile(f, isExactRoot ? proj.rootPath : undefined)
+              .then((parsed) =>
+                parsed && pathBelongsToProject(parsed.cwd, proj.rootPath)
+                  ? this.ingestParsed(parsed, proj)
+                  : undefined,
+              )
               .catch((err) => {
-                console.error("[collector] claude add ingest error:", err);
+                console.error("[collector] claude ingest error:", err);
               });
-          }
-        });
-        w.on("change", (f) => {
-          if (f.endsWith(".jsonl")) {
-            void parseClaudeFile(f, proj.rootPath)
-              .then((parsed) => (parsed ? this.ingestParsed(parsed, proj) : undefined))
-              .catch((err) => {
-                console.error("[collector] claude change ingest error:", err);
-              });
-          }
-        });
-        this.watchers.push(w);
+          };
+          w.on("add", ingestClaude);
+          w.on("change", ingestClaude);
+          this.watchers.push(w);
+        }
       }
     }
-    watchIfExists(this.roots.antigravityBrainDir, "transcript.jsonl", (f) => {
-      const roots = this.store.listProjects().map((p) => p.rootPath);
-      void parseAntigravityTranscript(f, roots)
-        .then((parsed) => (parsed ? this.ingestParsed(parsed) : undefined))
-        .catch((err) => {
-          console.error("[collector] antigravity ingest error:", err);
-        });
-    });
+    for (const brainDir of this.getAntigravityBrainDirs()) {
+      watchIfExists(brainDir, "transcript.jsonl", (f) => {
+        const roots = this.store.listProjects().map((p) => p.rootPath);
+        void parseAntigravityTranscript(f, roots)
+          .then((parsed) => (parsed ? this.ingestParsed(parsed) : undefined))
+          .catch((err) => {
+            console.error("[collector] antigravity ingest error:", err);
+          });
+      });
+    }
     watchIfExists(this.roots.codexSessionsDir, ".jsonl", (f) => {
       void parseCodexFile(f, this.roots.codexSessionsDir)
         .then((parsed) => (parsed ? this.ingestParsed(parsed) : undefined))
@@ -1111,13 +1156,33 @@ export class MultiToolCollector {
     this.watchers = [];
   }
 
+  private getAntigravityBrainDirs(): string[] {
+    const dirs = [this.roots.antigravityBrainDir, this.roots.antigravityCliBrainDir].filter(
+      (d): d is string => Boolean(d),
+    );
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const d of dirs) {
+      const key = normalizePathKey(d);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(d);
+    }
+    return out;
+  }
+
   /**
    * Fast (<5ms) metadata pass that syncs authoritative conversation titles and
    * timestamps from Antigravity's conversation_summaries.db and Codex's SQLite
    * catalog onto existing imported sessions (never overwriting SMP-renamed titles).
    */
   syncClientMetadata(projectId?: string): number {
-    const agMeta = loadAntigravityMeta(this.roots.antigravityBrainDir);
+    const agMeta = new Map<string, AntigravitySummaryMeta>();
+    for (const dir of this.getAntigravityBrainDirs()) {
+      for (const [k, v] of loadAntigravityMeta(dir)) {
+        if (!agMeta.has(k)) agMeta.set(k, v);
+      }
+    }
     const cxTitles = loadCodexTitles(this.roots.codexSessionsDir);
     const sessions = this.store.listSessions(projectId);
     let updatedCount = 0;
@@ -1216,6 +1281,59 @@ export class MultiToolCollector {
     return result;
   }
 
+  /**
+   * Imports the ChatGPT conversations the Codex Desktop app lists locally (titles and
+   * times; the text stays on chatgpt.com until a ChatGPT export is imported). Skipped
+   * when Codex importing is turned off, and when codex.db hasn't changed since last time.
+   */
+  async ingestChatGptCatalog(
+    chats: Project,
+  ): Promise<{ importedCount: number; updatedCount: number; total: number }> {
+    const out = { importedCount: 0, updatedCount: 0, total: 0 };
+    const sqliteDir = path.join(path.dirname(this.roots.codexSessionsDir), "sqlite");
+    const dbFile = path.join(sqliteDir, "codex.db");
+    const sigs: string[] = [];
+    for (const f of [dbFile, `${dbFile}-wal`]) {
+      try {
+        const st = await fs.promises.stat(f);
+        sigs.push(`${st.mtimeMs}:${st.size}`);
+      } catch {
+        sigs.push("-");
+      }
+    }
+    if (sigs[0] === "-") return out;
+    const sig = sigs.join("|");
+    if (this.chatStatCache.get(dbFile) === sig) return out;
+
+    const entries = loadCodexChatGptCatalog(
+      sqliteDir,
+      (file) => new Database(file, { readonly: true, fileMustExist: true }),
+    );
+    out.total = entries.length;
+    for (const e of entries) {
+      const res = await this.ingestParsed(
+        {
+          originTool: "codex",
+          provider: "codex",
+          externalSessionId: e.externalSessionId,
+          cwd: "",
+          title: e.title,
+          hasExplicitTitle: true,
+          metadataPath: dbFile,
+          createdAt: e.createdAt,
+          updatedAt: e.updatedAt,
+          messages: [],
+        },
+        chats,
+      );
+      if (res === "imported") out.importedCount++;
+      else if (res === "updated") out.updatedCount++;
+      await yieldToEventLoop();
+    }
+    this.chatStatCache.set(dbFile, sig);
+    return out;
+  }
+
   private nonProjectCwdCache = new Map<string, boolean>();
   private chatStatCache = new Map<string, string>();
   private chatScanTimer: ReturnType<typeof setInterval> | null = null;
@@ -1290,18 +1408,20 @@ export class MultiToolCollector {
         }
       }
 
-      // Antigravity
-      for (const file of await walkFiles(
-        this.roots.antigravityBrainDir,
-        (f) => path.basename(f) === "transcript.jsonl",
-        4,
-      )) {
-        const sig = await this.chatFileChanged(file);
-        if (sig) {
-          await handle(await parseAntigravityTranscript(file, roots));
-          this.chatStatCache.set(file, sig);
+      // Antigravity (desktop IDE + CLI)
+      for (const brainDir of this.getAntigravityBrainDirs()) {
+        for (const file of await walkFiles(
+          brainDir,
+          (f) => path.basename(f) === "transcript.jsonl",
+          4,
+        )) {
+          const sig = await this.chatFileChanged(file);
+          if (sig) {
+            await handle(await parseAntigravityTranscript(file, roots));
+            this.chatStatCache.set(file, sig);
+          }
+          await yieldToEventLoop();
         }
-        await yieldToEventLoop();
       }
 
       // Codex
@@ -1317,6 +1437,11 @@ export class MultiToolCollector {
         }
         await yieldToEventLoop();
       }
+
+      // ChatGPT conversations catalogued by the Codex Desktop app.
+      const cg = await this.ingestChatGptCatalog(chats);
+      out.importedCount += cg.importedCount;
+      out.updatedCount += cg.updatedCount;
     } finally {
       this.scanningChats = false;
     }
@@ -1579,6 +1704,54 @@ export class MultiToolCollector {
     return resultKind;
   }
 
+  /**
+   * Imports conversations from an official ChatGPT export (`.zip` or `conversations.json`)
+   * into the built-in Chats project. Re-importing a newer export updates existing chats
+   * without duplicating them.
+   */
+  async importChatGptExport(filePath: string): Promise<{
+    importedCount: number;
+    updatedCount: number;
+    skippedCount: number;
+    totalParsed: number;
+  }> {
+    const chats = this.store.getProject(CHATS_PROJECT_ID);
+    if (!chats) {
+      throw new Error("Built-in Chats project is unavailable.");
+    }
+    const conversations = loadChatGptExportFile(filePath);
+    let importedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const conv of conversations) {
+      const parsed: ParsedExternalConversation = {
+        originTool: "codex",
+        provider: "codex",
+        externalSessionId: conv.externalSessionId,
+        cwd: "",
+        title: conv.title,
+        hasExplicitTitle: true,
+        metadataPath: filePath,
+        createdAt: conv.createdAt,
+        updatedAt: conv.updatedAt,
+        messages: conv.messages,
+      };
+      const res = await this.ingestParsed(parsed, chats);
+      if (res === "imported") importedCount++;
+      else if (res === "updated") updatedCount++;
+      else skippedCount++;
+      await yieldToEventLoop();
+    }
+
+    return {
+      importedCount,
+      updatedCount,
+      skippedCount,
+      totalParsed: conversations.length,
+    };
+  }
+
   async scanForProject(
     project: Project,
   ): Promise<{ importedCount: number; updatedCount: number }> {
@@ -1592,38 +1765,55 @@ export class MultiToolCollector {
       else if (res === "updated") updatedCount++;
     };
 
-    // 1. Claude Code — prefer the project's encoded folder when present (much faster & handles files without top-level cwd)
-    const encodedDir = path.join(
+    // 1. Claude Code — scan the project's encoded folder AND subdirectory/worktree folders under it
+    const matchedClaudeDirs = findClaudeProjectDirsForRoot(
       this.roots.claudeProjectsDir,
-      encodeClaudeProjectDirName(project.rootPath),
+      project.rootPath,
     );
-    const hasEncodedDir = fs.existsSync(encodedDir);
-    const rawClaudeFiles = hasEncodedDir
-      ? await walkFiles(encodedDir, (f) => f.endsWith(".jsonl"), 2)
-      : await walkFiles(this.roots.claudeProjectsDir, (f) => f.endsWith(".jsonl"), 3);
-    const claudeFiles = await capRecentFilesPerDir(rawClaudeFiles, 150);
-    for (const file of claudeFiles) {
-      const parsed = await parseClaudeFile(
-        file,
-        hasEncodedDir ? project.rootPath : undefined,
-      );
-      if (parsed && pathBelongsToProject(parsed.cwd, project.rootPath)) {
-        record(await this.ingestParsed(parsed, project));
+    if (matchedClaudeDirs.length > 0) {
+      for (const { dir, isExactRoot } of matchedClaudeDirs) {
+        const files = await capRecentFilesPerDir(
+          await walkFiles(dir, (f) => f.endsWith(".jsonl"), 2),
+          350,
+        );
+        for (const file of files) {
+          const parsed = await parseClaudeFile(
+            file,
+            isExactRoot ? project.rootPath : undefined,
+          );
+          if (parsed && pathBelongsToProject(parsed.cwd, project.rootPath)) {
+            record(await this.ingestParsed(parsed, project));
+          }
+          await yieldToEventLoop();
+        }
       }
-      await yieldToEventLoop();
+    } else {
+      const claudeFiles = await capRecentFilesPerDir(
+        await walkFiles(this.roots.claudeProjectsDir, (f) => f.endsWith(".jsonl"), 3),
+        150,
+      );
+      for (const file of claudeFiles) {
+        const parsed = await parseClaudeFile(file);
+        if (parsed && pathBelongsToProject(parsed.cwd, project.rootPath)) {
+          record(await this.ingestParsed(parsed, project));
+        }
+        await yieldToEventLoop();
+      }
     }
 
-    // 2. Antigravity
-    for (const file of await walkFiles(
-      this.roots.antigravityBrainDir,
-      (f) => path.basename(f) === "transcript.jsonl",
-      4,
-    )) {
-      const parsed = await parseAntigravityTranscript(file, roots);
-      if (parsed && pathBelongsToProject(parsed.cwd, project.rootPath)) {
-        record(await this.ingestParsed(parsed, project));
+    // 2. Antigravity (desktop IDE + CLI)
+    for (const brainDir of this.getAntigravityBrainDirs()) {
+      for (const file of await walkFiles(
+        brainDir,
+        (f) => path.basename(f) === "transcript.jsonl",
+        4,
+      )) {
+        const parsed = await parseAntigravityTranscript(file, roots);
+        if (parsed && pathBelongsToProject(parsed.cwd, project.rootPath)) {
+          record(await this.ingestParsed(parsed, project));
+        }
+        await yieldToEventLoop();
       }
-      await yieldToEventLoop();
     }
 
     // 3. OpenAI Codex
@@ -1657,48 +1847,53 @@ export class MultiToolCollector {
       else if (res === "updated") updatedCount++;
     };
 
-    // 1. Claude Code — walk ONLY the encoded folders belonging to real (non-Temp) tracked projects
-    // so unrelated Temp / batch-job folders with 20,000+ files are never touched.
+    // 1. Claude Code — walk encoded root + subdirectory/worktree folders belonging to real
+    // (non-Temp) tracked projects so unrelated Temp / batch-job folders with 20,000+ files are skipped.
     for (const proj of projects) {
-      if (isTempProjectPath(proj.rootPath)) continue;
-      const encodedDir = path.join(
+      if (proj.id === CHATS_PROJECT_ID || isTempProjectPath(proj.rootPath)) continue;
+      for (const { dir: encodedDir, isExactRoot } of findClaudeProjectDirsForRoot(
         this.roots.claudeProjectsDir,
-        encodeClaudeProjectDirName(proj.rootPath),
-      );
-      if (!fs.existsSync(encodedDir)) continue;
-      const projClaudeFiles = await capRecentFilesPerDir(
-        await walkFiles(encodedDir, (f) => f.endsWith(".jsonl"), 1),
-        150,
-      );
-      for (const file of projClaudeFiles) {
+        proj.rootPath,
+      )) {
+        const projClaudeFiles = await capRecentFilesPerDir(
+          await walkFiles(encodedDir, (f) => f.endsWith(".jsonl"), 1),
+          350,
+        );
+        for (const file of projClaudeFiles) {
+          const sig = await this.isFileUnchanged(file);
+          if (sig) {
+            const parsed = await parseClaudeFile(
+              file,
+              isExactRoot ? proj.rootPath : undefined,
+            );
+            this.fileStatCache.set(file, sig);
+            if (parsed && pathBelongsToProject(parsed.cwd, proj.rootPath)) {
+              record(await this.ingestParsed(parsed, proj));
+            }
+          }
+          await yieldToEventLoop();
+        }
+      }
+    }
+
+    // 2. Antigravity (desktop IDE + CLI, walk once)
+    for (const brainDir of this.getAntigravityBrainDirs()) {
+      for (const file of await walkFiles(
+        brainDir,
+        (f) => path.basename(f) === "transcript.jsonl",
+        4,
+      )) {
         const sig = await this.isFileUnchanged(file);
         if (sig) {
-          const parsed = await parseClaudeFile(file, proj.rootPath);
+          const parsed = await parseAntigravityTranscript(file, roots);
           this.fileStatCache.set(file, sig);
-          if (parsed && pathBelongsToProject(parsed.cwd, proj.rootPath)) {
+          const proj = parsed ? matchProject(parsed.cwd) : undefined;
+          if (parsed && proj) {
             record(await this.ingestParsed(parsed, proj));
           }
         }
         await yieldToEventLoop();
       }
-    }
-
-    // 2. Antigravity (walk once)
-    for (const file of await walkFiles(
-      this.roots.antigravityBrainDir,
-      (f) => path.basename(f) === "transcript.jsonl",
-      4,
-    )) {
-      const sig = await this.isFileUnchanged(file);
-      if (sig) {
-        const parsed = await parseAntigravityTranscript(file, roots);
-        this.fileStatCache.set(file, sig);
-        const proj = parsed ? matchProject(parsed.cwd) : undefined;
-        if (parsed && proj) {
-          record(await this.ingestParsed(parsed, proj));
-        }
-      }
-      await yieldToEventLoop();
     }
 
     // 3. OpenAI Codex (walk once)
@@ -1755,14 +1950,16 @@ export class MultiToolCollector {
       await yieldToEventLoop();
     }
 
-    for (const file of await walkFiles(
-      this.roots.antigravityBrainDir,
-      (f) => path.basename(f) === "transcript.jsonl",
-      4,
-    )) {
-      const parsed = await parseAntigravityTranscript(file, knownRoots);
-      if (parsed) recordRawHit(parsed.cwd, "antigravity");
-      await yieldToEventLoop();
+    for (const brainDir of this.getAntigravityBrainDirs()) {
+      for (const file of await walkFiles(
+        brainDir,
+        (f) => path.basename(f) === "transcript.jsonl",
+        4,
+      )) {
+        const parsed = await parseAntigravityTranscript(file, knownRoots);
+        if (parsed) recordRawHit(parsed.cwd, "antigravity");
+        await yieldToEventLoop();
+      }
     }
 
     for (const file of await walkFiles(this.roots.codexSessionsDir, (f) => f.endsWith(".jsonl"), 5)) {
@@ -1846,14 +2043,20 @@ export async function loadTranscriptMessages(
     );
     if (found[0]) parsed = await parseCodexFile(found[0], roots.codexSessionsDir);
   } else if (provider === "agy") {
-    const file = path.join(
-      roots.antigravityBrainDir,
-      externalSessionId,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    if (fs.existsSync(file)) parsed = await parseAntigravityTranscript(file, [cwd]);
+    for (const brainDir of [roots.antigravityBrainDir, roots.antigravityCliBrainDir]) {
+      if (!brainDir) continue;
+      const file = path.join(
+        brainDir,
+        externalSessionId,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      if (fs.existsSync(file)) {
+        parsed = await parseAntigravityTranscript(file, [cwd]);
+        break;
+      }
+    }
   }
 
   if (!parsed) return null;

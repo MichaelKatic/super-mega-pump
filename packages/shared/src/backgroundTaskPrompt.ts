@@ -1,4 +1,4 @@
-import type { ManagedProcess } from "@pump/shared";
+import type { ManagedProcess } from "./types.js";
 
 const MAX_OUTPUT_CHARS = 6000;
 

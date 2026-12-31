@@ -22,6 +22,7 @@ describe("JetBrains-style dock layout store", () => {
       "explorer",
       "changes",
       "notes",
+      "background",
     ]);
     expect(docks.bottom.map((g) => g.activeToolId)).toEqual(["run", "terminal"]);
   });

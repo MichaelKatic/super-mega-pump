@@ -268,7 +268,7 @@ async function summarizeIssueWithLocalModel(
   try {
     const { stdout } = await execFileAsync(
       "claude",
-      ["--print", "--output-format", "text", "--model", "haiku", prompt],
+      ["--print", "--output-format", "text", "--model", "haiku", "--no-session-persistence", prompt],
       { timeout: 18_000, windowsHide: true, maxBuffer: 512 * 1024 },
     );
     const trimmed = (stdout ?? "").trim();

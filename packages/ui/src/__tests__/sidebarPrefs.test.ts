@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { historyLimitOptionsWith } from "../components/Sidebar.js";
+import { historyLimitOptionsWith } from "../lib/sidebarLimits.js";
 import { useSidebarPrefsStore } from "../store/useSidebarPrefsStore.js";
 
 describe("Sidebar preferences store (project sections, activity tab, unread)", () => {

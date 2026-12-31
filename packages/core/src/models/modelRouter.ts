@@ -24,6 +24,7 @@ import {
   type ProviderUsageResult,
 } from "./planUsage.js";
 import { describeGooglePlan, detectAgyPlan, type AgyPlanInfo } from "./agyPlan.js";
+import { isHeavyAnalysisPrompt } from "./analysisEscalation.js";
 
 const AGY_PLAN_CACHE_KEY = "agy_plan_cache";
 const AGY_PLAN_TTL_MS = 6 * 60 * 60 * 1000;
@@ -564,7 +565,39 @@ export class ModelRoutingManager {
 
   getModelById(modelId: string): ModelCatalogEntry | undefined {
     const id = LEGACY_MODEL_IDS[modelId] ?? modelId;
-    return MODEL_CATALOG.find((m) => m.id === id || m.modelName === id);
+    const exact = MODEL_CATALOG.find(
+      (m) => m.id === id || m.modelName === id,
+    );
+    if (exact) return exact;
+    const lower = id.toLowerCase();
+    // Match versioned provider slugs like "claude-opus-5-5" or "gemini-4-neon-high"
+    return MODEL_CATALOG.find(
+      (m) =>
+        lower.startsWith(`${m.modelName.toLowerCase()}-`) ||
+        (m.provider === "claude" &&
+          lower.startsWith(`claude-${m.modelName.toLowerCase()}`)) ||
+        lower === m.displayName.toLowerCase(),
+    );
+  }
+
+  /**
+   * Default catalog model for a provider when a session runs on that provider
+   * without an explicit same-provider routing pick (e.g. continuing an imported
+   * Antigravity/Claude/Codex session).
+   */
+  getDefaultModelForProvider(
+    provider: ProviderId,
+  ): ModelCatalogEntry | undefined {
+    const defaultIds: Record<ProviderId, string> = {
+      agy: "agy:gemini-4-neon",
+      claude: "claude:sonnet",
+      codex: "codex:gpt-6.2-sol",
+      ollama: "ollama:qwen3-coder",
+    };
+    return (
+      this.getModelById(defaultIds[provider]) ??
+      MODEL_CATALOG.find((m) => m.provider === provider)
+    );
   }
 
   /**
@@ -716,16 +749,31 @@ export class ModelRoutingManager {
 
   /**
    * SMP Model Selection: picks the model that will do the work for a chat's first prompt,
-   * from the enabled task rules. Planning-style prompts go to the Code Planning rule;
+   * from the enabled task rules. Heavy multi-file analysis prompts escalate to a frontier
+   * model (Deep Debugging / Code Planning), planning prompts go to Code Planning, and
    * everything else to Simple Coding. (The "task:pump_routing" rule's own model is the
    * selector, not the executor.)
    */
   selectModelForPrompt(prompt: string): ModelCatalogEntry | undefined {
+    const tasks = this.listTasks();
+    const enabled = (idOrKey: string) =>
+      tasks.some(
+        (t) => (t.id === idOrKey || t.taskKey === idOrKey) && t.enabled,
+      );
+
+    if (isHeavyAnalysisPrompt(prompt)) {
+      for (const taskKey of ["deep_debugging", "task:code_planning", "task:auto_code_review"]) {
+        if (!enabled(taskKey)) continue;
+        const candidate = this.getModelForTask(taskKey);
+        if (candidate?.tier === "frontier") return candidate;
+      }
+      const frontier = this.selectPowerfulModel(undefined, () => true);
+      if (frontier) return frontier;
+    }
+
     const planning = /\b(plan|design|architect(?:ure)?|roadmap|strategy|break ?down|approach)\b/i.test(
       prompt,
     );
-    const enabled = (id: string) =>
-      this.listTasks().some((t) => t.id === id && t.enabled);
     const taskId =
       planning && enabled("task:code_planning")
         ? "task:code_planning"
@@ -733,6 +781,58 @@ export class ModelRoutingManager {
     return (
       this.getModelForTask(taskId) ?? this.getModelForTask("task:pump_routing")
     );
+  }
+
+  /**
+   * Picks a more powerful (frontier-tier) installed and available model when a turn is
+   * analyzing many files or large amounts of code on a lighter model. Returns undefined
+   * when already on a frontier model or no stronger installed model is available.
+   */
+  selectPowerfulModel(
+    currentModelId: string | undefined,
+    isInstalled: (provider: ProviderId) => boolean,
+  ): ModelCatalogEntry | undefined {
+    const current = currentModelId ? this.getModelById(currentModelId) : undefined;
+    if (current?.tier === "frontier") return undefined;
+
+    const tasks = this.listTasks();
+    const candidates: ModelCatalogEntry[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (model: ModelCatalogEntry | undefined) => {
+      if (!model || model.tier !== "frontier" || seen.has(model.id)) return;
+      seen.add(model.id);
+      candidates.push(model);
+    };
+
+    // 1. User's configured frontier task rules (deep debugging, planning, auto review)
+    for (const key of ["deep_debugging", "task:code_planning", "task:auto_code_review"]) {
+      const rule = tasks.find(
+        (t) => (t.id === key || t.taskKey === key) && t.enabled,
+      );
+      if (rule) addCandidate(this.getModelById(rule.modelId));
+    }
+
+    // 2. Frontier fallback group order (user-customizable)
+    const frontierGroup = this.listFallbackGroups().find(
+      (g) => g.id === "fb:frontier",
+    );
+    for (const id of frontierGroup?.modelIds ?? []) {
+      addCandidate(this.getModelById(id));
+    }
+
+    // 3. Any remaining frontier models in the catalog
+    for (const m of MODEL_CATALOG) {
+      addCandidate(m);
+    }
+
+    for (const candidate of candidates) {
+      if (current && candidate.id === current.id) continue;
+      if (!isInstalled(candidate.provider)) continue;
+      if (!this.isModelAvailable(candidate)) continue;
+      return candidate;
+    }
+
+    return undefined;
   }
 
   updateTask(input: {

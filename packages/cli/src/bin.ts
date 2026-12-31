@@ -11,7 +11,13 @@ import {
   runAdapterTurn,
   startPumpDaemon,
 } from "@pump/core";
-import { describeChatWait, startSmpMcpServer, waitForOtherChats } from "@pump/mcp-server";
+import {
+  describeChatWait,
+  readChat,
+  searchChats,
+  startSmpMcpServer,
+  waitForOtherChats,
+} from "@pump/mcp-server";
 import { parseSmpArgs } from "./args.js";
 import { runImageCommand } from "./image.js";
 
@@ -31,6 +37,8 @@ Usage:
   smp mcp [options]                Start the Super Mega Pump MCP server
   smp wait-chats --session <id> [--all] [--max-wait <sec>]
                                    Block until this chat's other chats (project, or --all) finish
+  smp chats search "<words>" --session <id> [--all]   Search other chats (chat history)
+  smp chats read <chatId> --session <id> [--max <n>]  Read another chat for context
 
 Run options:
   --provider, -P <claude|codex|agy|ollama|auto>   Target provider (default: auto)
@@ -234,6 +242,29 @@ async function main(): Promise<number> {
       "Run this command again",
     ) + "\n");
     return outcome.status === "error" ? 1 : outcome.status === "done" ? 0 : 3;
+  }
+
+  if (cmd.kind === "chats") {
+    if (!cmd.arg) {
+      process.stderr.write(`smp chats ${cmd.action}: ${cmd.action === "read" ? "a chat id" : "a search query"} is required.\n`);
+      return 2;
+    }
+    try {
+      const text =
+        cmd.action === "read"
+          ? await readChat({ callerSessionId: cmd.sessionId ?? undefined, chatId: cmd.arg, maxMessages: cmd.max })
+          : await searchChats({
+              callerSessionId: cmd.sessionId ?? undefined,
+              query: cmd.arg,
+              scope: cmd.scope,
+              limit: cmd.max,
+            });
+      process.stdout.write(text.replace(/smp_read_chat \(chatId\)/g, "`smp chats read <chatId>`") + "\n");
+      return 0;
+    } catch (err) {
+      process.stderr.write(`smp chats: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
   }
 
   if (cmd.kind === "mcp") {

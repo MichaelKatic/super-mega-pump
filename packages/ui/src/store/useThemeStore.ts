@@ -25,6 +25,7 @@ export type ColorThemeId =
 export type SettingsCategoryId =
   | "display"
   | "chat"
+  | "dictionary"
   | "code"
   | "issues"
   | "links"
@@ -626,3 +627,19 @@ export const useThemeStore = create<ThemeStoreState>((set, get) => ({
     set({ openIssueCount: Math.max(0, count) });
   },
 }));
+
+// Desktop: the native right-click menu ("Edit dictionary…") asks to open a
+// settings page.
+{
+  const b =
+    typeof window === "undefined"
+      ? undefined
+      : (window as unknown as {
+          pumpDesktop?: {
+            onOpenSettings?: (l: (p: { category: string }) => void) => () => void;
+          };
+        }).pumpDesktop;
+  b?.onOpenSettings?.(({ category }) => {
+    useThemeStore.getState().openSettingsModal(category as SettingsCategoryId);
+  });
+}

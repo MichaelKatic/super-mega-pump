@@ -9,15 +9,15 @@ export const IMPORT_TOOLS: Array<{
   id: ImportToolId;
   label: string;
   cli: string[];
-  dataDir: (r: ScraperRoots) => string;
+  dataDirs: (r: ScraperRoots) => Array<string | undefined>;
 }> = [
-  { id: "claude", label: "Claude Code", cli: ["claude"], dataDir: (r) => r.claudeProjectsDir },
-  { id: "codex", label: "OpenAI Codex", cli: ["codex"], dataDir: (r) => r.codexSessionsDir },
+  { id: "claude", label: "Claude Code", cli: ["claude"], dataDirs: (r) => [r.claudeProjectsDir] },
+  { id: "codex", label: "OpenAI Codex", cli: ["codex"], dataDirs: (r) => [r.codexSessionsDir] },
   {
     id: "antigravity",
     label: "Google Antigravity",
     cli: ["antigravity", "agy"],
-    dataDir: (r) => r.antigravityBrainDir,
+    dataDirs: (r) => [r.antigravityBrainDir, r.antigravityCliBrainDir],
   },
 ];
 
@@ -75,7 +75,7 @@ function onPath(names: string[]): boolean {
 
 export function detectImportTools(roots: ScraperRoots, prefs: ImportPrefs): ImportToolStatus[] {
   return IMPORT_TOOLS.map((t) => {
-    const hasData = fs.existsSync(t.dataDir(roots));
+    const hasData = t.dataDirs(roots).some((d) => typeof d === "string" && d.length > 0 && fs.existsSync(d));
     return {
       id: t.id,
       label: t.label,
@@ -93,6 +93,9 @@ export function applyPrefsToRoots(base: ScraperRoots, prefs: ImportPrefs): Scrap
   const out = { ...base };
   if (!isImportEnabled(prefs, "claude")) out.claudeProjectsDir = none;
   if (!isImportEnabled(prefs, "codex")) out.codexSessionsDir = none;
-  if (!isImportEnabled(prefs, "antigravity")) out.antigravityBrainDir = none;
+  if (!isImportEnabled(prefs, "antigravity")) {
+    out.antigravityBrainDir = none;
+    out.antigravityCliBrainDir = none;
+  }
   return out;
 }

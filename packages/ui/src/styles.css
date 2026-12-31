@@ -192,6 +192,66 @@ html[data-mode="light"] .smp-tabs-scroll::-webkit-scrollbar-thumb:hover {
   animation: smp-icon-color-wipe 1.8s linear infinite;
 }
 
+/* Star badge spin while a starred chat is working. Same 2s cycle as smp-icon-jump:
+   a counter-clockwise wind-up tween, a hard spin that speeds up and then slows, a
+   small bobble as it settles, then rest until the next cycle. The spin ends on a
+   whole number of turns (1080deg), so the loop restarts without a visible jump. */
+@keyframes smp-star-spin {
+  0% {
+    transform: rotate(0deg);
+    animation-timing-function: ease-in-out;
+  }
+  /* 0% - 16%: wind-up, rotating counter-clockwise */
+  16% {
+    transform: rotate(-50deg);
+    animation-timing-function: cubic-bezier(0.55, 0, 1, 0.45);
+  }
+  /* 16% - 34%: speed up into the spin (lines up with the icon's launch) */
+  34% {
+    transform: rotate(480deg);
+    animation-timing-function: cubic-bezier(0, 0.55, 0.45, 1);
+  }
+  /* 34% - 50%: slow down, overshooting the rest angle a little */
+  50% {
+    transform: rotate(1096deg);
+    animation-timing-function: ease-in-out;
+  }
+  /* 50% - 63%: bobble that dies away */
+  54% {
+    transform: rotate(1072deg);
+    animation-timing-function: ease-in-out;
+  }
+  57.5% {
+    transform: rotate(1085deg);
+    animation-timing-function: ease-in-out;
+  }
+  60.5% {
+    transform: rotate(1077.5deg);
+    animation-timing-function: ease-in-out;
+  }
+  63% {
+    transform: rotate(1081deg);
+    animation-timing-function: ease-in-out;
+  }
+  /* 65% - 100%: rest until the next cycle */
+  65%,
+  100% {
+    transform: rotate(1080deg);
+  }
+}
+
+.smp-star-spin {
+  transform-origin: 50% 50%;
+  will-change: transform;
+  animation: smp-star-spin 2s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .smp-star-spin {
+    animation: none;
+  }
+}
+
 /* One-shot variants: lock in a model with a single jump and color blast. */
 @keyframes smp-icon-blast-once {
   0% {
@@ -1079,6 +1139,18 @@ html[data-theme="chatgpt"] .bg-fuchsia-500\/20 {
 .smp-composer .ProseMirror ol { list-style: decimal; padding-left: 1.5rem; margin: 0.15rem 0; }
 .smp-composer .ProseMirror li > p { margin: 0; }
 .smp-composer .ProseMirror li::marker { color: #94a3b8; }
+.smp-composer .smp-multi-caret {
+  display: inline-block;
+  width: 0;
+  height: 1.15em;
+  margin-left: -1px;
+  vertical-align: text-bottom;
+  border-left: 2px solid var(--smp-accent, #22d3ee);
+  pointer-events: none;
+  animation: smp-multi-caret-blink 1.05s steps(1) infinite;
+}
+.smp-composer .smp-multi-range { background: rgba(34, 211, 238, 0.28); }
+@keyframes smp-multi-caret-blink { 50% { opacity: 0; } }
 .smp-composer .ProseMirror blockquote {
   margin: 0.2rem 0;
   padding-left: 0.75rem;
@@ -1137,3 +1209,6 @@ html[data-theme="slate-mono"] {
 img[data-smp-message-image]::selection {
   background: rgba(34, 211, 238, 0.4);
 }
+
+.smp-find-match { background: rgba(250, 204, 21, 0.28); border-radius: 2px; color: transparent; }
+.smp-find-current { background: rgba(251, 146, 60, 0.55); border-radius: 2px; color: transparent; }

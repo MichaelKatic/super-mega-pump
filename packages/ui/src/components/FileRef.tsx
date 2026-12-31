@@ -44,6 +44,19 @@ export function toProjectRelative(raw: string, rootPath: string | undefined): st
   return p.startsWith("..") || p.startsWith("/") ? null : p;
 }
 
+/** Folder a message names (e.g. "built it in `C:\proj\site\`"); bare file names in it resolve there. */
+export const FileBaseDirContext = React.createContext<string | null>(null);
+
+/** The first backticked absolute folder path (ending in a slash) in a message, or null. */
+export function baseDirOf(text: string): string | null {
+  return /`([A-Za-z]:[\\/][^`\n]*[\\/])`/.exec(text)?.[1] ?? null;
+}
+
+/** Resolves a bare file name against the message's folder; paths with folders are left alone. */
+export function resolveAgainstBaseDir(path: string, baseDir: string | null): string {
+  return baseDir && !/[\\/]/.test(path) ? baseDir + path : path;
+}
+
 const MENU_ITEM =
   "flex w-full items-center gap-2 px-3 py-1.5 text-left transition hover:bg-slate-800 hover:text-white";
 
@@ -134,7 +147,9 @@ export const FileRef: React.FC<{ path: string; display: string; code?: boolean }
   const rootPath = usePumpStore((s) => s.projects.find((p) => p.id === s.activeProjectId)?.rootPath);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-  const rel = toProjectRelative(path, rootPath);
+  const baseDir = React.useContext(FileBaseDirContext);
+  // A bare name the message places in a folder opens that folder's file, not the project-root one.
+  const rel = toProjectRelative(resolveAgainstBaseDir(path, baseDir), rootPath);
   const codeCls = "rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[0.85em] text-cyan-200";
 
   if (!rel || !activeProjectId) {

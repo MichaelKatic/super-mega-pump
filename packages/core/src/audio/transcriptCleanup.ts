@@ -277,7 +277,7 @@ export async function runCleanupModel(
     case "claude":
       return runSpawn(
         "claude",
-        ["--print", "--output-format", "text", "--model", model.modelName],
+        ["--print", "--output-format", "text", "--model", model.modelName, "--no-session-persistence"],
         prompt,
         timeout,
       );

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filePathOf, linkifyFiles, toProjectRelative } from "../components/FileRef.js";
+import { baseDirOf, filePathOf, linkifyFiles, resolveAgainstBaseDir, toProjectRelative } from "../components/FileRef.js";
 
 const refs = (text: string) =>
   linkifyFiles(text, "k")
@@ -23,5 +23,14 @@ describe("file references", () => {
     expect(toProjectRelative("C:\\proj\\src\\a.ts", "C:\\proj")).toBe("src/a.ts");
     expect(toProjectRelative("C:\\other\\a.ts", "C:\\proj")).toBeNull();
     expect(toProjectRelative("../a.ts", "C:\\proj")).toBeNull();
+  });
+
+  it("resolves a bare file name against the folder the message names", () => {
+    const dir = baseDirOf("I built it in `C:\\proj\\site\\`. Open `index.html`.");
+    expect(dir).toBe("C:\\proj\\site\\");
+    const abs = resolveAgainstBaseDir("index.html", dir);
+    expect(toProjectRelative(abs, "C:\\proj")).toBe("site/index.html");
+    expect(resolveAgainstBaseDir("src/a.ts", dir)).toBe("src/a.ts");
+    expect(resolveAgainstBaseDir("index.html", null)).toBe("index.html");
   });
 });

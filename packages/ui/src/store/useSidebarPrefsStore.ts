@@ -1,6 +1,9 @@
-import { create } from "zustand";
+import { createHmrStore } from "./hmrStore.js";
 
 export type SidebarTabMode = "projects" | "chats" | "activity";
+
+/** How the "New chat" project picker orders projects. */
+export type NewChatProjectSort = "activity" | "alpha";
 
 export interface ProjectSectionGroup {
   id: string;
@@ -20,6 +23,7 @@ interface PersistedSidebarPrefs {
    * new side chat from it).
    */
   expandedSideChatParents: Record<string, true>;
+  newChatProjectSort: NewChatProjectSort;
 }
 
 const STORAGE_KEY = "smp-sidebar-prefs-v1";
@@ -70,6 +74,8 @@ function normalizePrefs(
       !Array.isArray(parsed.expandedSideChatParents)
         ? parsed.expandedSideChatParents
         : {},
+    newChatProjectSort:
+      parsed.newChatProjectSort === "alpha" ? "alpha" : "activity",
   };
 }
 
@@ -119,11 +125,12 @@ export interface SidebarPrefsState extends PersistedSidebarPrefs {
   markAllSessionsRead: () => void;
   toggleSideChatsExpanded: (parentSessionId: string) => void;
   expandSideChats: (parentSessionId: string) => void;
+  setNewChatProjectSort: (sort: NewChatProjectSort) => void;
 }
 
 const initial = loadPrefs();
 
-export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
+export const useSidebarPrefsStore = createHmrStore<SidebarPrefsState>("sidebarPrefs", (set, get) => {
   const commit = (partial: Partial<PersistedSidebarPrefs>) => {
     const state = get();
     const next: PersistedSidebarPrefs = {
@@ -136,6 +143,8 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
         partial.activityCategoryLimit ?? state.activityCategoryLimit,
       expandedSideChatParents:
         partial.expandedSideChatParents ?? state.expandedSideChatParents,
+      newChatProjectSort:
+        partial.newChatProjectSort ?? state.newChatProjectSort,
     };
     savePrefs(next);
     set(next);
@@ -148,6 +157,11 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
     unreadSessionIds: initial?.unreadSessionIds ?? {},
     activityCategoryLimit: initial?.activityCategoryLimit ?? 5,
     expandedSideChatParents: initial?.expandedSideChatParents ?? {},
+    newChatProjectSort: initial?.newChatProjectSort ?? "activity",
+
+    setNewChatProjectSort(sort) {
+      commit({ newChatProjectSort: sort });
+    },
 
     setSidebarTab(tab) {
       commit({ sidebarTab: tab });
@@ -245,7 +259,7 @@ export const useSidebarPrefsStore = create<SidebarPrefsState>((set, get) => {
       commit({ unreadSessionIds: {} });
     },
   };
-});
+}, Boolean(import.meta.hot));
 
 // Asynchronously hydrate from disk-backed ~/.super-mega-pump/ui-prefs.json (never blocks renderer)
 if (typeof window !== "undefined") {

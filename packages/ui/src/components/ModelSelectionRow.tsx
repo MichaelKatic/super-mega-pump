@@ -12,6 +12,7 @@ const SOURCE_TITLE: Record<ModelRoutingInfo["source"], string> = {
   user_choice: "Your choice",
   prompt_mention: "Named in your message",
   fallback: "Fallback (usage limit)",
+  auto_escalation: "Auto-escalated (heavy analysis)",
 };
 
 /** Cycles provider logos upward, one after another, while SMP decides. */
@@ -138,10 +139,18 @@ export const ModelSelectionRow: React.FC<{
           </div>
           {routing.ruleDescription && <div>{routing.ruleDescription}</div>}
           {routing.fallbackFrom && (
-            <div className="text-amber-300">
-              {routing.fallbackFrom.reason}, so SMP moved to the next model in
-              {routing.fallbackGroupLabel ? ` “${routing.fallbackGroupLabel}”` : " its fallback group"}
-              {" "}(wanted {routing.fallbackFrom.displayName}).
+            <div className={routing.source === "auto_escalation" ? "text-cyan-300" : "text-amber-300"}>
+              {routing.source === "auto_escalation" ? (
+                <>
+                  Switched from {routing.fallbackFrom.displayName} — {routing.fallbackFrom.reason}.
+                </>
+              ) : (
+                <>
+                  {routing.fallbackFrom.reason}, so SMP moved to the next model in
+                  {routing.fallbackGroupLabel ? ` “${routing.fallbackGroupLabel}”` : " its fallback group"}
+                  {" "}(wanted {routing.fallbackFrom.displayName}).
+                </>
+              )}
             </div>
           )}
         </div>

@@ -52,7 +52,7 @@ function readDaemonState(): { port: number; token: string } | null {
 }
 
 /** Minimal RPC client over the daemon's main WebSocket (broadcast events are ignored). */
-class DaemonRpc {
+export class DaemonRpc {
   private ws: WebSocket | null = null;
   private seq = 1;
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();

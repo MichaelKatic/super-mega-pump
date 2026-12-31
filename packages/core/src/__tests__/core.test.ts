@@ -673,7 +673,7 @@ describe("MultiToolCollector + Folders + Starring + DragDrop Ordering", () => {
       expect(sorted[1]?.id).toBe(s2.id);
       expect(s3.folderId).toBeNull();
 
-      // Verify pruneNoiseSessions removes previously imported "reply OK" sessions
+      // Verify pruneNoiseSessions removes previously imported "reply OK" and auto-titler sessions
       const noisy = store.createSession({
         projectId: proj.id,
         provider: "claude",
@@ -682,8 +682,49 @@ describe("MultiToolCollector + Folders + Starring + DragDrop Ordering", () => {
         source: "external_cli",
         originTool: "claude_code",
       });
-      expect(store.pruneNoiseSessions()).toBe(1);
+      const titlerByTitle = store.createSession({
+        projectId: proj.id,
+        provider: "claude",
+        title: "Write a short, specific title (3 to 7 words) for the conversation below.",
+        cwd: projDir,
+        source: "external_cli",
+        originTool: "claude_code",
+      });
+      const titlerAlreadyRenamed = store.createSession({
+        projectId: proj.id,
+        provider: "claude",
+        title: "Stuck chats backup and daemon abort",
+        cwd: projDir,
+        source: "external_cli",
+        originTool: "claude_code",
+      });
+      store.appendEvent(titlerAlreadyRenamed.id, "user_message", {
+        text: "Write a short, specific title (3 to 7 words) for the conversation below.\nNo quotes, no trailing punctuation.",
+        importedFrom: "claude_code",
+      });
+      store.appendEvent(titlerAlreadyRenamed.id, "assistant_message", {
+        text: "Stuck chats backup and daemon abort",
+        importedFrom: "claude_code",
+      });
+      // Real conversation discussing the titler bug must NOT be pruned
+      const realDiscussingBug = store.createSession({
+        projectId: proj.id,
+        provider: "claude",
+        title: "Fix duplicate title sessions",
+        cwd: projDir,
+        source: "external_cli",
+        originTool: "claude_code",
+      });
+      store.appendEvent(realDiscussingBug.id, "user_message", {
+        text: "Why do I see Write a short, specific title (3 to 7 words) everywhere?",
+        importedFrom: "claude_code",
+      });
+
+      expect(store.pruneNoiseSessions()).toBe(3);
       expect(store.getSession(noisy.id)).toBeNull();
+      expect(store.getSession(titlerByTitle.id)).toBeNull();
+      expect(store.getSession(titlerAlreadyRenamed.id)).toBeNull();
+      expect(store.getSession(realDiscussingBug.id)).not.toBeNull();
     } finally {
       db.close();
     }

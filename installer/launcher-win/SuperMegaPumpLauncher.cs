@@ -5,6 +5,7 @@ using System.IO;
 using System.Management;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -13,6 +14,9 @@ using System.Windows.Forms;
 internal static class SuperMegaPumpLauncher
 {
     private const int ViteDevPort = 5197;
+    private const int StartupWatchTimeoutMs = 180000;
+    private const int InFlightLaunchGraceSeconds = 180;
+    private const int RelaunchMutexWaitMs = 30000;
     private const int AF_INET = 2;
     private const int AF_INET6 = 23;
     private const int TCP_TABLE_OWNER_PID_LISTENER = 3;
@@ -58,6 +62,7 @@ internal static class SuperMegaPumpLauncher
         public int ParentPid;
         public string Name;
         public string CommandLine;
+        public DateTime? CreatedUtc;
     }
 
     [STAThread]
@@ -134,154 +139,216 @@ internal static class SuperMegaPumpLauncher
             string desktopStatePath = Path.Combine(pumpHome, "desktop.json");
 
             // Fast path: if this is a normal launch (not --relaunch / --force-restart),
-            // focus or self-heal an already-running healthy Super Mega Pump instance instead
-            // of spawning a second Electron Forge server that would collide on port 5197.
+            // focus an already-running healthy Super Mega Pump instance immediately without
+            // waiting on the startup mutex or spawning a second Electron Forge server.
             if (!isRelaunch && !forceRestart)
             {
-                DesktopState state = ReadDesktopState(desktopStatePath);
-                if (state != null && state.Pid > 0 && IsProcessAlive(state.Pid) &&
-                    state.ControlPort > 0 && !string.IsNullOrEmpty(state.Token))
+                if (TryFocusRunningInstance(projectRoot, desktopStatePath))
                 {
-                    if (TryFocusViaControlEndpoint(state))
+                    return 0;
+                }
+            }
+
+            // Serialize all launches for this project root with a named mutex so two overlapping
+            // launches can never race through Electron Forge's preStart (which deletes .vite/
+            // before checking port 5197, wiping preload.js out from under the first instance).
+            string mutexName = BuildLaunchMutexName(projectRoot);
+            Mutex startupMutex = null;
+            bool ownsMutex = false;
+            try
+            {
+                startupMutex = new Mutex(false, mutexName);
+                int mutexWaitMs = (!isRelaunch && !forceRestart) ? StartupWatchTimeoutMs : RelaunchMutexWaitMs;
+                Stopwatch mutexSw = Stopwatch.StartNew();
+
+                while (!ownsMutex)
+                {
+                    try
+                    {
+                        ownsMutex = startupMutex.WaitOne(250);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        // Previous launcher exited abnormally; we now hold the mutex.
+                        ownsMutex = true;
+                    }
+
+                    if (ownsMutex) break;
+
+                    // While waiting for an in-progress launch to finish, check if the window
+                    // just came up healthy so we can focus it immediately.
+                    if (!isRelaunch && !forceRestart && TryFocusRunningInstance(projectRoot, desktopStatePath))
+                    {
+                        return 0;
+                    }
+
+                    if (mutexSw.ElapsedMilliseconds >= mutexWaitMs)
+                    {
+                        if (!isRelaunch && !forceRestart)
+                        {
+                            TryFocusRunningInstance(projectRoot, desktopStatePath);
+                            return 0;
+                        }
+                        break;
+                    }
+                }
+
+                // Re-check after acquiring the mutex: another launcher may have just finished
+                // starting the app, or an electron-forge start (e.g. from `pnpm dev` or a
+                // previously killed launcher) may still be building Vite bundles in the background.
+                if (!isRelaunch && !forceRestart)
+                {
+                    if (TryFocusRunningInstance(projectRoot, desktopStatePath))
+                    {
+                        return 0;
+                    }
+
+                    if (WaitForInFlightLaunchIfAny(projectRoot, desktopStatePath))
                     {
                         return 0;
                     }
                 }
 
-                // Legacy fallback: handle a healthy Electron instance started before desktop.json
-                // existed, as long as it has an actual visible window handle.
-                if (TryFocusLegacyHealthyWindow(projectRoot))
+                string privateNodeDir = Path.Combine(projectRoot, ".smp", "node");
+                bool hasPrivateNode = File.Exists(Path.Combine(privateNodeDir, "node.exe"));
+                string pnpmCmd = FindPnpm(hasPrivateNode ? privateNodeDir : null);
+                if (pnpmCmd == null)
                 {
-                    return 0;
+                    MessageBox.Show(
+                        "Could not find pnpm in PATH.\n\nPlease install Node.js and pnpm (or run installer\\install-windows.bat).",
+                        "Super Mega Pump",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return 1;
                 }
-            }
 
-            string privateNodeDir = Path.Combine(projectRoot, ".smp", "node");
-            bool hasPrivateNode = File.Exists(Path.Combine(privateNodeDir, "node.exe"));
-            string pnpmCmd = FindPnpm(hasPrivateNode ? privateNodeDir : null);
-            if (pnpmCmd == null)
-            {
-                MessageBox.Show(
-                    "Could not find pnpm in PATH.\n\nPlease install Node.js and pnpm (or run installer\\install-windows.bat).",
-                    "Super Mega Pump",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
+                RotateOldLogs(pumpHome);
+                string logPath = Path.Combine(
+                    pumpHome,
+                    "launcher-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log"
                 );
-                return 1;
-            }
 
-            RotateOldLogs(pumpHome);
-            string logPath = Path.Combine(
-                pumpHome,
-                "launcher-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log"
-            );
+                AppendLauncherLog(logPath, "Starting Super Mega Pump launcher (relaunch=" + isRelaunch + ", forceRestart=" + forceRestart + ", waitPid=" + waitPid + ", ownsMutex=" + ownsMutex + ")");
 
-            AppendLauncherLog(logPath, "Starting Super Mega Pump launcher (relaunch=" + isRelaunch + ", forceRestart=" + forceRestart + ", waitPid=" + waitPid + ")");
-
-            // On --relaunch, wait gracefully for the old Electron process and port 5197 to clear.
-            if (isRelaunch)
-            {
-                WaitForCleanShutdown(waitPid, 5500, logPath);
-            }
-
-            // Pre-flight check: if port 5197 is still occupied or a stale/hung SMP Electron
-            // process is left behind, clean up the stale Electron/Forge process tree
-            // (strictly preserving pump-daemon and its active AI sessions).
-            string conflictError;
-            if (!EnsurePortAndStaleProcessesCleared(projectRoot, desktopStatePath, waitPid, logPath, out conflictError))
-            {
-                AppendLauncherLog(logPath, "Aborting launch: " + conflictError);
-                MessageBox.Show(
-                    conflictError + "\n\nLog file:\n" + logPath,
-                    "Super Mega Pump",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
-                return 1;
-            }
-
-            long launchStartUnixMs = GetUnixTimeMs();
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
-                Arguments = "/c \"\"" + pnpmCmd + "\" --filter @pump/desktop start >> \"" + logPath + "\" 2>&1\"",
-                WorkingDirectory = projectRoot,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-            };
-
-            // A private Node 22 (installed by the installer when the system Node is unsupported or
-            // missing) goes first in PATH for Super Mega Pump only; the user's own Node is untouched.
-            if (hasPrivateNode)
-            {
-                string curPath = psi.EnvironmentVariables["PATH"] ?? string.Empty;
-                psi.EnvironmentVariables["PATH"] = privateNodeDir + Path.PathSeparator + curPath;
-            }
-
-            // Strip inherited npm/pnpm lifecycle vars so pnpm always resolves the workspace root
-            var keysToRemove = new List<string>();
-            foreach (System.Collections.DictionaryEntry entry in psi.EnvironmentVariables)
-            {
-                string k = entry.Key as string;
-                if (k != null && (k.Equals("INIT_CWD", StringComparison.OrdinalIgnoreCase) ||
-                                  k.StartsWith("npm_", StringComparison.OrdinalIgnoreCase) ||
-                                  k.StartsWith("PNPM_", StringComparison.OrdinalIgnoreCase)))
+                // On --relaunch, wait gracefully for the old Electron process and port 5197 to clear.
+                if (isRelaunch)
                 {
-                    keysToRemove.Add(k);
+                    WaitForCleanShutdown(waitPid, 5500, logPath);
                 }
-            }
-            foreach (string k in keysToRemove)
-            {
-                psi.EnvironmentVariables.Remove(k);
-            }
 
-            Process cmdProc = Process.Start(psi);
-            if (cmdProc == null)
-            {
-                MessageBox.Show(
-                    "Failed to start Super Mega Pump launcher process.",
-                    "Super Mega Pump",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
-                return 1;
-            }
-
-            // Watch startup briefly so immediate failures (port errors, broken build, missing deps)
-            // are surfaced clearly to the user instead of failing silently in a hidden log file.
-            Stopwatch watch = Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < 12000)
-            {
-                if (cmdProc.HasExited)
+                // Pre-flight check: if port 5197 is still occupied or a stale/hung SMP Electron/Forge
+                // process is left behind, clean up the stale Electron/Forge process tree
+                // (strictly preserving pump-daemon and its active AI sessions).
+                string conflictError;
+                if (!EnsurePortAndStaleProcessesCleared(projectRoot, desktopStatePath, waitPid, logPath, out conflictError))
                 {
-                    if (cmdProc.ExitCode != 0)
+                    AppendLauncherLog(logPath, "Aborting launch: " + conflictError);
+                    MessageBox.Show(
+                        conflictError + "\n\nLog file:\n" + logPath,
+                        "Super Mega Pump",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return 1;
+                }
+
+                long launchStartUnixMs = GetUnixTimeMs();
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
+                    Arguments = "/c \"\"" + pnpmCmd + "\" --filter @pump/desktop start >> \"" + logPath + "\" 2>&1\"",
+                    WorkingDirectory = projectRoot,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                };
+
+                // A private Node 22 (installed by the installer when the system Node is unsupported or
+                // missing) goes first in PATH for Super Mega Pump only; the user's own Node is untouched.
+                if (hasPrivateNode)
+                {
+                    string curPath = psi.EnvironmentVariables["PATH"] ?? string.Empty;
+                    psi.EnvironmentVariables["PATH"] = privateNodeDir + Path.PathSeparator + curPath;
+                }
+
+                // Strip inherited npm/pnpm lifecycle vars so pnpm always resolves the workspace root
+                var keysToRemove = new List<string>();
+                foreach (System.Collections.DictionaryEntry entry in psi.EnvironmentVariables)
+                {
+                    string k = entry.Key as string;
+                    if (k != null && (k.Equals("INIT_CWD", StringComparison.OrdinalIgnoreCase) ||
+                                      k.StartsWith("npm_", StringComparison.OrdinalIgnoreCase) ||
+                                      k.StartsWith("PNPM_", StringComparison.OrdinalIgnoreCase)))
                     {
-                        string tail = ReadCleanLogTail(logPath, 22);
-                        MessageBox.Show(
-                            "Super Mega Pump failed to launch (exit code " + cmdProc.ExitCode + ").\n\n" +
-                            tail + "\n\nFull log:\n" + logPath,
-                            "Super Mega Pump",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Error
-                        );
-                        return cmdProc.ExitCode;
+                        keysToRemove.Add(k);
                     }
-                    return 0;
                 }
-
-                DesktopState freshState = ReadDesktopState(desktopStatePath);
-                if (freshState != null && freshState.StartedAt >= launchStartUnixMs - 1500 &&
-                    freshState.ControlPort > 0 && IsDesktopHealthOk(freshState.ControlPort))
+                foreach (string k in keysToRemove)
                 {
-                    return 0;
+                    psi.EnvironmentVariables.Remove(k);
                 }
 
-                Thread.Sleep(250);
-            }
+                Process cmdProc = Process.Start(psi);
+                if (cmdProc == null)
+                {
+                    MessageBox.Show(
+                        "Failed to start Super Mega Pump launcher process.",
+                        "Super Mega Pump",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return 1;
+                }
 
-            return 0;
+                // Hold the startup mutex until Electron writes a healthy desktop.json (normally ~6s,
+                // or longer under heavy CPU/disk contention) or the launch process exits with an error.
+                // This prevents a second launch from starting electron-forge while Vite is still building.
+                Stopwatch watch = Stopwatch.StartNew();
+                while (watch.ElapsedMilliseconds < StartupWatchTimeoutMs)
+                {
+                    if (cmdProc.HasExited)
+                    {
+                        if (cmdProc.ExitCode != 0)
+                        {
+                            string tail = ReadCleanLogTail(logPath, 22);
+                            MessageBox.Show(
+                                "Super Mega Pump failed to launch (exit code " + cmdProc.ExitCode + ").\n\n" +
+                                tail + "\n\nFull log:\n" + logPath,
+                                "Super Mega Pump",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Error
+                            );
+                            return cmdProc.ExitCode;
+                        }
+                        return 0;
+                    }
+
+                    DesktopState freshState = ReadDesktopState(desktopStatePath);
+                    if (freshState != null && freshState.StartedAt >= launchStartUnixMs - 1500 &&
+                        freshState.ControlPort > 0 && IsDesktopHealthOk(freshState.ControlPort))
+                    {
+                        return 0;
+                    }
+
+                    Thread.Sleep(250);
+                }
+
+                AppendLauncherLog(logPath, "Startup watch reached " + StartupWatchTimeoutMs + "ms before desktop.json reported healthy; releasing launch mutex");
+                return 0;
+            }
+            finally
+            {
+                if (startupMutex != null)
+                {
+                    if (ownsMutex)
+                    {
+                        try { startupMutex.ReleaseMutex(); } catch { }
+                    }
+                    try { startupMutex.Dispose(); } catch { }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -430,6 +497,171 @@ internal static class SuperMegaPumpLauncher
         }
     }
 
+    private static string BuildLaunchMutexName(string projectRoot)
+    {
+        string normalized = Path.GetFullPath(projectRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            .ToLowerInvariant();
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(normalized));
+            var sb = new StringBuilder("Local\\SuperMegaPump.Launcher.");
+            for (int i = 0; i < 8 && i < hash.Length; i++)
+            {
+                sb.Append(hash[i].ToString("x2"));
+            }
+            return sb.ToString();
+        }
+    }
+
+    private static bool TryFocusRunningInstance(string projectRoot, string desktopStatePath)
+    {
+        DesktopState state = ReadDesktopState(desktopStatePath);
+        if (state != null && state.Pid > 0 && IsProcessAlive(state.Pid) &&
+            state.ControlPort > 0 && !string.IsNullOrEmpty(state.Token))
+        {
+            if (TryFocusViaControlEndpoint(state))
+            {
+                return true;
+            }
+        }
+
+        // Legacy fallback: handle a healthy Electron instance started before desktop.json
+        // existed, as long as it has an actual visible window handle.
+        return TryFocusLegacyHealthyWindow(projectRoot);
+    }
+
+    private static bool WaitForInFlightLaunchIfAny(string projectRoot, string desktopStatePath)
+    {
+        Dictionary<int, ProcNode> procs = QueryProcesses();
+        HashSet<int> protectedPids = CollectSelfAndAncestors(Process.GetCurrentProcess().Id, procs);
+        List<ProcNode> inFlight = FindRecentInFlightDesktopLaunches(projectRoot, procs, protectedPids);
+        if (inFlight.Count == 0)
+        {
+            return false;
+        }
+
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < StartupWatchTimeoutMs)
+        {
+            if (TryFocusRunningInstance(projectRoot, desktopStatePath))
+            {
+                return true;
+            }
+
+            // Check if at least one of the tracked in-flight launch processes is still alive
+            // and within the startup grace window.
+            DateTime nowUtc = DateTime.UtcNow;
+            bool anyStillInFlight = false;
+            foreach (ProcNode node in inFlight)
+            {
+                if (!IsProcessAlive(node.Pid)) continue;
+                if (node.CreatedUtc.HasValue &&
+                    (nowUtc - node.CreatedUtc.Value).TotalSeconds > InFlightLaunchGraceSeconds)
+                {
+                    continue;
+                }
+                anyStillInFlight = true;
+                break;
+            }
+
+            if (!anyStillInFlight)
+            {
+                // Previous in-flight launch either exited (failed) or exceeded grace window (hung).
+                // One final check in case it finished right as its wrapper exited.
+                return TryFocusRunningInstance(projectRoot, desktopStatePath);
+            }
+
+            Thread.Sleep(250);
+        }
+
+        return TryFocusRunningInstance(projectRoot, desktopStatePath);
+    }
+
+    private static List<ProcNode> FindRecentInFlightDesktopLaunches(
+        string projectRoot,
+        Dictionary<int, ProcNode> procs,
+        HashSet<int> protectedPids
+    )
+    {
+        var matches = new List<ProcNode>();
+        DateTime nowUtc = DateTime.UtcNow;
+        foreach (ProcNode node in procs.Values)
+        {
+            if (protectedPids.Contains(node.Pid)) continue;
+            if (!IsSmpDesktopLaunchProcess(node, procs, projectRoot)) continue;
+            if (node.CreatedUtc.HasValue &&
+                (nowUtc - node.CreatedUtc.Value).TotalSeconds <= InFlightLaunchGraceSeconds)
+            {
+                matches.Add(node);
+            }
+        }
+        return matches;
+    }
+
+    private static HashSet<int> CollectSelfAndAncestors(int startPid, Dictionary<int, ProcNode> procs)
+    {
+        var set = new HashSet<int>();
+        int curr = startPid;
+        for (int depth = 0; depth < 16 && curr > 0; depth++)
+        {
+            if (!set.Add(curr)) break;
+            ProcNode node;
+            if (!procs.TryGetValue(curr, out node)) break;
+            if (node.ParentPid <= 0 || node.ParentPid == curr) break;
+            curr = node.ParentPid;
+        }
+        return set;
+    }
+
+    private static bool IsSmpDesktopLaunchProcess(
+        ProcNode node,
+        Dictionary<int, ProcNode> procs,
+        string projectRoot
+    )
+    {
+        if (node == null || IsDaemonProcess(node)) return false;
+        string name = (node.Name ?? string.Empty).ToLowerInvariant();
+        string cmd = node.CommandLine ?? string.Empty;
+        if (string.IsNullOrEmpty(cmd)) return false;
+
+        if (name == "node.exe")
+        {
+            bool isForge = cmd.IndexOf("electron-forge", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (isForge && IsSmpProjectProcess(node, projectRoot)) return true;
+            if (cmd.IndexOf("@pump/desktop", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                cmd.IndexOf("start", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        if (name == "pnpm.exe" || name == "cmd.exe")
+        {
+            if (cmd.IndexOf("@pump/desktop", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                cmd.IndexOf("start", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            if (cmd.IndexOf("electron-forge", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                cmd.IndexOf("start", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                BelongsToSmpDesktopTree(node.Pid, procs, projectRoot))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        if (name == "electron.exe")
+        {
+            return IsSmpProjectProcess(node, projectRoot) &&
+                   cmd.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
+        return false;
+    }
+
     private static bool TryFocusLegacyHealthyWindow(string projectRoot)
     {
         try
@@ -500,12 +732,8 @@ internal static class SuperMegaPumpLauncher
         bool hasStaleDesktopPid = staleState != null && staleState.Pid > 0 && IsProcessAlive(staleState.Pid);
         bool hasWaitPidAlive = waitPid > 0 && IsProcessAlive(waitPid);
 
-        if (portPids.Count == 0 && !hasStaleDesktopPid && !hasWaitPidAlive)
-        {
-            return true;
-        }
-
         Dictionary<int, ProcNode> procs = QueryProcesses();
+        HashSet<int> protectedPids = CollectSelfAndAncestors(Process.GetCurrentProcess().Id, procs);
         var seedPids = new HashSet<int>();
 
         foreach (int listenerPid in portPids)
@@ -535,15 +763,20 @@ internal static class SuperMegaPumpLauncher
             seedPids.Add(waitPid);
         }
 
-        // Also catch any orphaned headless SMP electron.exe main process from this workspace
+        // Also catch any orphaned headless SMP electron.exe or leftover electron-forge/pnpm
+        // launch processes from this workspace (even if port 5197 wasn't bound yet).
         foreach (ProcNode node in procs.Values)
         {
-            if (string.Equals(node.Name, "electron.exe", StringComparison.OrdinalIgnoreCase) &&
-                IsSmpProjectProcess(node, projectRoot) &&
-                (node.CommandLine == null || node.CommandLine.IndexOf("--type=", StringComparison.OrdinalIgnoreCase) < 0))
+            if (protectedPids.Contains(node.Pid)) continue;
+            if (IsSmpDesktopLaunchProcess(node, procs, projectRoot))
             {
                 seedPids.Add(node.Pid);
             }
+        }
+
+        if (portPids.Count == 0 && !hasStaleDesktopPid && !hasWaitPidAlive && seedPids.Count == 0)
+        {
+            return true;
         }
 
         if (seedPids.Count == 0)
@@ -551,8 +784,7 @@ internal static class SuperMegaPumpLauncher
             return true;
         }
 
-        HashSet<int> toKill = CollectSafeDesktopProcessTree(seedPids, procs, projectRoot);
-        toKill.Remove(Process.GetCurrentProcess().Id);
+        HashSet<int> toKill = CollectSafeDesktopProcessTree(seedPids, procs, projectRoot, protectedPids);
 
         if (toKill.Count > 0)
         {
@@ -588,15 +820,31 @@ internal static class SuperMegaPumpLauncher
         Stopwatch sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < 5000)
         {
-            if (GetTcpListeningPids(ViteDevPort).Count == 0)
+            bool portFree = GetTcpListeningPids(ViteDevPort).Count == 0;
+            bool allKilledDead = true;
+            foreach (int pid in toKill)
             {
-                AppendLauncherLog(logPath, "Port " + ViteDevPort + " released after " + sw.ElapsedMilliseconds + "ms");
+                if (IsProcessAlive(pid))
+                {
+                    allKilledDead = false;
+                    break;
+                }
+            }
+            if (portFree && allKilledDead)
+            {
+                AppendLauncherLog(logPath, "Port " + ViteDevPort + " and stale processes released after " + sw.ElapsedMilliseconds + "ms");
                 return true;
             }
             Thread.Sleep(150);
         }
 
         List<int> remaining = GetTcpListeningPids(ViteDevPort);
+        if (remaining.Count == 0)
+        {
+            AppendLauncherLog(logPath, "Port " + ViteDevPort + " is free (some terminated child processes took >5000ms to exit)");
+            return true;
+        }
+
         conflictError =
             "Port " + ViteDevPort + " is still occupied after cleanup (PIDs: " +
             string.Join(", ", remaining.ConvertAll(delegate(int id) { return id.ToString(); }).ToArray()) + ").";
@@ -645,7 +893,8 @@ internal static class SuperMegaPumpLauncher
     private static HashSet<int> CollectSafeDesktopProcessTree(
         HashSet<int> seedPids,
         Dictionary<int, ProcNode> procs,
-        string projectRoot
+        string projectRoot,
+        HashSet<int> protectedPids
     )
     {
         // Build parent -> children adjacency map
@@ -665,12 +914,14 @@ internal static class SuperMegaPumpLauncher
         var roots = new HashSet<int>();
         foreach (int seed in seedPids)
         {
+            if (protectedPids.Contains(seed)) continue;
             int top = seed;
             for (int depth = 0; depth < 8; depth++)
             {
                 ProcNode curr;
                 if (!procs.TryGetValue(top, out curr)) break;
                 if (curr.ParentPid <= 0 || curr.ParentPid == top) break;
+                if (protectedPids.Contains(curr.ParentPid)) break;
 
                 ProcNode parent;
                 if (!procs.TryGetValue(curr.ParentPid, out parent)) break;
@@ -692,7 +943,7 @@ internal static class SuperMegaPumpLauncher
         while (queue.Count > 0)
         {
             int pid = queue.Dequeue();
-            if (result.Contains(pid)) continue;
+            if (result.Contains(pid) || protectedPids.Contains(pid)) continue;
 
             ProcNode node;
             if (procs.TryGetValue(pid, out node) && IsDaemonProcess(node))
@@ -707,7 +958,7 @@ internal static class SuperMegaPumpLauncher
             {
                 foreach (int kid in kids)
                 {
-                    if (!result.Contains(kid))
+                    if (!result.Contains(kid) && !protectedPids.Contains(kid))
                     {
                         queue.Enqueue(kid);
                     }
@@ -739,7 +990,7 @@ internal static class SuperMegaPumpLauncher
         try
         {
             using (var searcher = new ManagementObjectSearcher(
-                "SELECT ProcessId, ParentProcessId, Name, CommandLine FROM Win32_Process"))
+                "SELECT ProcessId, ParentProcessId, Name, CommandLine, CreationDate FROM Win32_Process"))
             using (ManagementObjectCollection results = searcher.Get())
             {
                 foreach (ManagementBaseObject obj in results)
@@ -750,12 +1001,23 @@ internal static class SuperMegaPumpLauncher
                         int ppid = Convert.ToInt32(obj["ParentProcessId"]);
                         string name = obj["Name"] as string ?? string.Empty;
                         string cmd = obj["CommandLine"] as string ?? string.Empty;
+                        DateTime? createdUtc = null;
+                        string rawCreated = obj["CreationDate"] as string;
+                        if (!string.IsNullOrEmpty(rawCreated))
+                        {
+                            try
+                            {
+                                createdUtc = ManagementDateTimeConverter.ToDateTime(rawCreated).ToUniversalTime();
+                            }
+                            catch { }
+                        }
                         map[pid] = new ProcNode
                         {
                             Pid = pid,
                             ParentPid = ppid,
                             Name = name,
                             CommandLine = cmd,
+                            CreatedUtc = createdUtc,
                         };
                     }
                     catch { }

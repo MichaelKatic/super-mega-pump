@@ -1,5 +1,5 @@
 import React from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import type { PumpTransport } from "@pump/shared";
 import { PumpApp } from "@pump/ui";
 import "@pump/ui/styles.css";
@@ -7,6 +7,7 @@ import "@pump/ui/styles.css";
 declare global {
   interface Window {
     pumpDesktop?: PumpTransport;
+    __smpReactRoot?: Root;
   }
 }
 
@@ -53,7 +54,11 @@ if (!desktopTransport) {
   document.getElementById("smp-boot-splash")?.remove();
 }
 
-createRoot(document.getElementById("root")!).render(
+const rootContainer = document.getElementById("root")!;
+const root = window.__smpReactRoot ?? createRoot(rootContainer);
+window.__smpReactRoot = root;
+
+root.render(
   <React.StrictMode>
     <RootErrorBoundary>
       {desktopTransport ? (

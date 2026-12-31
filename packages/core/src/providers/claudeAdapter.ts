@@ -136,6 +136,9 @@ export function parseClaudeStreamLine(
         subtype: data.subtype ?? "init",
         model: data.model ?? null,
         sessionId: data.session_id ?? null,
+        ...(typeof data.task_id === "string" && data.task_id
+          ? { taskId: data.task_id }
+          : {}),
       },
     });
     return out;
@@ -515,6 +518,19 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
     let interrupted = false;
     let exited = false;
     let completionTimer: ReturnType<typeof setTimeout> | null = null;
+    // A background command Claude started in an earlier turn can finish right as a
+    // resumed session starts. The CLI then reports an orphan `task_notification` (with
+    // no matching `task_started` in this process) and runs an extra empty turn with its
+    // own `result` before running the user's turn.
+    // Normal long-running Bash/subagent tools inside this turn also emit `task_started`
+    // followed by `task_notification` inline before their `tool_result`, with NO extra
+    // `result` — those must not increment `notificationTurnsPending` or the process
+    // would stay wedged forever waiting for more stream-json stdin.
+    const inTurnTaskIds = new Set<string>();
+    let inTurnTasksPending = 0;
+    let notificationTurnsPending = 0;
+    let ownResultSeen = false;
+    let notificationIdleTimer: ReturnType<typeof setTimeout> | null = null;
     let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
     const pendingControlInputs = new Map<
       string,
@@ -532,6 +548,10 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
         clearTimeout(completionTimer);
         completionTimer = null;
       }
+      if (notificationIdleTimer) {
+        clearTimeout(notificationIdleTimer);
+        notificationIdleTimer = null;
+      }
       if (exitGraceTimer) {
         clearTimeout(exitGraceTimer);
         exitGraceTimer = null;
@@ -548,6 +568,20 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
         }
       }
       options.callbacks.onExit(code, wasInterrupted);
+    };
+
+    const scheduleCompletion = (completionCode: number) => {
+      if (!child.stdin.destroyed) {
+        child.stdin.end();
+      }
+      // If Claude spawned a background process (e.g. a dev server) that holds
+      // stdout/stderr open or keeps the CLI alive after emitting `result`,
+      // complete the turn cleanly after a short grace period without killing the server.
+      if (!completionTimer) {
+        completionTimer = setTimeout(() => {
+          finishRun(completionCode, false, true);
+        }, 1500);
+      }
     };
 
     const rl = readline.createInterface({ input: child.stdout });
@@ -612,19 +646,69 @@ export class ClaudeCodeAdapter implements ProviderAdapter {
             }
           }
           options.callbacks.onEvent(item.eventType, item.payload);
+          const indicatesFollowupTurn =
+            (item.eventType === "session_started" && item.payload.subtype === "init") ||
+            item.eventType === "text_delta" ||
+            item.eventType === "thinking_delta" ||
+            item.eventType === "assistant_message" ||
+            item.eventType === "tool_call" ||
+            item.eventType === "tool_result" ||
+            item.eventType === "approval_request" ||
+            item.eventType === "question_prompt";
+          if (notificationIdleTimer && indicatesFollowupTurn) {
+            clearTimeout(notificationIdleTimer);
+            notificationIdleTimer = null;
+          }
+          if (item.eventType === "session_started") {
+            const subtype = item.payload.subtype;
+            const taskId =
+              typeof item.payload.taskId === "string" ? item.payload.taskId : undefined;
+            if (subtype === "task_started") {
+              if (taskId) inTurnTaskIds.add(taskId);
+              inTurnTasksPending += 1;
+              continue;
+            }
+            if (subtype === "task_notification") {
+              // Ignore notifications for tasks started during this same turn (e.g. normal
+              // Bash/Agent calls); those complete inline before tool_result and never emit
+              // a separate `result` event.
+              const matchedInTurn = taskId
+                ? inTurnTaskIds.delete(taskId) ||
+                  (inTurnTaskIds.size === 0 && inTurnTasksPending > 0)
+                : inTurnTasksPending > 0;
+              if (matchedInTurn) {
+                inTurnTasksPending = Math.max(0, inTurnTasksPending - 1);
+                continue;
+              }
+              if (!ownResultSeen) {
+                notificationTurnsPending += 1;
+                if (completionTimer) {
+                  clearTimeout(completionTimer);
+                  completionTimer = null;
+                }
+              }
+              continue;
+            }
+          }
           if (item.eventType === "session_completed") {
-            if (!child.stdin.destroyed) {
-              child.stdin.end();
-            }
-            // If Claude spawned a background process (e.g. a dev server) that holds
-            // stdout/stderr open or keeps the CLI alive after emitting `result`,
-            // complete the turn cleanly after a short grace period without killing the server.
             const completionCode = item.payload.isError ? 1 : 0;
-            if (!completionTimer) {
-              completionTimer = setTimeout(() => {
-                finishRun(completionCode, false, true);
-              }, 1500);
+            if (notificationTurnsPending > 0 && !ownResultSeen) {
+              notificationTurnsPending -= 1;
+              // Still waiting for the user's own turn to finish. Guard with an idle timer
+              // in case Claude folded the notification into this same turn and emits no
+              // follow-up turn.
+              if (notificationIdleTimer) clearTimeout(notificationIdleTimer);
+              notificationIdleTimer = setTimeout(() => {
+                notificationIdleTimer = null;
+                if (exited) return;
+                ownResultSeen = true;
+                notificationTurnsPending = 0;
+                scheduleCompletion(completionCode);
+              }, 4000);
+              continue;
             }
+            ownResultSeen = true;
+            scheduleCompletion(completionCode);
           }
         }
       }

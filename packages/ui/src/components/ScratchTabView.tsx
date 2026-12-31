@@ -1,3 +1,4 @@
+import { handleCodeKey, langOfPath } from "../lib/codeEditKeys.js";
 import React, { memo, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Check, Copy, FilePenLine, Save } from "lucide-react";
@@ -86,17 +87,7 @@ export const ScratchTabView: React.FC<{
       }
       return;
     }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const target = e.currentTarget;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-      const next = value.slice(0, start) + "  " + value.slice(end);
-      updateScratchContent(tabId, next);
-      requestAnimationFrame(() => {
-        target.selectionStart = target.selectionEnd = start + 2;
-      });
-    }
+    handleCodeKey(e, langOfPath(title));
   };
 
   return (

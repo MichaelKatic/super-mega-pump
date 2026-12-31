@@ -4,9 +4,9 @@ import { resolveImageSrc } from "../lib/imageSource.js";
 import { useImageViewerStore } from "../store/useImageViewerStore.js";
 import { Check, Copy } from "lucide-react";
 import { HighlightedCode } from "./HighlightedCode.js";
-import { FileRef, fileUrlToPath, filePathOf, linkifyFiles } from "./FileRef.js";
+import { FileBaseDirContext, FileRef, baseDirOf, fileUrlToPath, filePathOf, linkifyFiles } from "./FileRef.js";
 
-export const ImageIdPrefixContext = React.createContext<string>("");
+const ImageIdPrefixContext = React.createContext<string>("");
 
 const MarkdownImage: React.FC<{ alt: string; src: string }> = memo(({ alt, src }) => {
   const prefix = useContext(ImageIdPrefixContext);
@@ -354,8 +354,10 @@ export const MarkdownMessage: React.FC<{
   imageIdPrefix?: string;
 }> = memo(({ text, className = "", emphasizeText, imageIdPrefix = "" }) => {
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
+  const baseDir = useMemo(() => baseDirOf(text), [text]);
 
   return (
+    <FileBaseDirContext.Provider value={baseDir}>
     <ImageIdPrefixContext.Provider value={imageIdPrefix}>
     <div className={`space-y-2 text-sm leading-relaxed text-slate-200 ${className}`}>
       {blocks.map((block, idx) => {
@@ -467,5 +469,6 @@ export const MarkdownMessage: React.FC<{
       })}
     </div>
     </ImageIdPrefixContext.Provider>
+    </FileBaseDirContext.Provider>
   );
 });

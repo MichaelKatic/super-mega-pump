@@ -7,6 +7,8 @@ export interface AttachedImageDraft {
   dataUrl: string;
   thumbnailDataUrl: string;
   base64: string;
+  /** Set when editing an already-saved queued image so it isn't rewritten to disk. */
+  savedPath?: string;
 }
 
 /** Stored form: dataUrl is rebuilt from base64 on load to halve the size. */
@@ -103,7 +105,9 @@ void (async () => {
           if (dirtyKeys.has(k) || merged[k]) return;
           const list = (vals[i] ?? []).map((img) => ({
             ...img,
-            dataUrl: `data:${img.mimeType};base64,${img.base64}`,
+            dataUrl: img.base64
+              ? `data:${img.mimeType};base64,${img.base64}`
+              : img.thumbnailDataUrl,
           }));
           if (list.length > 0) merged[k] = list;
         });

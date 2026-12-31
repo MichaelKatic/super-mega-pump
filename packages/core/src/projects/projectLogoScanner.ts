@@ -294,7 +294,7 @@ async function pickBestLogoWithAi(
   try {
     const { stdout } = await execFileAsync(
       "claude",
-      ["--print", "--output-format", "text", "--model", "haiku", prompt],
+      ["--print", "--output-format", "text", "--model", "haiku", "--no-session-persistence", prompt],
       { timeout: 10_000, windowsHide: true, maxBuffer: 64 * 1024 },
     );
     const answer = (stdout ?? "").trim().replace(/^["'`]+|["'`]+$/g, "");

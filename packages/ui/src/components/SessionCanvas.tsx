@@ -9,12 +9,16 @@ import React, {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
+  Activity,
   AlertTriangle,
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  ExternalLink,
+  History,
   FileCheck2,
   Flame,
   GitBranch,
@@ -41,10 +45,13 @@ import {
   User,
   Wrench,
   X,
+  XCircle,
   Zap,
 } from "lucide-react";
 import type {
+  BackgroundProcessMessageRef,
   ChatImageAttachment,
+  ChatReferencePayload,
   JournalEvent,
   ModelCatalogEntry,
   OriginTool,
@@ -86,6 +93,7 @@ import {
 } from "./DecisionPromptCard.js";
 import { startPcmRecorder, type PcmRecorder } from "../lib/pcmRecorder.js";
 import { resolveImageSrc } from "../lib/imageSource.js";
+import { resolveLiveActivityDisplay } from "../lib/liveActivity.js";
 import {
   collapseRepeats,
   joinTranscript,
@@ -110,8 +118,17 @@ import {
   encodeWav,
   WHISPER_SAMPLE_RATE,
 } from "../lib/wav.js";
+import { resolveModelDisplayLabel } from "../lib/modelLabels.js";
+import {
+  groupConsecutiveTools,
+  type WorkGroupDisplayItem,
+  type WorkGroupEntry,
+  type WorkGroupToolItem,
+} from "../lib/workGroups.js";
 import { MarkdownMessage } from "./MarkdownMessage.js";
 import { OriginIcon, ProviderBrandIcon } from "./OriginIcon.js";
+import { HeaderProjectBadge } from "./HeaderProjectBadge.js";
+import { useSyncedIconAnimation } from "../lib/iconAnimationSync.js";
 import { ModelSelectionRow } from "./ModelSelectionRow.js";
 import { useModalLayer } from "../hooks/useModalLayer.js";
 
@@ -314,25 +331,30 @@ const MIC_MASK = `url("data:image/svg+xml;utf8,${encodeURIComponent(
 )}")`;
 
 /** Mic icon that jumps and color-blasts like a project icon while a chat is working. */
-const WorkingMicIcon: React.FC = () => (
-  <span className="smp-working-icon-jump relative inline-flex h-3.5 w-3.5 items-center justify-center">
-    <Mic className="h-3.5 w-3.5 text-slate-600" />
-    <span
-      aria-hidden
-      className="smp-working-icon-wipe pointer-events-none absolute inset-0"
-      style={{
-        WebkitMaskImage: MIC_MASK,
-        maskImage: MIC_MASK,
-        WebkitMaskSize: "contain",
-        maskSize: "contain",
-        WebkitMaskRepeat: "no-repeat",
-        maskRepeat: "no-repeat",
-        WebkitMaskPosition: "center",
-        maskPosition: "center",
-      }}
-    />
-  </span>
-);
+const WorkingMicIcon: React.FC = () => {
+  const syncRef = useSyncedIconAnimation(true);
+  return (
+    <span ref={syncRef} className="inline-flex shrink-0 items-center justify-center">
+      <span className="smp-working-icon-jump relative inline-flex h-3.5 w-3.5 items-center justify-center">
+        <Mic className="h-3.5 w-3.5 text-slate-600" />
+        <span
+          aria-hidden
+          className="smp-working-icon-wipe pointer-events-none absolute inset-0"
+          style={{
+            WebkitMaskImage: MIC_MASK,
+            maskImage: MIC_MASK,
+            WebkitMaskSize: "contain",
+            maskSize: "contain",
+            WebkitMaskRepeat: "no-repeat",
+            maskRepeat: "no-repeat",
+            WebkitMaskPosition: "center",
+            maskPosition: "center",
+          }}
+        />
+      </span>
+    </span>
+  );
+};
 
 const COMPOSER_FOCUS_KEY = "smp:composer-focused";
 
@@ -417,16 +439,7 @@ interface MessageImageView {
   savedPath?: string;
 }
 
-type ToolDisplayItem = {
-  kind: "tool";
-  key: string;
-  toolName: string;
-  input: unknown;
-  result?: string;
-  isError?: boolean;
-  startedAt?: number;
-  finishedAt?: number;
-};
+type ToolDisplayItem = WorkGroupToolItem;
 
 type DisplayItem =
   | {
@@ -444,9 +457,10 @@ type DisplayItem =
       thinking?: string;
       model?: string;
       provider?: string;
+      backgroundProcess?: BackgroundProcessMessageRef;
     }
   | ToolDisplayItem
-  | { kind: "tool_group"; key: string; tools: ToolDisplayItem[] }
+  | WorkGroupDisplayItem
   | {
       kind: "question";
       key: string;
@@ -464,33 +478,8 @@ type DisplayItem =
       input: unknown;
       resolution?: { approved: boolean; text: string };
     }
-  | { kind: "error"; key: string; message: string };
-
-function groupConsecutiveTools(items: DisplayItem[]): DisplayItem[] {
-  const out: DisplayItem[] = [];
-  let currentTools: ToolDisplayItem[] = [];
-
-  const flushTools = () => {
-    if (currentTools.length === 0) return;
-    out.push({
-      kind: "tool_group",
-      key: `tool-group-${currentTools[0]!.key}`,
-      tools: currentTools,
-    });
-    currentTools = [];
-  };
-
-  for (const item of items) {
-    if (item.kind === "tool") {
-      currentTools.push(item);
-    } else {
-      flushTools();
-      out.push(item);
-    }
-  }
-  flushTools();
-  return out;
-}
+  | { kind: "error"; key: string; message: string }
+  | ({ kind: "chat_ref"; key: string } & ChatReferencePayload);
 
 export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
   const items: DisplayItem[] = [];
@@ -498,6 +487,8 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
   let streamingThinking = "";
   let streamingModel: string | undefined;
   let streamingProvider: string | undefined;
+  let turnModel: string | undefined;
+  let turnProvider: string | undefined;
 
   const flushStream = (keySuffix: string) => {
     if (streamingText || streamingThinking) {
@@ -521,6 +512,8 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
     switch (ev.type) {
       case "user_message": {
         flushStream(`u-${ev.seq}`);
+        turnModel = undefined;
+        turnProvider = undefined;
         const inResponseTo =
           typeof p.inResponseTo === "string" && p.inResponseTo ? p.inResponseTo : null;
         if (inResponseTo) {
@@ -551,49 +544,85 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
         break;
       }
 
+      case "session_started":
+        if (typeof p.model === "string" && p.model) turnModel = p.model;
+        if (typeof p.provider === "string" && p.provider) turnProvider = p.provider;
+        break;
+
       case "text_delta":
         streamingText += String(p.text ?? "");
-        if (typeof p.model === "string" && p.model) streamingModel = p.model;
-        if (typeof p.provider === "string" && p.provider) streamingProvider = p.provider;
+        if (typeof p.model === "string" && p.model) {
+          streamingModel = p.model;
+          turnModel = p.model;
+        }
+        if (typeof p.provider === "string" && p.provider) {
+          streamingProvider = p.provider;
+          turnProvider = p.provider;
+        }
         break;
 
       case "thinking_delta":
         streamingThinking += String(p.text ?? "");
         break;
 
-      case "assistant_message":
+      case "assistant_message": {
         // Prefer full assistant message block over duplicate deltas
         streamingText = "";
+        const rawBg = p.backgroundProcess;
+        const backgroundProcess: BackgroundProcessMessageRef | undefined =
+          rawBg &&
+          typeof rawBg === "object" &&
+          typeof (rawBg as Record<string, unknown>).processId === "string" &&
+          typeof (rawBg as Record<string, unknown>).commandLine === "string"
+            ? (rawBg as BackgroundProcessMessageRef)
+            : undefined;
+        const resolvedModel =
+          (typeof p.model === "string" && p.model) ||
+          streamingModel ||
+          turnModel ||
+          undefined;
+        const resolvedProvider =
+          (typeof p.provider === "string" && p.provider) ||
+          streamingProvider ||
+          turnProvider ||
+          undefined;
+        if (resolvedModel) turnModel = resolvedModel;
+        if (resolvedProvider) turnProvider = resolvedProvider;
         items.push({
           kind: "assistant",
           key: `ev-${ev.seq}`,
           seq: ev.seq,
           text: String(p.text ?? ""),
           thinking: streamingThinking || undefined,
-          model:
-            (typeof p.model === "string" && p.model) ||
-            streamingModel ||
-            undefined,
-          provider:
-            (typeof p.provider === "string" && p.provider) ||
-            streamingProvider ||
-            undefined,
+          model: resolvedModel,
+          provider: resolvedProvider,
+          backgroundProcess,
         });
         streamingThinking = "";
         streamingModel = undefined;
         streamingProvider = undefined;
         break;
+      }
 
-      case "tool_call":
+      case "tool_call": {
         flushStream(`t-${ev.seq}`);
+        const callModel =
+          (typeof p.model === "string" && p.model) || turnModel || undefined;
+        const callProvider =
+          (typeof p.provider === "string" && p.provider) || turnProvider || undefined;
+        if (callModel) turnModel = callModel;
+        if (callProvider) turnProvider = callProvider;
         items.push({
           kind: "tool",
           key: `ev-${ev.seq}`,
           toolName: String(p.toolName ?? "tool"),
           input: p.input ?? {},
           startedAt: ev.createdAt,
+          model: callModel,
+          provider: callProvider,
         });
         break;
+      }
 
       case "tool_result": {
         const lastTool = [...items].reverse().find((x) => x.kind === "tool");
@@ -649,6 +678,24 @@ export function buildDisplayItems(events: JournalEvent[]): DisplayItem[] {
           input: p.input ?? {},
         });
         break;
+
+      case "chat_reference": {
+        if (typeof p.sessionId !== "string" || !p.sessionId) break;
+        flushStream(`c-${ev.seq}`);
+        items.push({
+          kind: "chat_ref",
+          key: `ev-${ev.seq}`,
+          sessionId: p.sessionId,
+          title: String(p.title ?? "Untitled chat"),
+          projectId: String(p.projectId ?? ""),
+          projectName: String(p.projectName ?? ""),
+          sameProject: p.sameProject !== false,
+          ...(typeof p.externalUrl === "string" && p.externalUrl.startsWith("https://")
+            ? { externalUrl: p.externalUrl }
+            : {}),
+        });
+        break;
+      }
 
       case "error":
         flushStream(`e-${ev.seq}`);
@@ -1462,9 +1509,13 @@ const PermissionModePicker: React.FC<{
 });
 
 const ToolGroupCard: React.FC<{
-  tools: ToolDisplayItem[];
+  entries: WorkGroupEntry[];
   isWorking: boolean;
-}> = memo(({ tools, isWorking }) => {
+  sessionOrigin?: OriginTool;
+  sessionProvider?: ProviderId;
+  activeModel?: string | null;
+  modelCatalog?: ModelCatalogEntry[];
+}> = memo(({ entries, isWorking, sessionOrigin, sessionProvider, activeModel, modelCatalog }) => {
   const [open, setOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -1473,6 +1524,17 @@ const ToolGroupCard: React.FC<{
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [isWorking]);
+
+  const tools = useMemo(
+    () => entries.filter((e): e is ToolDisplayItem => e.kind === "tool"),
+    [entries],
+  );
+  const noteCount = useMemo(
+    () =>
+      entries.filter((e) => e.kind === "note" && e.text.trim().length > 0)
+        .length,
+    [entries],
+  );
 
   const firstStart = tools.find((t) => typeof t.startedAt === "number")?.startedAt;
   const lastEnd = [...tools]
@@ -1498,14 +1560,38 @@ const ToolGroupCard: React.FC<{
     : "Working";
 
   const errorCount = tools.filter((t) => t.isError).length;
+  const latestWithModel = [...entries]
+    .reverse()
+    .find((e) => Boolean(e.model || e.provider));
+  const groupModel = latestWithModel?.model ?? activeModel ?? undefined;
+  const groupProvider = latestWithModel?.provider ?? sessionProvider;
+  const modelLabel = resolveModelDisplayLabel(
+    groupModel,
+    groupProvider,
+    sessionOrigin,
+    modelCatalog,
+  );
 
   return (
-    <div className="py-0.5 text-[13px]">
+    <div
+      className="py-0.5 text-[13px]"
+      data-tool-model={modelLabel}
+      data-agent-notes={noteCount}
+    >
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
         className="group inline-flex max-w-full items-center gap-2 text-left text-slate-400 transition hover:text-slate-200"
       >
+        <ProviderBrandIcon
+          origin={sessionOrigin}
+          provider={groupProvider}
+          model={groupModel}
+          size="xs"
+          framed
+          working={isWorking}
+          title={`Model: ${modelLabel}`}
+        />
         <span className={`truncate ${isWorking ? "text-slate-300" : "text-slate-400"}`}>
           {isWorking ? currentTitle : "Work done"}
         </span>
@@ -1517,6 +1603,14 @@ const ToolGroupCard: React.FC<{
               {tools.length} {tools.length === 1 ? "step" : "steps"}
             </span>
           )
+        )}
+        {noteCount > 0 && (
+          <span
+            title={`Includes ${noteCount} mid-turn ${noteCount === 1 ? "note" : "notes"} from the agent`}
+            className="shrink-0 rounded-full bg-cyan-500/10 px-1.5 py-0.5 text-[11px] font-medium text-cyan-300/90 ring-1 ring-cyan-500/20"
+          >
+            {noteCount} {noteCount === 1 ? "agent note" : "agent notes"}
+          </span>
         )}
         {errorCount > 0 && (
           <span className="shrink-0 text-[11px] text-rose-400/90">
@@ -1531,10 +1625,33 @@ const ToolGroupCard: React.FC<{
       </button>
 
       {open && (
-        <div className="mt-2.5 space-y-2 pl-4">
-          {tools.map((t) => (
-            <ToolCard key={t.key} item={t} />
-          ))}
+        <div className="mt-2.5 space-y-2 pl-7">
+          {entries.map((entry) =>
+            entry.kind === "tool" ? (
+              <ToolCard key={entry.key} item={entry} />
+            ) : (
+              <div
+                key={entry.key}
+                className="rounded-md border-l-2 border-cyan-500/40 bg-slate-900/60 px-3 py-2 text-xs text-slate-300"
+              >
+                {entry.thinking && (
+                  <details
+                    className={`text-sm text-slate-500 ${entry.text.trim() ? "mb-1.5" : ""}`}
+                  >
+                    <summary className="cursor-pointer select-none hover:text-slate-300">
+                      Thinking
+                    </summary>
+                    <div className="mt-1 whitespace-pre-wrap leading-relaxed">
+                      {entry.thinking}
+                    </div>
+                  </details>
+                )}
+                {entry.text.trim() && (
+                  <MarkdownMessage text={entry.text} imageIdPrefix={entry.key} />
+                )}
+              </div>
+            ),
+          )}
           {isWorking && (
             <div className="animate-pulse pt-0.5 text-[13px] text-slate-500">
               Working
@@ -1606,6 +1723,106 @@ const LiveAiActivityRow: React.FC<{
   );
 });
 
+const BackgroundStartedMessageCard: React.FC<{
+  bgRef: BackgroundProcessMessageRef;
+}> = memo(({ bgRef }) => {
+  const liveProc = usePumpStore((s) =>
+    s.processes.find((p) => p.id === bgRef.processId),
+  );
+  const focusBackgroundProcess = usePumpStore((s) => s.focusBackgroundProcess);
+  const statusLabel = liveProc
+    ? liveProc.status === "running"
+      ? "running"
+      : liveProc.status === "exited"
+        ? "finished"
+        : `${liveProc.status} (exit ${liveProc.exitCode ?? "?"})`
+    : "closed";
+
+  return (
+    <button
+      type="button"
+      onClick={() => focusBackgroundProcess(bgRef)}
+      title={
+        liveProc
+          ? `Click to focus in Background processes: ${bgRef.commandLine}`
+          : `Click to view temporarily in Background processes: ${bgRef.commandLine}`
+      }
+      className="flex w-full max-w-2xl items-center gap-2.5 rounded-lg border border-amber-500/25 bg-[#0d1117] px-3 py-2 text-left text-xs transition hover:border-amber-400/50 hover:bg-slate-900/90"
+    >
+      {liveProc?.status === "running" ? (
+        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+      ) : liveProc?.status === "exited" ? (
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+      ) : liveProc ? (
+        <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+      ) : (
+        <Activity className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+      )}
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
+          <span>Background process started</span>
+          <span className="text-[10px] font-normal text-slate-500">· {statusLabel}</span>
+        </div>
+        <code className="mt-0.5 block truncate font-mono text-[11px] text-slate-400">
+          {bgRef.commandLine}
+        </code>
+      </div>
+      <span className="shrink-0 text-[10px] font-medium text-amber-300/90">
+        View in Background
+      </span>
+    </button>
+  );
+});
+
+/** "Using context from chat …": shown when the AI read another chat for context. */
+const ChatReferenceCard: React.FC<{
+  item: Extract<DisplayItem, { kind: "chat_ref" }>;
+}> = memo(({ item }) => {
+  const openChat = async () => {
+    const st = usePumpStore.getState();
+    if (item.projectId && st.activeProjectId !== item.projectId) {
+      await st.selectProject(item.projectId);
+    }
+    await usePumpStore.getState().selectSession(item.sessionId);
+  };
+  const where = item.sameProject
+    ? "from this project"
+    : item.projectName
+      ? `from project ${item.projectName}`
+      : "from another project";
+  return (
+    <div
+      className="chat-ref-card flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/[0.07] px-3 py-2 text-xs text-slate-300"
+      data-chat-ref={item.sessionId}
+    >
+      <History className="h-4 w-4 shrink-0 text-cyan-300" />
+      <span className="min-w-0 flex-1">
+        Using context from chat{" "}
+        <button
+          type="button"
+          onClick={() => void openChat()}
+          title="Open this chat"
+          className="font-semibold text-cyan-200 underline decoration-cyan-400/50 underline-offset-2 hover:text-white"
+        >
+          {item.title}
+        </button>{" "}
+        <span className="text-slate-500">{where} (chat history)</span>
+      </span>
+      {item.externalUrl && (
+        <a
+          href={item.externalUrl}
+          target="_blank"
+          rel="noreferrer"
+          title="Open on chatgpt.com"
+          className="inline-flex shrink-0 items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+        >
+          ChatGPT <ExternalLink className="h-3 w-3" />
+        </a>
+      )}
+    </div>
+  );
+});
+
 const MessageItemRow: React.FC<{
   item: DisplayItem;
   isLastItem?: boolean;
@@ -1613,6 +1830,8 @@ const MessageItemRow: React.FC<{
   sessionRunning?: boolean;
   sessionOrigin?: OriginTool;
   sessionProvider?: ProviderId;
+  activeModel?: string | null;
+  modelCatalog?: ModelCatalogEntry[];
   respondInput: (promptId: string, response: string, approved?: boolean) => Promise<void>;
   onQuickReply?: (text: string) => void;
   onStartSideChat?: (
@@ -1630,6 +1849,8 @@ const MessageItemRow: React.FC<{
   sessionRunning,
   sessionOrigin,
   sessionProvider,
+  activeModel,
+  modelCatalog,
   respondInput,
   onQuickReply,
   onStartSideChat,
@@ -1714,21 +1935,12 @@ const MessageItemRow: React.FC<{
   }
 
   if (item.kind === "assistant") {
-    const fallbackModelLabel =
-      item.model ??
-      (sessionOrigin === "antigravity"
-        ? "Google Gemini (Antigravity)"
-        : sessionOrigin === "codex"
-          ? "OpenAI Codex"
-          : sessionOrigin === "claude_code"
-            ? "Claude"
-            : sessionProvider === "agy"
-              ? "Google Gemini"
-              : sessionProvider === "codex"
-                ? "OpenAI"
-                : sessionProvider === "ollama"
-                  ? "Ollama (Local)"
-                  : "Claude");
+    const fallbackModelLabel = resolveModelDisplayLabel(
+      item.model ?? activeModel,
+      item.provider ?? sessionProvider,
+      sessionOrigin,
+      modelCatalog,
+    );
     return (
       <div className="group flex items-start gap-3" data-msg-seq={item.seq}>
         <div className="mt-0.5 shrink-0">
@@ -1743,16 +1955,18 @@ const MessageItemRow: React.FC<{
         </div>
         <div className="min-w-0 flex-1 space-y-2">
           {item.thinking && (
-            <details className="rounded-md border bg-[#0d1117] px-3 py-1.5 text-xs text-slate-400">
+            <details className="rounded-md border bg-[#0d1117] px-3 py-1.5 text-sm text-slate-400">
               <summary className="cursor-pointer select-none font-medium text-slate-300">
                 Thinking
               </summary>
-              <div className="mt-1.5 whitespace-pre-wrap text-[11px] leading-relaxed">
+              <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">
                 {item.thinking}
               </div>
             </details>
           )}
-          {(() => {
+          {item.backgroundProcess ? (
+            <BackgroundStartedMessageCard bgRef={item.backgroundProcess} />
+          ) : (() => {
             const decision =
               isLastItem && !sessionRunning && onQuickReply
                 ? extractDecisionPrompt(item.text)
@@ -1822,8 +2036,21 @@ const MessageItemRow: React.FC<{
   }
 
   if (item.kind === "tool_group") {
-    const isWorking = Boolean(sessionRunning) && Boolean(isLastItem);
-    return <ToolGroupCard tools={item.tools} isWorking={isWorking} />;
+    const hasPendingTool = item.entries.some(
+      (e) => e.kind === "tool" && e.result === undefined,
+    );
+    const isWorking =
+      Boolean(sessionRunning) && (Boolean(isLastItem) || hasPendingTool);
+    return (
+      <ToolGroupCard
+        entries={item.entries}
+        isWorking={isWorking}
+        sessionOrigin={sessionOrigin}
+        sessionProvider={sessionProvider}
+        activeModel={activeModel}
+        modelCatalog={modelCatalog}
+      />
+    );
   }
 
   if (item.kind === "question") {
@@ -1951,6 +2178,10 @@ const MessageItemRow: React.FC<{
     );
   }
 
+  if (item.kind === "chat_ref") {
+    return <ChatReferenceCard item={item} />;
+  }
+
   return (
     <div className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -2017,6 +2248,9 @@ export const SessionCanvas: React.FC = memo(() => {
   );
   const liveActivity = usePumpStore((s) =>
     s.activeSessionId ? s.activityBySession[s.activeSessionId] : undefined,
+  );
+  const lastSessionModel = usePumpStore((s) =>
+    s.activeSessionId ? s.lastModelBySession[s.activeSessionId] : undefined,
   );
 
   const draftKey = activeSessionId
@@ -2135,6 +2369,8 @@ export const SessionCanvas: React.FC = memo(() => {
     fallbackScrollHeight: number;
   } | null>(null);
   const lastScrollTopRef = useRef<number>(0);
+  /** First message row in view and its offset from the timeline top (see the resize anchor). */
+  const viewAnchorRef = useRef<{ key: string; offsetTop: number } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   const activeProject = useMemo(
@@ -2303,7 +2539,57 @@ export const SessionCanvas: React.FC = memo(() => {
       headKeys: nextHeadKeys,
       tailKey: nextTailKey,
     };
+    captureViewAnchor();
   }, [activeSessionId, visibleKeys, visibleItems.length]);
+
+  // Remember which message row is at the top of the view. Rows can grow after they are
+  // laid out (message images and markdown images load asynchronously and have no
+  // reserved size), and with native overflow-anchor off that growth above the view
+  // pushed the conversation down: the "little jump" after loading older messages.
+  const captureViewAnchor = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const containerTop = el.getBoundingClientRect().top;
+    const nodes = el.querySelectorAll<HTMLElement>("[data-msg-key]");
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > containerTop && node.dataset.msgKey) {
+        viewAnchorRef.current = {
+          key: node.dataset.msgKey,
+          offsetTop: rect.top - containerTop,
+        };
+        return;
+      }
+    }
+    viewAnchorRef.current = null;
+  }, []);
+
+  // Keep that row where it was when any message row changes height, so late-loading
+  // content above the view never moves what the user is reading.
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const anchor = viewAnchorRef.current;
+      if (!anchor) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(anchor.key)
+          : anchor.key.replace(/["\\]/g, "\\$&");
+      const node = el.querySelector<HTMLElement>(`[data-msg-key="${escaped}"]`);
+      if (!node) return;
+      const offsetTop = node.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      const delta = offsetTop - anchor.offsetTop;
+      if (Math.abs(delta) >= 0.5) {
+        el.scrollTop += delta;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+      captureViewAnchor();
+    });
+    el.querySelectorAll<HTMLElement>("[data-msg-key]").forEach((n) => ro.observe(n));
+    return () => ro.disconnect();
+  }, [activeSessionId, visibleKeys, captureViewAnchor]);
 
   const triggerLoadOlder = useCallback(() => {
     if (hiddenCount > 0) {
@@ -2322,6 +2608,7 @@ export const SessionCanvas: React.FC = memo(() => {
     const curTop = el.scrollTop;
     const scrolledUp = curTop < lastScrollTopRef.current;
     lastScrollTopRef.current = curTop;
+    captureViewAnchor();
     if (activeSessionId) {
       noteScroll(`chat:${activeSessionId}`, curTop, activeSession?.title ?? "Chat");
     }
@@ -2332,7 +2619,7 @@ export const SessionCanvas: React.FC = memo(() => {
     ) {
       triggerLoadOlder();
     }
-  }, [hasMoreBefore, hiddenCount, loadingOlder, triggerLoadOlder]);
+  }, [hasMoreBefore, hiddenCount, loadingOlder, triggerLoadOlder, captureViewAnchor]);
 
   useNavRestore(activeSessionId ? `chat:${activeSessionId}` : null, (req) => {
     const el = timelineRef.current;
@@ -2705,7 +2992,7 @@ export const SessionCanvas: React.FC = memo(() => {
     const typed = (composerRef.current?.flushDictation() ?? draft).trim();
     const text = typed ? `${encodeQuotes(pendingQuotes)}${typed}` : "";
 
-    // If editing a queued follow-up message, save it back into its queue slot
+    // If editing a queued follow-up message, save it (and any attached images) back into its queue slot
     if (editingQueuedItemId && activeSession) {
       const targetId = editingQueuedItemId;
       // The turn may have finished while you were editing, which sends the queued
@@ -2716,10 +3003,18 @@ export const SessionCanvas: React.FC = memo(() => {
       ).some((i) => i.id === targetId);
       setEditingQueuedItemId(null);
       if (stillQueued) {
+        const editedImages: ChatImageAttachment[] = attachedImages.map((img) => ({
+          name: img.name,
+          mimeType: img.mimeType,
+          base64: img.base64,
+          thumbnailDataUrl: img.thumbnailDataUrl || img.dataUrl,
+          ...(img.savedPath ? { savedPath: img.savedPath } : {}),
+        }));
         setPendingQuotes([]);
         setDraft("");
-        if (text) {
-          await updateQueuedPrompt(activeSession.id, "edit", targetId, text);
+        setAttachedImages([]);
+        if (text || editedImages.length > 0) {
+          await updateQueuedPrompt(activeSession.id, "edit", targetId, text, editedImages);
         } else {
           await updateQueuedPrompt(activeSession.id, "remove", targetId);
         }
@@ -2747,7 +3042,8 @@ export const SessionCanvas: React.FC = memo(() => {
       name: img.name,
       mimeType: img.mimeType,
       base64: img.base64,
-      thumbnailDataUrl: img.thumbnailDataUrl,
+      thumbnailDataUrl: img.thumbnailDataUrl || img.dataUrl,
+      ...(img.savedPath ? { savedPath: img.savedPath } : {}),
     }));
     if (!text && imagesToSend.length === 0) return;
     setPendingQuotes([]);
@@ -3274,9 +3570,8 @@ export const SessionCanvas: React.FC = memo(() => {
               </>
             )}
           </div>
-          {activeProject && (
+          {activeProject && parentSession && (
             <div className="flex items-center gap-2 truncate text-[11px] text-slate-500">
-              <span className="truncate">{activeProject.rootPath}</span>
               {parentSession && (
                 <button
                   type="button"
@@ -3293,6 +3588,7 @@ export const SessionCanvas: React.FC = memo(() => {
             </div>
           )}
         </div>
+        {activeProject && <HeaderProjectBadge project={activeProject} />}
       </header>
 
       {/* Conversation Timeline */}
@@ -3322,7 +3618,35 @@ export const SessionCanvas: React.FC = memo(() => {
           </div>
         )}
 
-        {activeProject && !loadingEvents && items.length === 0 && (
+        {activeProject &&
+          !loadingEvents &&
+          items.length === 0 &&
+          activeSession?.externalSessionId?.startsWith("chatgpt:") && (
+            <div className="mx-auto mt-14 max-w-lg rounded-xl border border-dashed bg-[#0d1117]/60 p-6 text-center">
+              <Bot className="mx-auto mb-2 h-7 w-7 text-cyan-400" />
+              <p className="text-xs text-slate-300">
+                This ChatGPT conversation was found through the Codex app on this computer, which
+                stores only its title. The messages are on chatgpt.com.
+              </p>
+              <p className="mt-2 text-[11px] text-slate-400">
+                <a
+                  href={`https://chatgpt.com/c/${activeSession.externalSessionId.slice("chatgpt:".length)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-cyan-300 hover:text-cyan-200"
+                >
+                  Open in ChatGPT <ExternalLink className="h-3 w-3" />
+                </a>
+                <span className="mx-1.5">·</span>
+                To bring the full text into SMP, import your ChatGPT data export in Settings → Import.
+              </p>
+            </div>
+          )}
+
+        {activeProject &&
+          !loadingEvents &&
+          items.length === 0 &&
+          !activeSession?.externalSessionId?.startsWith("chatgpt:") && (
           <div className="mx-auto mt-14 max-w-lg rounded-xl border border-dashed bg-[#0d1117]/60 p-6 text-center">
             <Bot className="mx-auto mb-2 h-7 w-7 text-cyan-400" />
             <p className="text-xs text-slate-300">
@@ -3360,84 +3684,101 @@ export const SessionCanvas: React.FC = memo(() => {
               break;
             }
           }
-          return visibleItems.map((item, idx) => (
-            <div key={item.key} data-msg-key={item.key}>
-              <MessageItemRow
-                item={item}
-                isLastItem={idx === visibleItems.length - 1}
-                isLatestUserMessage={idx === latestUserIdx}
-                sessionRunning={activeSession?.status === "running"}
-                sessionOrigin={activeSession?.originTool}
-                sessionProvider={activeSession?.provider}
-                respondInput={respondInput}
-                onQuickReply={(replyText) => {
-                  void sendPrompt(
-                    replyText,
-                    permissionMode,
-                    selectedModelId === "auto" ? undefined : selectedModelId,
-                  );
-                  requestAnimationFrame(() => {
-                    endRef.current?.scrollIntoView({ behavior: "smooth" });
-                  });
-                }}
-                onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
-                onQuoteReply={handleQuoteReply}
-                onRequestRewind={
-                  activeSessionId
-                    ? (seq, role, text) => {
-                        setRewindRevertFiles(true);
-                        setRewindTarget({ seq, role, text });
-                      }
-                    : undefined
-                }
-                onEditUserMessage={
-                  activeSessionId
-                    ? (seq, text) => {
-                        // Editing the latest message while the AI is still working on it
-                        // cancels that run: the edit replaces it anyway.
-                        const latestUser = [...items]
-                          .reverse()
-                          .find((it) => it.kind === "user");
-                        if (
-                          latestUser?.kind === "user" &&
-                          latestUser.seq === seq &&
-                          (activeSession?.status === "running" ||
-                            activeSession?.status === "waiting_input")
-                        ) {
-                          void abortSession(activeSessionId);
-                        }
-                        setEditingQueuedItemId(null);
-                        if (editingMessageSeq === null) {
-                          stashedComposerRef.current = {
-                            draft,
-                            images: attachedImages,
-                          };
-                        }
-                        setEditingMessageSeq(seq);
-                        setAttachedImages([]);
-                        loadDraftWithQuotes(text);
-                        requestAnimationFrame(() => {
-                          composerRef.current?.moveCaretToEnd();
-                        });
-                      }
-                    : undefined
-                }
-              />
-            </div>
-          ));
+          const liveDisplay = resolveLiveActivityDisplay({
+            sessionStatus: activeSession?.status,
+            sessionProvider: activeSession?.provider,
+            sessionUpdatedAt: activeSession?.updatedAt,
+            liveActivity,
+            lastSessionModel,
+            selectedModelId,
+            modelCatalog,
+            events,
+            visibleItems,
+          });
+          const sessionFallbackModel = liveDisplay.model;
+          return (
+            <>
+              {visibleItems.map((item, idx) => (
+                <div key={item.key} data-msg-key={item.key}>
+                  <MessageItemRow
+                    item={item}
+                    isLastItem={idx === visibleItems.length - 1}
+                    isLatestUserMessage={idx === latestUserIdx}
+                    sessionRunning={activeSession?.status === "running"}
+                    sessionOrigin={activeSession?.originTool}
+                    sessionProvider={activeSession?.provider}
+                    activeModel={sessionFallbackModel}
+                    modelCatalog={modelCatalog}
+                    respondInput={respondInput}
+                    onQuickReply={(replyText) => {
+                      void sendPrompt(
+                        replyText,
+                        permissionMode,
+                        selectedModelId === "auto" ? undefined : selectedModelId,
+                      );
+                      requestAnimationFrame(() => {
+                        endRef.current?.scrollIntoView({ behavior: "smooth" });
+                      });
+                    }}
+                    onStartSideChat={activeSessionId ? handleStartSideChat : undefined}
+                    onQuoteReply={handleQuoteReply}
+                    onRequestRewind={
+                      activeSessionId
+                        ? (seq, role, text) => {
+                            setRewindRevertFiles(true);
+                            setRewindTarget({ seq, role, text });
+                          }
+                        : undefined
+                    }
+                    onEditUserMessage={
+                      activeSessionId
+                        ? (seq, text) => {
+                            // Editing the latest message while the AI is still working on it
+                            // cancels that run: the edit replaces it anyway.
+                            const latestUser = [...items]
+                              .reverse()
+                              .find((it) => it.kind === "user");
+                            if (
+                              latestUser?.kind === "user" &&
+                              latestUser.seq === seq &&
+                              (activeSession?.status === "running" ||
+                                activeSession?.status === "waiting_input")
+                            ) {
+                              void abortSession(activeSessionId);
+                            }
+                            setEditingQueuedItemId(null);
+                            if (editingMessageSeq === null) {
+                              stashedComposerRef.current = {
+                                draft,
+                                images: attachedImages,
+                              };
+                            }
+                            setEditingMessageSeq(seq);
+                            setAttachedImages([]);
+                            loadDraftWithQuotes(text);
+                            requestAnimationFrame(() => {
+                              composerRef.current?.moveCaretToEnd();
+                            });
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
+              ))}
+              {liveDisplay.show && (
+                <LiveAiActivityRow
+                  origin={activeSession?.originTool}
+                  provider={liveDisplay.provider}
+                  label={liveDisplay.label}
+                  model={liveDisplay.model}
+                  startedAt={liveDisplay.startedAt}
+                  candidates={liveDisplay.candidates}
+                  routing={liveDisplay.routing}
+                />
+              )}
+            </>
+          );
         })()}
-        {activeSession?.status === "running" &&
-          visibleItems[visibleItems.length - 1]?.kind !== "tool_group" && (
-            <LiveAiActivityRow
-              origin={activeSession.originTool}
-              provider={activeSession.provider}
-              label={liveActivity?.label ?? "Thinking..."}
-              model={liveActivity?.model}
-              startedAt={liveActivity?.startedAt ?? activeSession.updatedAt}
-              candidates={liveActivity?.candidates}
-              routing={liveActivity?.routing}
-            />
-          )}
         <div ref={endRef} />
       </div>
 
@@ -3598,6 +3939,17 @@ export const SessionCanvas: React.FC = memo(() => {
                         onClick={() => {
                           setEditingQueuedItemId(qItem.id);
                           loadDraftWithQuotes(qItem.text);
+                          setAttachedImages(
+                            (qItem.images ?? []).map((img, idx) => ({
+                              id: `qimg-${qItem.id}-${idx}`,
+                              name: img.name,
+                              mimeType: img.mimeType,
+                              dataUrl: img.dataUrl,
+                              thumbnailDataUrl: img.dataUrl,
+                              base64: "",
+                              savedPath: img.savedPath,
+                            })),
+                          );
                           requestAnimationFrame(() => {
                             composerRef.current?.focus();
                           });
@@ -3613,6 +3965,7 @@ export const SessionCanvas: React.FC = memo(() => {
                           if (editingQueuedItemId === qItem.id) {
                             setEditingQueuedItemId(null);
                             setDraft("");
+                            setAttachedImages([]);
                           }
                           void updateQueuedPrompt(
                             activeSession.id,
@@ -3658,6 +4011,7 @@ export const SessionCanvas: React.FC = memo(() => {
                 onClick={() => {
                   setEditingQueuedItemId(null);
                   setDraft("");
+                  setAttachedImages([]);
                 }}
                 className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
               >

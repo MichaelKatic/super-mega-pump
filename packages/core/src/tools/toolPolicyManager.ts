@@ -422,6 +422,13 @@ export class ToolPolicyManager {
             : ""
         }. Don't skip or fake the wait. Afterwards re-read files the other chats may have changed.`,
       );
+      noticeParts.push(
+        `Chat history: to find or use the user's other chats (in this project or another one, including imported Claude Code, Codex, Antigravity and ChatGPT chats), use \`smp_search_chats\` then \`smp_read_chat\` (MCP server \`smp-chats\`)${
+          cli
+            ? `, or if you don't have those tools: node "${cli}" chats search "<words>" --session ${sessionId} [--all] and node "${cli}" chats read <chatId> --session ${sessionId}`
+            : ""
+        }. Reading a chat this way shows the user a "Using context from chat …" card that links to it, so never read SMP's database (pump.db), transcript/brain files, daemon session lists or running processes to inspect another chat. ANY time you look at what another chat said, did or is doing (including checking whether it is stuck or what it is working on), you MUST first call \`smp_read_chat\` for that chat so the user sees the card; if you only know its title, find it with \`smp_search_chats\`. When you rely on another chat, name it by title.`,
+      );
     }
 
     return {
