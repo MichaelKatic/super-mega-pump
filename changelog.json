@@ -90,6 +90,65 @@
   ],
   "versions": [
     {
+      "version": "0.2.0",
+      "title": "Chat history & ChatGPT import, browser automation, background tasks, code editor upgrades, and Windows installer/uninstaller",
+      "since": "2026-12-21",
+      "date": "2026-12-30",
+      "lastCommit": "cbc5a3f",
+      "changes": [
+        {
+          "type": "feature",
+          "component": "chat",
+          "text": "Chat history search & read tools (MCP + CLI) with inline \"Using context from chat\" reference cards, plus wait-for-other-chats coordination."
+        },
+        {
+          "type": "feature",
+          "component": "daemon",
+          "text": "ChatGPT chat import, per-source chat import settings, step-through setup wizard, and automatic recovery of cut-off turns from provider transcripts."
+        },
+        {
+          "type": "feature",
+          "component": "run-terminal",
+          "text": "Background Processes dock panel with live logs, completion notices, and automatic handoff back to chats when background commands finish."
+        },
+        {
+          "type": "feature",
+          "component": "models-tools",
+          "text": "Browser bridge, Chrome extension, and MCP browser tools for controlling your real signed-in Chrome tabs, plus automatic heavy code-analysis model escalation and Google AI /quota plan detection."
+        },
+        {
+          "type": "feature",
+          "component": "explorer",
+          "text": "In-app code editor Find bar, multi-cursor editing, and Lua syntax highlighting."
+        },
+        {
+          "type": "feature",
+          "component": "tabs",
+          "text": "Drag chats from the sidebar directly into the tab bar, split panes, or edge split zones, plus collapsible work groups with per-tool model badges."
+        },
+        {
+          "type": "feature",
+          "component": "sidebar",
+          "text": "Dedicated Chats section with project picker for new chats, configurable sidebar history limits, and custom speech-to-text dictionary settings."
+        },
+        {
+          "type": "feature",
+          "component": "installer",
+          "text": "One-click Windows Setup & Uninstall executables, portable Node 22 runtime, prebuilt CI launcher, and GitHub Pages downloads & privacy pages."
+        },
+        {
+          "type": "improvement",
+          "component": "daemon",
+          "text": "Scheduled relaunch popover listing blocking conversations, daemon live-activity replay on reconnect, orphaned running-session reconciliation, and per-provider CLI session IDs."
+        },
+        {
+          "type": "bug",
+          "component": "chat",
+          "text": "Fixed fallback Thinking indicator snapping to Claude on Gemini/Codex turns, duplicate \"New Session\" flash when creating a chat, and Claude task-notification turn hangs."
+        }
+      ]
+    },
+    {
       "version": "0.1.0",
       "title": "First release — the complete Super Mega Pump platform",
       "since": "2026-12-18",

@@ -7,6 +7,11 @@ import { useChatImageDraftsStore } from "./useChatImageDraftsStore.js";
 import { useSidebarPrefsStore } from "./useSidebarPrefsStore.js";
 
 const pendingSessionCreations = new Map<string, Promise<Session | null>>();
+/** Tracks in-flight optimistic `createSession` calls so their `session.updated` broadcast doesn't briefly duplicate the row before the RPC resolves. */
+const pendingOptimisticCreates = new Map<
+  string,
+  { projectId: string; folderId: string | null; claimedRealId: string | null }
+>();
 const pendingFolderCreations = new Map<string, Promise<ProjectFolder | null>>();
 /** Preserves local process -> side-chat links across daemon refreshes until daemon knows about them. */
 const continuedSessionByProcessId = new Map<string, { id: string; title: string }>();
@@ -236,6 +241,13 @@ interface PumpState {
   processes: ManagedProcess[];
   processLogs: Record<string, string>;
   activeProcessId: string | null;
+  /** A process to scroll to and highlight in the project overview's Runs card. */
+  overviewProcessFocus: {
+    projectId: string;
+    processId: string;
+    shortcutId: string | null;
+    nonce: number;
+  } | null;
   terminalLaunchCmd: { command?: string[]; accountId?: string | null } | null;
   ptyListeners: Map<string, (data: string) => void>;
 
@@ -439,6 +451,8 @@ interface PumpState {
   removeProcesses: (processIds: string[]) => Promise<void>;
   /** Opens the Background panel and focuses a process (temporarily restoring it if closed). */
   focusBackgroundProcess: (ref: BackgroundProcessMessageRef) => void;
+  /** Opens the project overview and focuses a process (and its run command) there. */
+  focusProcessInOverview: (ref: BackgroundProcessMessageRef) => Promise<void>;
   registerPtyListener: (ptyId: string, cb: (chunk: string) => void) => () => void;
 }
 
@@ -521,6 +535,7 @@ export const usePumpStore = createHmrStore<PumpState>("pump", (set, get) => ({
   processes: [],
   processLogs: {},
   activeProcessId: null,
+  overviewProcessFocus: null,
   terminalLaunchCmd: null,
   ptyListeners: new Map(),
 
@@ -573,10 +588,38 @@ export const usePumpStore = createHmrStore<PumpState>("pump", (set, get) => ({
         const prevSession = get().sessions.find((s) => s.id === msg.data.id);
         set((state) => {
           const idx = state.sessions.findIndex((s) => s.id === msg.data.id);
+          // When this window just created an optimistic session, the daemon broadcasts
+          // `session.updated` for the newly created row before the `sessions.create` RPC
+          // resolves. Suppress prepending a second "New Session" until `.then()` swaps
+          // the optimistic placeholder in place.
+          let suppressedForOptimistic = false;
+          if (idx < 0 && pendingOptimisticCreates.size > 0) {
+            const incomingFolder = msg.data.folderId ?? null;
+            for (const [optId, meta] of pendingOptimisticCreates.entries()) {
+              if (meta.claimedRealId === msg.data.id) {
+                suppressedForOptimistic = true;
+                break;
+              }
+              if (
+                meta.claimedRealId === null &&
+                meta.projectId === msg.data.projectId &&
+                meta.folderId === incomingFolder &&
+                msg.data.source === "pump" &&
+                msg.data.lastEventSeq === 0 &&
+                state.sessions.some((s) => s.id === optId)
+              ) {
+                meta.claimedRealId = msg.data.id;
+                suppressedForOptimistic = true;
+                break;
+              }
+            }
+          }
           const nextSessions =
             idx >= 0
               ? state.sessions.map((s) => (s.id === msg.data.id ? msg.data : s))
-              : [msg.data, ...state.sessions];
+              : suppressedForOptimistic
+                ? state.sessions
+                : [msg.data, ...state.sessions];
           // Keep project ordering updated based on synced & live message timestamps
           let projectsChanged = false;
           const nextProjects = state.projects.map((p) => {
@@ -1169,6 +1212,11 @@ export const usePumpStore = createHmrStore<PumpState>("pump", (set, get) => ({
       activeTabId: optTid,
     }));
 
+    pendingOptimisticCreates.set(optId, {
+      projectId,
+      folderId: folderId ?? null,
+      claimedRealId: null,
+    });
     const creationPromise = t
       .call("sessions.create", {
         projectId,
@@ -1237,6 +1285,7 @@ export const usePumpStore = createHmrStore<PumpState>("pump", (set, get) => ({
       })
       .finally(() => {
         pendingSessionCreations.delete(optId);
+        pendingOptimisticCreates.delete(optId);
       });
 
     pendingSessionCreations.set(optId, creationPromise);
@@ -2589,6 +2638,18 @@ export const usePumpStore = createHmrStore<PumpState>("pump", (set, get) => ({
     const t = get().transport;
     if (!t) return;
     await t.call("processes.remove", { processIds: [...ids] }).catch(() => null);
+  },
+
+  async focusProcessInOverview(ref) {
+    set({
+      overviewProcessFocus: {
+        projectId: ref.projectId,
+        processId: ref.processId,
+        shortcutId: ref.runCommand?.shortcutId ?? null,
+        nonce: Date.now(),
+      },
+    });
+    await get().openProjectOverview(ref.projectId);
   },
 
   focusBackgroundProcess(ref) {
